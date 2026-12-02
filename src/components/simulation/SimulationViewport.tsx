@@ -16,71 +16,43 @@
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { Icon } from '../Icon'
 import { buildClampMesh, buildOriginTriad } from '../../engine/csg'
-import { createHeightfieldTexture, createStockPlaneGeometries, createDynamicProfileBoundaryGeometries, createShaderDrivenBoundaryGeometries, updateHeightfieldTexture } from '../../engine/simulation/gpuMesh'
-import { createDynamicBoundaryMaterial, createHeightfieldMaterial, createShaderDrivenBoundaryMaterial } from '../../engine/simulation/heightfieldShader'
+import { updateHeightfieldTexture, uploadHeightfieldRegion } from '../../engine/simulation/gpuMesh'
+import type { OutlineCorners } from '../../engine/simulation/outlineCorners'
+import type { WinnerShading } from '../../engine/simulation/winnerShading'
+import { buildSimulationStockScene } from '../../engine/simulation/simulationScene'
+import type { SimulationBar } from '../../app/simulationSetup'
+import type { AroundFrame } from '../../engine/aroundFrame'
+import { barReadout, createBarTurnGroup, aroundFrameKey, simulationBarAngle, simulationToolPoint, turnSimulationBar } from './aroundView'
 import { PlaybackController } from '../../engine/simulation/playback'
 import { buildToolMesh, disposeToolMesh } from '../../engine/simulation/toolMesh'
 import { attachWebglContextGuard } from '../viewport3d/webglContextGuard'
+import { createViewportRenderer, type WebglStatus } from '../viewport3d/webglRenderer'
+import { WebglStatusOverlay } from '../viewport3d/WebglStatusOverlay'
+import { createOrbitControls, type OrbitControls } from '../viewport3d/orbitControls'
+import type { ViewPreset } from '../viewport3d/viewPresets'
+import { ViewPresetMenu } from '../viewport3d/ViewPresetMenu'
 import type { PlaybackPose } from '../../engine/simulation/playback'
-import type { SimulationGrid, SimulationResult } from '../../engine/simulation'
+import type { FlatRoundBarDescriptor, SimulationGrid, SimulationResult } from '../../engine/simulation'
 import type { ToolpathMove } from '../../engine/toolpaths/types'
-import type { Clamp, MachineOrigin, Operation, ToolType } from '../../types/project'
+import { effectiveFeed } from '../../engine/toolpaths/feed'
+import { isSquareStock } from '../../types/barStock'
+import type { Clamp, MachineOrigin, Operation, Stock, ToolType } from '../../types/project'
+import type { Units } from '../../utils/units'
+import { useTheme } from '../../theme/themeContext'
+import { useI18n } from '../../i18n/i18nContext'
+import { SimulationSetupInfo } from './SimulationSetupInfo'
 
 const EMPTY_PLAYBACK_POSE: PlaybackPose = { x: 0, y: 0, z: 0, moveKind: null, feedScale: undefined }
 
-const DEFAULT_CAMERA_SPHERICAL = {
-  theta: Math.PI / 4,
-  phi: Math.PI / 3,
-  radius: 250,
-}
-
-const MIN_CAMERA_RADIUS = 0.1
-const MAX_CAMERA_RADIUS = 10000
-
-type ViewPreset = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'right' | 'left'
-
-const VIEW_PRESETS: Record<ViewPreset, { theta: number; phi: number; up: THREE.Vector3Tuple }> = {
-  iso: {
-    theta: DEFAULT_CAMERA_SPHERICAL.theta,
-    phi: DEFAULT_CAMERA_SPHERICAL.phi,
-    up: [0, 1, 0],
-  },
-  top: {
-    theta: 0,
-    phi: 0.05,
-    up: [0, 0, -1],
-  },
-  bottom: {
-    theta: 0,
-    phi: Math.PI - 0.05,
-    up: [0, 0, 1],
-  },
-  front: {
-    theta: 0,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  back: {
-    theta: Math.PI,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  right: {
-    theta: Math.PI / 2,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  left: {
-    theta: (3 * Math.PI) / 2,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-}
-
 export interface SimulationPlaybackInput {
-  baseGrid: SimulationGrid
+  /**
+   * Starting stock state (prior operations already applied). A thunk so the
+   * heightfield replay of prior operations runs when the user actually starts
+   * playback — not eagerly on every project change while the tab is open. The
+   * provider caches the result until its inputs change.
+   */
+  getBaseGrid: () => SimulationGrid
   moves: ToolpathMove[]
   toolType: ToolType
   toolRadius: number
@@ -105,6 +77,22 @@ export interface SimulationPlaybackInput {
   plungeFeedPerSecond?: number
 }
 
+/**
+ * The setup the simulation is showing (issue #1112 F3): always the one the
+ * workspace face is on, because the header face control is the one place a
+ * face is chosen. Each setup runs alone, in its own frame, on fresh stock —
+ * the panel explains that whenever the project has another setup, because the
+ * operator turns the same part over and the other setup's cuts are really
+ * there.
+ */
+export interface SimulationSetupView {
+  /** The setup the heightfield runs in. */
+  id: string
+  name: string
+  /** True when the project has more than one setup: the fresh-stock note applies. */
+  freshStockNote: boolean
+}
+
 interface SimulationViewportProps {
   operation: Operation | null
   simulation: SimulationResult | null
@@ -117,11 +105,35 @@ interface SimulationViewportProps {
   selectedClampId: string | null
   collidingClampIds: string[]
   origin: MachineOrigin
+  /** The project's real units, used for unit-aware minimum render heights.
+   *  Deliberately not derived from `playbackInput`, which is absent until an
+   *  operation is simulated and would fall back to mm for an inch project. */
+  units: Units
+  /**
+   * The stock a flat setup draws. A round bar draws its chuck and tailstock
+   * round too; a block draws those same bands as flat boxes. An Around setup
+   * draws the real bar instead, through `bar.stock` (issue #395).
+   */
+  stock: Stock
+  bar?: SimulationBar
+  /**
+   * The flat (Top/Bottom) setup's round-bar profile (issue #1049). The
+   * heightfield carries the machinable upper half only; this descriptor builds
+   * the static lower half the cutter cannot reach, so the bar is not read as a
+   * block with vertical sides. Absent for a block, a square blank and an
+   * Around setup.
+   */
+  flatRoundBar?: FlatRoundBarDescriptor
   stockColor?: string
   stockHasProfile?: boolean
   zoomWindowActive?: boolean
   onZoomWindowComplete?: () => void
   playbackInput: SimulationPlaybackInput | null
+  /**
+   * The setup being simulated and, when the project has another one, that its
+   * fresh stock is explained behind the toolbar's info button (issue #1112 F3).
+   */
+  setup?: SimulationSetupView
   /** True while a new simulation result is being computed (e.g. detail slider change). */
   isComputing?: boolean
   /** True while the simulation tab is the active centre tab. When false the
@@ -137,18 +149,21 @@ export interface SimulationViewportHandle {
 }
 
 const SIMULATION_DETAIL_MIN = 240
+
+/**
+ * Refresh the wall-outline corner textures (issue #973) and the winner-move
+ * textures (issue #1209) that went stale since the last draw. Runs ahead of
+ * every `renderer.render`, so a draw never reads data older than the heights
+ * it shows.
+ */
+function updateSimulationOutlines(
+  renderer: THREE.WebGLRenderer,
+  ...outlines: Array<{ current: Pick<OutlineCorners | WinnerShading, 'update'> | null }>
+): void {
+  for (const outline of outlines) outline.current?.update(renderer)
+}
 const SIMULATION_DETAIL_MAX = 1500
 const SIMULATION_DETAIL_STEP = 40
-
-// Above this cell count the shader-driven playback boundary mesh (which emits
-// ~18 vertices × ~48 B per cell) would allocate hundreds of MB of typed
-// arrays at build time. We fall back to the static dynamic-profile mesh
-// (walls only at material/empty boundaries at build time, no cut-through
-// rebuilds) for very high detail playback. The cosmetic "missing walls at
-// cut-through" issue from before #103 reappears at the upper end of the
-// detail slider — but it's never a crash, and the perf stays smooth.
-// 500×500 ≈ 250 000 cells → ~108 MB of shader-driven attribute buffers.
-const SHADER_DRIVEN_BOUNDARY_MAX_CELLS = 500 * 500
 
 /**
  * Playback speed is a multiplier of the operation's feed rate ("1×" means "play at
@@ -200,7 +215,6 @@ const PLAYBACK_STEP_SIZES_IN = [0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5]
 // 0.1 in ≈ 2.5 mm — same visual cadence in either unit system.
 const PLAYBACK_DEFAULT_STEP_MM = 2.5
 const PLAYBACK_DEFAULT_STEP_IN = 0.1
-const PLAYBACK_REBUILD_INTERVAL_MS = 0
 
 function disposeSceneObject(object: THREE.Object3D): void {
   const geometries = new Set<THREE.BufferGeometry>()
@@ -222,52 +236,29 @@ function disposeSceneObject(object: THREE.Object3D): void {
   materials.forEach((material) => material.dispose())
 }
 
-function buildHeightfieldSurfaceObject(
-  grid: SimulationGrid,
-  material: THREE.Material,
-): THREE.Object3D {
-  const geometries = createStockPlaneGeometries(grid)
-  if (geometries.length === 1) {
-    return new THREE.Mesh(geometries[0], material)
-  }
-
-  const group = new THREE.Group()
-  for (const geometry of geometries) {
-    group.add(new THREE.Mesh(geometry, material))
-  }
-  return group
+/**
+ * The removal evidence of a live heightfield grid. A round or flat grid starts
+ * uniformly at `stockTopZ`; a square blank carries the per-cell `initialTopZ`
+ * baseline. These are the shared statistics the playback evidence attributes
+ * read, so a square playback reports removal against its true cross section
+ * exactly as the static result does.
+ */
+interface PlaybackGridStats {
+  removedCells: number
+  minTopZ: number
 }
 
-function buildDynamicProfileBoundaryObject(
-  grid: SimulationGrid,
-  material: THREE.Material,
-): THREE.Object3D {
-  const geometries = createDynamicProfileBoundaryGeometries(grid)
-  if (geometries.length === 1) {
-    return new THREE.Mesh(geometries[0], material)
+function playbackGridStats(grid: SimulationGrid): PlaybackGridStats {
+  const baseline = grid.initialTopZ
+  let removedCells = 0
+  let minTopZ = grid.stockTopZ
+  for (let index = 0; index < grid.topZ.length; index += 1) {
+    const z = grid.topZ[index]
+    const start = baseline ? baseline[index] : grid.stockTopZ
+    if (z < start - 1e-9) removedCells += 1
+    if (z < minTopZ) minTopZ = z
   }
-
-  const group = new THREE.Group()
-  for (const geometry of geometries) {
-    group.add(new THREE.Mesh(geometry, material))
-  }
-  return group
-}
-
-function buildShaderDrivenBoundaryObject(
-  grid: SimulationGrid,
-  material: THREE.Material,
-): THREE.Object3D {
-  const geometries = createShaderDrivenBoundaryGeometries(grid)
-  if (geometries.length === 1) {
-    return new THREE.Mesh(geometries[0], material)
-  }
-
-  const group = new THREE.Group()
-  for (const geometry of geometries) {
-    group.add(new THREE.Mesh(geometry, material))
-  }
-  return group
+  return { removedCells, minTopZ }
 }
 
 function formatCoord(value: number, units: 'mm' | 'in'): string {
@@ -300,297 +291,11 @@ function currentFeedPerSecond(
   feedPerSecond: number | undefined,
   plungeFeedPerSecond: number | undefined,
 ): number | null {
-  switch (pose.moveKind) {
-    case 'cut':
-    case 'lead_in':
-    case 'lead_out':
-      return feedPerSecond && feedPerSecond > 0 ? feedPerSecond * (pose.feedScale ?? 1) : null
-    case 'plunge':
-      return plungeFeedPerSecond && plungeFeedPerSecond > 0 ? plungeFeedPerSecond : null
-    default:
-      return null
-  }
-}
-
-function createOrbitControls(
-  camera: THREE.PerspectiveCamera,
-  domElement: HTMLElement,
-  onChange: () => void,
-  isInteractionBlocked: () => boolean,
-) {
-  let dragMode: 'rotate' | 'pan' | null = null
-  let lastX = 0
-  let lastY = 0
-  let spherical = { ...DEFAULT_CAMERA_SPHERICAL }
-  let cameraUp: THREE.Vector3Tuple = [...VIEW_PRESETS.iso.up]
-  const target = new THREE.Vector3(0, 0, 0)
-  const pointerNdc = new THREE.Vector2()
-  const raycaster = new THREE.Raycaster()
-  const designPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
-  const beforeZoomPoint = new THREE.Vector3()
-  const afterZoomPoint = new THREE.Vector3()
-  const panRight = new THREE.Vector3()
-  const panUp = new THREE.Vector3()
-  const cameraDirection = new THREE.Vector3()
-  const touchPointers = new Map<number, { x: number; y: number }>()
-  let gestureState: { centerX: number; centerY: number; distance: number } | null = null
-
-  function updateCamera() {
-    camera.up.set(cameraUp[0], cameraUp[1], cameraUp[2])
-    camera.position.set(
-      target.x + spherical.radius * Math.sin(spherical.phi) * Math.sin(spherical.theta),
-      target.y + spherical.radius * Math.cos(spherical.phi),
-      target.z + spherical.radius * Math.sin(spherical.phi) * Math.cos(spherical.theta),
-    )
-    camera.lookAt(target)
-    camera.updateMatrixWorld()
-    onChange()
-  }
-
-  function applyPreset(preset: ViewPreset, preserveRadius = true, render = true) {
-    const presetState = VIEW_PRESETS[preset]
-    spherical = {
-      theta: presetState.theta,
-      phi: presetState.phi,
-      radius: preserveRadius ? spherical.radius : DEFAULT_CAMERA_SPHERICAL.radius,
-    }
-    cameraUp = [...presetState.up]
-    if (render) {
-      updateCamera()
-    }
-  }
-
-  function getPointerDesignPlanePoint(clientX: number, clientY: number, out: THREE.Vector3) {
-    const bounds = domElement.getBoundingClientRect()
-    if (bounds.width <= 0 || bounds.height <= 0) {
-      return false
-    }
-
-    pointerNdc.x = ((clientX - bounds.left) / bounds.width) * 2 - 1
-    pointerNdc.y = -(((clientY - bounds.top) / bounds.height) * 2 - 1)
-    raycaster.setFromCamera(pointerNdc, camera)
-    return raycaster.ray.intersectPlane(designPlane, out) !== null
-  }
-
-  function panByPixels(deltaX: number, deltaY: number) {
-    const bounds = domElement.getBoundingClientRect()
-    if (bounds.height <= 0) {
-      return
-    }
-
-    const worldUnitsPerPixel =
-      (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * spherical.radius) / bounds.height
-
-    camera.getWorldDirection(cameraDirection)
-    panRight.crossVectors(cameraDirection, camera.up).normalize()
-    panUp.crossVectors(panRight, cameraDirection).normalize()
-
-    target.addScaledVector(panRight, -deltaX * worldUnitsPerPixel)
-    target.addScaledVector(panUp, deltaY * worldUnitsPerPixel)
-  }
-
-  function onPointerDown(event: PointerEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    if (event.pointerType === 'touch') {
-      touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-      if (touchPointers.size >= 2) {
-        dragMode = null
-        const points = [...touchPointers.values()]
-        gestureState = {
-          centerX: (points[0].x + points[1].x) / 2,
-          centerY: (points[0].y + points[1].y) / 2,
-          distance: Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y),
-        }
-        return
-      }
-    }
-
-    const nextDragMode =
-      event.button === 0 && !event.shiftKey ? 'rotate'
-      : event.button === 1 || event.button === 2 || (event.button === 0 && event.shiftKey) ? 'pan'
-      : null
-
-    if (!nextDragMode) {
-      return
-    }
-
-    event.preventDefault()
-    dragMode = nextDragMode
-    lastX = event.clientX
-    lastY = event.clientY
-    domElement.setPointerCapture?.(event.pointerId)
-  }
-
-  function onPointerUp(event: PointerEvent) {
-    if (event.pointerType === 'touch') {
-      touchPointers.delete(event.pointerId)
-      if (touchPointers.size < 2) {
-        gestureState = null
-      }
-    }
-    dragMode = null
-    if (domElement.hasPointerCapture?.(event.pointerId)) {
-      domElement.releasePointerCapture(event.pointerId)
-    }
-  }
-
-  function onPointerMove(event: PointerEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    if (event.pointerType === 'touch' && touchPointers.has(event.pointerId)) {
-      touchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-      if (touchPointers.size >= 2 && gestureState) {
-        const points = [...touchPointers.values()]
-        const newCenterX = (points[0].x + points[1].x) / 2
-        const newCenterY = (points[0].y + points[1].y) / 2
-        const newDistance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y)
-        if (gestureState.distance > 0 && newDistance > 0) {
-          spherical.radius = Math.max(MIN_CAMERA_RADIUS, Math.min(MAX_CAMERA_RADIUS, spherical.radius * (gestureState.distance / newDistance)))
-        }
-        panByPixels(newCenterX - gestureState.centerX, newCenterY - gestureState.centerY)
-        gestureState = { centerX: newCenterX, centerY: newCenterY, distance: newDistance }
-        updateCamera()
-        return
-      }
-    }
-
-    if (!dragMode) {
-      return
-    }
-
-    event.preventDefault()
-    const dx = event.clientX - lastX
-    const dy = event.clientY - lastY
-    lastX = event.clientX
-    lastY = event.clientY
-
-    if (dragMode === 'rotate') {
-      spherical.theta -= dx * 0.01
-      spherical.phi = Math.max(0.05, Math.min(Math.PI - 0.05, spherical.phi + dy * 0.01))
-    } else {
-      panByPixels(dx, dy)
-    }
-
-    updateCamera()
-  }
-
-  function onWheel(event: WheelEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    event.preventDefault()
-    event.stopPropagation()
-
-    const hadAnchor = getPointerDesignPlanePoint(event.clientX, event.clientY, beforeZoomPoint)
-    const nextRadius = Math.max(MIN_CAMERA_RADIUS, Math.min(MAX_CAMERA_RADIUS, spherical.radius * Math.exp(event.deltaY * 0.0015)))
-    if (Math.abs(nextRadius - spherical.radius) < 0.001) {
-      return
-    }
-
-    spherical.radius = nextRadius
-    updateCamera()
-
-    if (hadAnchor && getPointerDesignPlanePoint(event.clientX, event.clientY, afterZoomPoint)) {
-      target.add(beforeZoomPoint).sub(afterZoomPoint)
-    }
-
-    updateCamera()
-  }
-
-  function onContextMenu(event: MouseEvent) {
-    event.preventDefault()
-  }
-
-  domElement.addEventListener('pointerdown', onPointerDown)
-  domElement.addEventListener('pointerup', onPointerUp)
-  domElement.addEventListener('pointercancel', onPointerUp)
-  domElement.addEventListener('pointermove', onPointerMove)
-  domElement.addEventListener('wheel', onWheel, { passive: false })
-  domElement.addEventListener('contextmenu', onContextMenu)
-
-  updateCamera()
-
-  return {
-    dispose: () => {
-      domElement.removeEventListener('pointerdown', onPointerDown)
-      domElement.removeEventListener('pointerup', onPointerUp)
-      domElement.removeEventListener('pointercancel', onPointerUp)
-      domElement.removeEventListener('pointermove', onPointerMove)
-      domElement.removeEventListener('wheel', onWheel)
-      domElement.removeEventListener('contextmenu', onContextMenu)
-    },
-    setPreset: (preset: ViewPreset) => {
-      applyPreset(preset, true)
-    },
-    fitToBounds: (bounds: THREE.Box3, alignToDefault = false) => {
-      const size = bounds.getSize(new THREE.Vector3())
-      const center = bounds.getCenter(new THREE.Vector3())
-      const radius = Math.max(size.length() / 2, 1)
-      const aspect = Math.max(camera.aspect, 1e-3)
-      const verticalDistance = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov) / 2)
-      const horizontalFov = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * aspect)
-      const horizontalDistance = radius / Math.sin(horizontalFov / 2)
-
-      if (alignToDefault) {
-        applyPreset('iso', true, false)
-      }
-
-      spherical.radius = Math.max(
-        MIN_CAMERA_RADIUS,
-        Math.min(MAX_CAMERA_RADIUS, Math.max(verticalDistance, horizontalDistance) * 1.15),
-      )
-      target.copy(center)
-      updateCamera()
-    },
-    fitToScreenRect: (startX: number, startY: number, endX: number, endY: number) => {
-      const minX = Math.min(startX, endX)
-      const maxX = Math.max(startX, endX)
-      const minY = Math.min(startY, endY)
-      const maxY = Math.max(startY, endY)
-      const rectWidth = maxX - minX
-      const rectHeight = maxY - minY
-      if (rectWidth < 6 || rectHeight < 6) {
-        return
-      }
-
-      const bounds = domElement.getBoundingClientRect()
-      if (bounds.width <= 0 || bounds.height <= 0) {
-        return
-      }
-
-      const viewCenterX = bounds.width / 2
-      const viewCenterY = bounds.height / 2
-      const rectCenterX = minX + rectWidth / 2
-      const rectCenterY = minY + rectHeight / 2
-      const deltaX = rectCenterX - viewCenterX
-      const deltaY = rectCenterY - viewCenterY
-      const scaleFactor = Math.min(bounds.width / rectWidth, bounds.height / rectHeight)
-      if (!Number.isFinite(scaleFactor) || scaleFactor <= 0) {
-        return
-      }
-
-      const worldUnitsPerPixel =
-        (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * spherical.radius) / bounds.height
-
-      camera.getWorldDirection(cameraDirection)
-      panRight.crossVectors(cameraDirection, camera.up).normalize()
-      panUp.crossVectors(panRight, cameraDirection).normalize()
-
-      target.addScaledVector(panRight, deltaX * worldUnitsPerPixel)
-      target.addScaledVector(panUp, -deltaY * worldUnitsPerPixel)
-      spherical.radius = Math.max(
-        MIN_CAMERA_RADIUS,
-        Math.min(MAX_CAMERA_RADIUS, spherical.radius / scaleFactor),
-      )
-      updateCamera()
-    },
-  }
+  if (!pose.moveKind || pose.moveKind === 'rapid') return null
+  const cutFps = feedPerSecond && feedPerSecond > 0 ? feedPerSecond : 0
+  const plungeFps = plungeFeedPerSecond && plungeFeedPerSecond > 0 ? plungeFeedPerSecond : 0
+  const feed = effectiveFeed(pose.moveKind, pose.feedScale, cutFps, plungeFps)
+  return feed > 0 ? feed : null
 }
 
 export const SimulationViewport = forwardRef<SimulationViewportHandle, SimulationViewportProps>(function SimulationViewport({
@@ -603,14 +308,62 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   selectedClampId,
   collidingClampIds,
   origin,
+  units,
+  stock,
+  bar,
+  flatRoundBar,
   stockColor,
   zoomWindowActive = false,
   onZoomWindowComplete,
   playbackInput,
+  setup,
   isComputing = false,
   isActive = true,
   projectKey,
 }, ref) {
+  const { palette } = useTheme()
+  const { t } = useI18n()
+  const threePalette = palette.three
+  const initialThreePaletteRef = useRef(threePalette)
+  // An Around setup draws the bar, and only the bar (issue #395 G3): there is
+  // no second flat view, so `bar` being present always means the bar view.
+  const wrappedFrame = bar?.frame
+  // The frame's values, not its identity, key the viewport's Around effects.
+  // `bar` and its `frame` are new objects on every recompute of the setup
+  // input (selecting another operation, any project edit), which must not
+  // tear the turn group down or re-frame the camera. The bar's shape and
+  // thickness are part of the key (#1016 C2-R2V): a square blank and the round
+  // bar of the same box share the nominal frame numbers but not their starting
+  // cross section or radial envelope, and a side change must replace the
+  // preview.
+  const frameKey = aroundFrameKey(wrappedFrame, bar?.stock)
+  const simulationView = bar ? 'bar' : 'flat'
+  const viewOrigin = bar ? bar.origin : origin
+  // Latest values for callbacks and effects that must not re-run on identity.
+  const wrappedFrameRef = useRef<AroundFrame | undefined>(undefined)
+  wrappedFrameRef.current = wrappedFrame
+  const barRef = useRef<SimulationBar | undefined>(undefined)
+  barRef.current = bar
+  // The flat round-bar descriptor is rebuilt with the setup input too, so its
+  // values — not its identity — key the renderer effects, exactly as
+  // `frameKey` does for the Around frame. A block, a square blank and an Around
+  // setup have none: the key stays empty and their scenes are unchanged.
+  const flatRoundBarKey = flatRoundBar
+    ? `${flatRoundBar.axis}:${flatRoundBar.pivot}:${flatRoundBar.radius}:${flatRoundBar.centre}:${flatRoundBar.length}`
+    : ''
+  const flatRoundBarRef = useRef<FlatRoundBarDescriptor | undefined>(undefined)
+  flatRoundBarRef.current = flatRoundBar
+  // A square blank's side, so the wrapped bar view can clamp its own surface
+  // onto the blank and never draw outside it (issue #1112 rt3-b). The blank's
+  // side is the stock's thickness, the same number that seeds the grid, and it
+  // is read from the real bar rather than from a grid value because the bar is
+  // what the view draws. A block, a round bar and a flat setup have none.
+  const squareBlankSide = bar && isSquareStock(bar.stock) ? bar.stock.thickness : undefined
+  const squareBlankSideRef = useRef<number | undefined>(undefined)
+  squareBlankSideRef.current = squareBlankSide
+  const barTurnRef = useRef<ReturnType<typeof createBarTurnGroup> | null>(null)
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const [activePreset, setActivePreset] = useState<ViewPreset | null>('iso')
   const playbackUnits = playbackInput?.units ?? 'mm'
   const fallbackFeed = playbackUnits === 'in' ? PLAYBACK_FALLBACK_FEED_IN : PLAYBACK_FALLBACK_FEED_MM
   // Anchor the playback speed multiplier to the operation's feed (units/sec). If the
@@ -629,26 +382,43 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   // heavy heightfield + shader-driven boundary mesh is allocated.
   const [isPlaybackBuilding, setIsPlaybackBuilding] = useState(false)
   const [isPlaybackReady, setIsPlaybackReady] = useState(false)
-  // 'unavailable': WebGL2 context creation failed (old browser, GPU denylist,
-  // hardware acceleration off) — the 3D scene never initializes and a fallback
-  // message replaces the canvas. 'context-lost': the browser revoked the
-  // context (GPU memory pressure, driver reset); three restores GL state
-  // automatically when the browser returns it, we only pause playback and
-  // surface an overlay until then.
-  const [webglStatus, setWebglStatus] = useState<'ok' | 'context-lost' | 'unavailable'>('ok')
+  // What is actually mounted in the scene, as a shared evidence seam for the
+  // browser smoke tests: every bar shape draws the same heightfield surface and
+  // instanced boundary, so a shape that skipped them would leave this unset.
+  const [staticSurfaceMounted, setStaticSurfaceMounted] = useState(false)
+  const [playbackSurfaceMounted, setPlaybackSurfaceMounted] = useState(false)
+  // The lower half is evidence too: it is mounted only when the shared scene
+  // builder returned one, not from the descriptor prop alone (issue #1049).
+  const [staticLowerHalfMounted, setStaticLowerHalfMounted] = useState(false)
+  const [playbackLowerHalfMounted, setPlaybackLowerHalfMounted] = useState(false)
+  // The playback controller's own removal statistics, measured against the base
+  // grid's baseline. At progress 0 this is the prior operation's material, not
+  // virgin stock, which is what the square playback smoke test pins.
+  const [playbackStats, setPlaybackStats] = useState<PlaybackGridStats | null>(null)
+  // Shared with the 3D preview (see WebglStatus). On context loss this view
+  // also pauses playback until the browser restores the context.
+  const [webglStatus, setWebglStatus] = useState<WebglStatus>('ok')
   // Mirror isActive into a ref so the render loop (raw RAF, not React-driven)
   // can read it without re-binding the closure each prop change.
   const isActiveRef = useRef(isActive)
+  // Render-on-demand: the RAF loop only draws when something changed (scene
+  // mutation, texture upload, tool pose, resize) or playback is running.
+  // Camera interaction renders imperatively via the orbit controls' onChange.
+  // Without this the viewport re-rendered a potentially multi-million-vertex
+  // scene at 60 fps while completely idle.
+  const needsRenderRef = useRef(true)
   useEffect(() => {
     isActiveRef.current = isActive
     // When becoming active again, kick a render so the scene is current
     // immediately instead of after the next animate() tick fires (which can
     // be up to ~16 ms away and reads stale buffers on the first paint).
     if (isActive) {
+      needsRenderRef.current = true
       const renderer = rendererRef.current
       const scene = sceneRef.current
       const camera = cameraRef.current
       if (renderer && scene && camera) {
+        updateSimulationOutlines(renderer, staticOutlineRef, playbackOutlineRef, staticWinnersRef, playbackWinnersRef)
         renderer.render(scene, camera)
       }
     }
@@ -666,15 +436,33 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   const [displayPose, setDisplayPose] = useState<PlaybackPose>(EMPTY_PLAYBACK_POSE)
   const playbackControllerRef = useRef<PlaybackController | null>(null)
   const toolMeshRef = useRef<THREE.Group | null>(null)
+  // The complete stock scenes both views mount. Holding the group (not just
+  // its pieces) is what lets one disposal remove surface, walls and lower half
+  // together (issue #1049).
+  const staticSceneGroupRef = useRef<THREE.Group | null>(null)
+  const playbackSceneGroupRef = useRef<THREE.Group | null>(null)
   const playbackMaterialMeshRef = useRef<THREE.Object3D | null>(null)
   const playbackBoundaryMeshRef = useRef<THREE.Object3D | null>(null)
   const playbackHeightfieldTextureRef = useRef<THREE.DataTexture | null>(null)
+  // The wall-outline corner passes of the static and playback scenes (issue
+  // #973): refreshed before a draw whenever their heightfield changed.
+  const staticOutlineRef = useRef<OutlineCorners | null>(null)
+  const playbackOutlineRef = useRef<OutlineCorners | null>(null)
+  // The winner-move shading data of the same two scenes (issue #1209).
+  const staticWinnersRef = useRef<WinnerShading | null>(null)
+  const playbackWinnersRef = useRef<WinnerShading | null>(null)
   // Boundary mesh color is fixed at build time — the shader-driven mesh stays
   // alive for the duration of playback and only the heightfield texture updates.
   const boundaryMeshRef = useRef<THREE.Object3D | null>(null)
+  // The static lower half of a flat round bar (issue #1049). Fixed geometry:
+  // built with the grid, disposed with it, never touched while cutting.
+  const flatRoundBarLowerHalfRef = useRef<THREE.Object3D | null>(null)
+  const playbackFlatRoundBarLowerHalfRef = useRef<THREE.Object3D | null>(null)
   const playbackFrameRef = useRef<number>(0)
   const playbackLastTimeRef = useRef<number>(0)
-  const playbackLastRebuildRef = useRef<number>(0)
+  // Scrub coalescing: latest requested slider fraction + the RAF that applies it.
+  const pendingSeekFractionRef = useRef<number | null>(null)
+  const seekFrameRef = useRef<number>(0)
   const isPlayingRef = useRef(false)
   const playbackSpeedRef = useRef(baseSpeed * PLAYBACK_DEFAULT_MULTIPLIER)
   const playbackMaxStepRef = useRef(playbackMaxStep)
@@ -694,13 +482,19 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   useEffect(() => {
     setPlaybackMaxStep(defaultStep)
   }, [defaultStep])
+
   const [zoomWindowBox, setZoomWindowBox] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null)
   const zoomWindowBoxRef = useRef<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null)
   const mountRef = useRef<HTMLDivElement>(null)
+
+  // Playback bar drag state — simple pointer-based dragging
+  const [barPosition, setBarPosition] = useState<{ x: number; y: number } | null>(null)
+  const barDragRef = useRef<{ pointerId: number; startX: number; startY: number; startBarX: number; startBarY: number } | null>(null)
+
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
-  const controlsRef = useRef<ReturnType<typeof createOrbitControls> | null>(null)
+  const controlsRef = useRef<OrbitControls | null>(null)
   const frameRef = useRef<number>(0)
   const objectRef = useRef<THREE.Object3D | null>(null)
   const clampObjectsRef = useRef<THREE.Mesh[]>([])
@@ -710,22 +504,45 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
   zoomWindowActiveRef.current = zoomWindowActive
   zoomWindowBoxRef.current = zoomWindowBox
 
-  const disposeCurrentMesh = useCallback((scene: THREE.Scene) => {
-    if (objectRef.current) {
-      scene.remove(objectRef.current)
-      disposeSceneObject(objectRef.current)
-      objectRef.current = null
+  const disposeCurrentMesh = useCallback(() => {
+    if (staticSceneGroupRef.current) {
+      staticSceneGroupRef.current.removeFromParent()
+      disposeSceneObject(staticSceneGroupRef.current)
+      staticSceneGroupRef.current = null
     }
-    if (boundaryMeshRef.current) {
-      scene.remove(boundaryMeshRef.current)
-      disposeSceneObject(boundaryMeshRef.current)
-      boundaryMeshRef.current = null
-    }
+    staticOutlineRef.current?.dispose()
+    staticOutlineRef.current = null
+    staticWinnersRef.current?.dispose()
+    staticWinnersRef.current = null
+    objectRef.current = null
+    boundaryMeshRef.current = null
+    flatRoundBarLowerHalfRef.current = null
+    setStaticSurfaceMounted(false)
+    setStaticLowerHalfMounted(false)
+    needsRenderRef.current = true
   }, [])
 
-  const disposeClampMeshes = useCallback((scene: THREE.Scene) => {
+  const disposePlaybackScene = useCallback(() => {
+    if (playbackSceneGroupRef.current) {
+      playbackSceneGroupRef.current.removeFromParent()
+      disposeSceneObject(playbackSceneGroupRef.current)
+      playbackSceneGroupRef.current = null
+    }
+    playbackOutlineRef.current?.dispose()
+    playbackOutlineRef.current = null
+    playbackWinnersRef.current?.dispose()
+    playbackWinnersRef.current = null
+    playbackMaterialMeshRef.current = null
+    playbackBoundaryMeshRef.current = null
+    playbackFlatRoundBarLowerHalfRef.current = null
+    setPlaybackSurfaceMounted(false)
+    setPlaybackLowerHalfMounted(false)
+    needsRenderRef.current = true
+  }, [])
+
+  const disposeClampMeshes = useCallback(() => {
     for (const mesh of clampObjectsRef.current) {
-      scene.remove(mesh)
+      mesh.removeFromParent()
       mesh.geometry.dispose()
       if (Array.isArray(mesh.material)) {
         mesh.material.forEach((entry) => entry.dispose())
@@ -734,6 +551,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
     }
     clampObjectsRef.current = []
+    needsRenderRef.current = true
   }, [])
 
   const disposeOriginMesh = useCallback((scene: THREE.Scene) => {
@@ -752,16 +570,28 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
     })
     originObjectRef.current = null
+    needsRenderRef.current = true
   }, [])
 
   const zoomToModel = useCallback(() => {
     const controls = controlsRef.current
+    const isBar = barRef.current !== undefined
     const object = objectRef.current
+      ?? (isBar ? playbackMaterialMeshRef.current : null)
     if (!controls || !object) {
       return
     }
 
+    // The heightfield surface's geometry box already follows the grid's radial
+    // envelope (`aroundBounds` defaults to `grid.stockTopZ`), so the same framing
+    // holds a round bar and a square blank's taller corners.
+    if (isBar) object.updateWorldMatrix(true, false)
     const bounds = new THREE.Box3().setFromObject(object)
+    // A flat round bar's static lower half is a separate mesh; the surface box
+    // alone would frame only the upper half (issue #1049).
+    if (!isBar && flatRoundBarLowerHalfRef.current) {
+      bounds.expandByObject(flatRoundBarLowerHalfRef.current)
+    }
     for (const clamp of clampObjectsRef.current) {
       if (clamp.visible) {
         bounds.expandByObject(clamp)
@@ -784,49 +614,53 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       return
     }
 
-    let renderer: THREE.WebGLRenderer
-    try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' })
-    } catch (error) {
-      // three r163+ requires WebGL2; the constructor throws when the browser
-      // can't create a context (old browser, GPU denylist, hardware
-      // acceleration off). Leave the refs null — every sibling effect guards
-      // on them — so the fallback message renders instead of the throw
-      // escaping the effect and taking down the whole app via the error
-      // boundary.
-      console.error('SimulationViewport: WebGL2 context creation failed', error)
+    const created = createViewportRenderer('SimulationViewport')
+    if (!created) {
+      // Leave the refs null — every sibling effect guards on them — so the
+      // fallback message renders in place of the scene.
       setWebglStatus('unavailable')
       return
     }
+    // Re-bound so the hoisted `animate` declaration below sees a non-null type.
+    const renderer = created
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.setSize(mount.clientWidth, mount.clientHeight)
-    renderer.setClearColor(0x141820, 1)
+    renderer.setClearColor(initialThreePaletteRef.current.background, 1)
     renderer.domElement.style.display = 'block'
     renderer.domElement.style.touchAction = 'none'
     mount.appendChild(renderer.domElement)
-    // eslint-disable-next-line react-hooks/immutability -- three.js renderer/scene/camera live in refs across effects: populated in this mount effect, read in the resize/mesh sibling effect. No behavior-preserving restructure satisfies the rule.
+     
     rendererRef.current = renderer
 
     const scene = new THREE.Scene()
-    // eslint-disable-next-line react-hooks/immutability -- see rendererRef above (three.js objects in cross-effect refs).
+     
     sceneRef.current = scene
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.7)
+    const ambient = new THREE.AmbientLight(0xffffff, 0.7) // theme-exempt: scene lighting rig
     scene.add(ambient)
-    const key = new THREE.DirectionalLight(0xffffff, 0.9)
+    const key = new THREE.DirectionalLight(0xffffff, 0.9) // theme-exempt: scene lighting rig
     key.position.set(120, 180, 120)
     scene.add(key)
-    const fill = new THREE.DirectionalLight(0x96b6ff, 0.35)
+    const fill = new THREE.DirectionalLight(0x96b6ff, 0.35) // theme-exempt: scene lighting rig
     fill.position.set(-120, 80, -80)
     scene.add(fill)
 
     const camera = new THREE.PerspectiveCamera(45, mount.clientWidth / mount.clientHeight, 0.1, 5000)
-    // eslint-disable-next-line react-hooks/immutability -- see rendererRef above (three.js objects in cross-effect refs).
+     
     cameraRef.current = camera
 
-    const controls = createOrbitControls(camera, renderer.domElement, () => {
-      renderer.render(scene, camera)
-    }, () => zoomWindowActiveRef.current)
+    // Camera changes request a draw from the RAF loop rather than rendering
+    // inline: pointermove can outpace the display refresh, and the loop
+    // coalesces those into at most one render per frame.
+    const controls = createOrbitControls(camera, renderer.domElement, {
+      onChange: () => {
+        needsRenderRef.current = true
+      },
+      onPresetChange: (preset) => {
+        setActivePreset(preset)
+      },
+      isInteractionBlocked: () => zoomWindowActiveRef.current,
+    })
     controlsRef.current = controls
 
     const detachContextGuard = attachWebglContextGuard(renderer.domElement, {
@@ -842,7 +676,14 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       onRestored: () => {
         // three rebuilds its GL state itself and re-uploads textures/geometry
         // from CPU-side data on the next animate() frame — only the overlay
-        // needs clearing.
+        // needs clearing (plus a render request, since draws are on-demand).
+        // The outline corner textures are render targets, which three cannot
+        // re-upload from CPU data: recompute them from the restored heights.
+        staticOutlineRef.current?.invalidate()
+        playbackOutlineRef.current?.invalidate()
+        staticWinnersRef.current?.invalidate()
+        playbackWinnersRef.current?.invalidate()
+        needsRenderRef.current = true
         setWebglStatus('ok')
       },
     })
@@ -853,6 +694,10 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       // would otherwise have to wait for the current frame's heavy render to
       // finish before React could commit the new layout.
       if (!isActiveRef.current) return
+      // Draw only when something changed (or playback animates every frame).
+      if (!needsRenderRef.current && !isPlayingRef.current) return
+      needsRenderRef.current = false
+      updateSimulationOutlines(renderer, staticOutlineRef, playbackOutlineRef, staticWinnersRef, playbackWinnersRef)
       renderer.render(scene, camera)
     }
     animate()
@@ -861,20 +706,44 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       renderer.setSize(mount.clientWidth, mount.clientHeight)
       camera.aspect = mount.clientWidth / mount.clientHeight
       camera.updateProjectionMatrix()
+      needsRenderRef.current = true
     })
     resizeObserver.observe(mount)
 
     return () => {
       cancelAnimationFrame(frameRef.current)
       detachContextGuard()
-      disposeCurrentMesh(scene)
-      disposeClampMeshes(scene)
+      disposeCurrentMesh()
+      disposeClampMeshes()
       controls.dispose()
       resizeObserver.disconnect()
       renderer.dispose()
       mount.removeChild(renderer.domElement)
     }
   }, [disposeClampMeshes, disposeCurrentMesh])
+
+  useEffect(() => {
+    rendererRef.current?.setClearColor(threePalette.background, 1)
+    needsRenderRef.current = true
+  }, [threePalette])
+
+  useEffect(() => {
+    const scene = sceneRef.current
+    const frame = wrappedFrameRef.current
+    if (!scene) return
+    // `frameKey` is the whole dependency: a rebuilt `frame` with the same
+    // values must not tear the group down and rebuild it. Nothing here resets
+    // `hasAutoFramedRef` — only a `projectKey` change does, exactly as for a
+    // flat setup, so an unrelated edit cannot re-frame the camera.
+    if (!frame) return
+    const turn = createBarTurnGroup(frame)
+    barTurnRef.current = turn
+    scene.add(turn.pivot)
+    return () => {
+      turn.pivot.removeFromParent()
+      barTurnRef.current = null
+    }
+  }, [frameKey])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -894,55 +763,98 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     const camera = cameraRef.current
     if (mount && renderer && camera) {
       renderer.setSize(mount.clientWidth, mount.clientHeight)
-      // eslint-disable-next-line react-hooks/immutability -- camera comes from cameraRef (populated in the mount effect); adjusting its aspect here is the canonical three.js resize path.
+       
       camera.aspect = mount.clientWidth / mount.clientHeight
       camera.updateProjectionMatrix()
     }
 
     if (playbackEnabled) {
-      disposeCurrentMesh(scene)
+      disposeCurrentMesh()
       return
     }
 
-    disposeCurrentMesh(scene)
+    disposeCurrentMesh()
 
     if (!simulation) {
       return
     }
 
     const grid = simulation.grid
-    const heightfieldTexture = createHeightfieldTexture(grid)
-    const color = stockColor ? new THREE.Color(stockColor) : new THREE.Color(0xb5beca)
-    const material = createHeightfieldMaterial(heightfieldTexture, grid, color)
-    const surface = buildHeightfieldSurfaceObject(grid, material)
-    scene.add(surface)
-    objectRef.current = surface
+    const color = stockColor ? new THREE.Color(stockColor) : new THREE.Color(threePalette.stockDefault)
+    const frame = wrappedFrameRef.current
+    const parent = barTurnRef.current?.content ?? scene
 
-    const boundaryMaterial = createDynamicBoundaryMaterial(heightfieldTexture, grid, color)
-    const boundary = buildDynamicProfileBoundaryObject(grid, boundaryMaterial)
-    scene.add(boundary)
-    boundaryMeshRef.current = boundary
+    // One builder mounts the heightfield surface, the shader-driven walls and
+    // — for a flat round bar — the static lower half the top-down heightfield
+    // cannot represent. The static and playback views share it, so neither can
+    // mount a bar without the half below its equator (issue #1049).
+    const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current)
+    parent.add(built.group)
+    // The viewport attributes report what is actually in the scene, not only
+    // what the builder returned, so a dropped mount cannot read as mounted.
+    const sceneMounted = built.group.parent === parent
+    staticSceneGroupRef.current = built.group
+    staticOutlineRef.current = built.outline
+    staticWinnersRef.current = built.winners
+    objectRef.current = built.surface
+    boundaryMeshRef.current = built.boundary
+    flatRoundBarLowerHalfRef.current = built.lowerHalf
+    setStaticSurfaceMounted(sceneMounted)
+    setStaticLowerHalfMounted(sceneMounted && built.lowerHalf !== null)
+    needsRenderRef.current = true
 
     if (!hasAutoFramedRef.current) {
-      const bounds = new THREE.Box3().setFromObject(surface)
+      built.surface.updateWorldMatrix(true, false)
+      const bounds = new THREE.Box3().setFromObject(built.surface)
+      // The upper half alone would frame the camera above the equator and crop
+      // the lower half; the bar is framed whole.
+      if (built.lowerHalf) bounds.expandByObject(built.lowerHalf)
       if (!bounds.isEmpty()) {
         controls.fitToBounds(bounds, true)
         hasAutoFramedRef.current = true
       }
     }
-  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor])
+    return () => built.heightfieldTexture.dispose()
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is read from a stable theme; adding it would rebuild geometry on theme toggle. `frameKey` and `flatRoundBarKey` stand in for the objects read through refs (`squareBlankSideRef` is the bar's own side, so it can only change with `frameKey`), so a rebuilt identical input does not rebuild the mesh.
+  }, [disposeCurrentMesh, playbackEnabled, simulation, stockColor, frameKey, flatRoundBarKey])
 
-  // The playback boundary is a static shader-driven mesh: walls are emitted at
-  // every grid edge once, and the vertex shader samples both adjacent cells'
-  // heightfields per frame to set wall heights. The only per-tick work here is
-  // marking the heightfield texture dirty so the GPU re-uploads it.
-  const rebuildPlaybackGeometry = useCallback(() => {
+  // The playback boundary mesh is static — walls track the heightfield texture
+  // in the vertex shader — so the only per-tick GPU work is pushing the cells
+  // the cutter actually touched this frame (the controller's dirty region)
+  // into the texture. Falls back to a full re-upload until the texture has
+  // been rendered once (no GL handle yet) or when partial upload is
+  // unavailable. No-ops when nothing changed since the last flush. Every bar
+  // shape follows this one path, round or square.
+  const flushPlaybackGridToGpu = useCallback(() => {
+    const controller = playbackControllerRef.current
+    if (!controller) {
+      return
+    }
+    // The move being cut is shown only as far as the tool has reached it
+    // (issue #1209), whether or not this step changed a cell.
+    const progress = controller.getWinnerProgress()
+    playbackWinnersRef.current?.setProgress(progress.index, progress.fraction)
+    const region = controller.getDirtyRegion()
+    if (!region) {
+      return
+    }
     const texture = playbackHeightfieldTextureRef.current
     if (!texture) {
       return
     }
-    updateHeightfieldTexture(texture)
-    playbackControllerRef.current?.clearDirtyRegion()
+    const renderer = rendererRef.current
+    const uploaded = renderer
+      ? uploadHeightfieldRegion(renderer, texture, controller.liveGrid, region)
+      : false
+    if (!uploaded) {
+      updateHeightfieldTexture(texture)
+    }
+    // The wall outline follows the new heights: the corners near the cells
+    // that changed, or every corner after a full re-upload (issue #973).
+    playbackOutlineRef.current?.invalidate(uploaded ? region : undefined)
+    playbackWinnersRef.current?.invalidate(uploaded ? region : undefined)
+    controller.clearDirtyRegion()
+    needsRenderRef.current = true
   }, [])
 
 
@@ -953,25 +865,52 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       return
     }
     const pose = controller.getPose()
+    const frame = wrappedFrameRef.current
     // Store latest pose for UI readout — read by throttled state updater
     latestPoseRef.current = pose
     // Toolpath (x, y, z) → world (x, z, y): the viewport treats world Y as vertical.
-    tool.position.set(pose.x, pose.z, pose.y)
+    if (frame) tool.position.copy(simulationToolPoint(pose, frame))
+    else tool.position.set(pose.x, pose.z, pose.y)
+    if (frame && barTurnRef.current) {
+      const angle = simulationBarAngle(pose, frame)
+      turnSimulationBar(barTurnRef.current.pivot, angle, frame)
+      viewportRef.current?.setAttribute('data-simulation-bar-angle', angle.toFixed(3))
+    }
+    needsRenderRef.current = true
+  }, [])
+
+  /**
+   * Refresh the playback's removed-cell evidence from its live grid. Progress 0
+   * of a playback opened on an operation is the prior operation's material, so
+   * this is what tells the browser smoke test "prior rough", not virgin stock.
+   * Called on the same ~10 Hz cadence as the readout, and immediately on a
+   * reset/seek so the evidence never lags the visible state.
+   */
+  const syncPlaybackStats = useCallback(() => {
+    const controller = playbackControllerRef.current
+    setPlaybackStats(controller ? playbackGridStats(controller.liveGrid) : null)
   }, [])
 
   const resetPlaybackRuntime = useCallback((building: boolean) => {
     cancelAnimationFrame(playbackFrameRef.current)
     playbackFrameRef.current = 0
+    cancelAnimationFrame(seekFrameRef.current)
+    seekFrameRef.current = 0
+    pendingSeekFractionRef.current = null
     playbackLastTimeRef.current = 0
-    playbackLastRebuildRef.current = 0
     isPlayingRef.current = false
     setIsPlaying(false)
     setIsPlaybackReady(false)
     setIsPlaybackBuilding(building)
     latestProgressRef.current = 0
     latestPoseRef.current = EMPTY_PLAYBACK_POSE
+    const frame = wrappedFrameRef.current
+    if (barTurnRef.current && frame) turnSimulationBar(barTurnRef.current.pivot, 0, frame)
+    viewportRef.current?.setAttribute('data-simulation-bar-angle', '0.000')
     setPlaybackProgress(0)
     setDisplayPose(EMPTY_PLAYBACK_POSE)
+    setPlaybackSurfaceMounted(false)
+    setPlaybackStats(null)
   }, [])
 
   useEffect(() => {
@@ -981,16 +920,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
 
     if (!playbackEnabled || !playbackInput) {
-      if (playbackMaterialMeshRef.current) {
-        scene.remove(playbackMaterialMeshRef.current)
-        disposeSceneObject(playbackMaterialMeshRef.current)
-        playbackMaterialMeshRef.current = null
-      }
-      if (playbackBoundaryMeshRef.current) {
-        scene.remove(playbackBoundaryMeshRef.current)
-        disposeSceneObject(playbackBoundaryMeshRef.current)
-        playbackBoundaryMeshRef.current = null
-      }
+      disposePlaybackScene()
       if (playbackHeightfieldTextureRef.current) {
         playbackHeightfieldTextureRef.current.dispose()
         playbackHeightfieldTextureRef.current = null
@@ -1002,6 +932,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
       playbackControllerRef.current = null
       resetPlaybackRuntime(false)
+      needsRenderRef.current = true
       return
     }
 
@@ -1016,7 +947,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       if (cancelled) return
 
       const controller = new PlaybackController(
-        playbackInput.baseGrid,
+        playbackInput.getBaseGrid(),
         playbackInput.moves,
         {
           toolType: playbackInput.toolType,
@@ -1035,31 +966,31 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       playbackControllerRef.current = controller
 
       const grid = controller.liveGrid
-      const heightfieldTexture = createHeightfieldTexture(grid)
-      playbackHeightfieldTextureRef.current = heightfieldTexture
-      const color = stockColor ? new THREE.Color(stockColor) : new THREE.Color(0xb5beca)
-      const material = createHeightfieldMaterial(heightfieldTexture, grid, color)
-      const surface = buildHeightfieldSurfaceObject(grid, material)
-      scene.add(surface)
-      playbackMaterialMeshRef.current = surface
+      const color = stockColor ? new THREE.Color(stockColor) : new THREE.Color(threePalette.stockDefault)
+      const frame = wrappedFrameRef.current
+      const parent = barTurnRef.current?.content ?? scene
 
-      // Guarded fallback for very high detail: the shader-driven mesh emits
-      // ~18 verts/cell, so >SHADER_DRIVEN_BOUNDARY_MAX_CELLS would allocate
-      // hundreds of MB. Fall back to the static dynamic-profile boundary
-      // (build-once, no rebuilds) at the cost of cosmetic walls not appearing
-      // at brand-new cut-through cells. Better than OOMing.
-      const totalCells = grid.cols * grid.rows
-      if (totalCells <= SHADER_DRIVEN_BOUNDARY_MAX_CELLS) {
-        const boundaryMaterial = createShaderDrivenBoundaryMaterial(heightfieldTexture, grid, color)
-        const boundary = buildShaderDrivenBoundaryObject(grid, boundaryMaterial)
-        scene.add(boundary)
-        playbackBoundaryMeshRef.current = boundary
-      } else {
-        const boundaryMaterial = createDynamicBoundaryMaterial(heightfieldTexture, grid, color)
-        const boundary = buildDynamicProfileBoundaryObject(grid, boundaryMaterial)
-        scene.add(boundary)
-        playbackBoundaryMeshRef.current = boundary
-      }
+      // The same complete scene the static view mounts, including the fixed
+      // lower half of a flat round bar; only the upper heightfield changes
+      // during playback (issue #1049).
+      const built = buildSimulationStockScene(grid, color, frame, flatRoundBarRef.current, squareBlankSideRef.current)
+      parent.add(built.group)
+      // Same mounted-scene truth as the static view (issue #1049): the
+      // playback attributes follow the group's real parent.
+      const sceneMounted = built.group.parent === parent
+      playbackSceneGroupRef.current = built.group
+      playbackHeightfieldTextureRef.current = built.heightfieldTexture
+      playbackOutlineRef.current = built.outline
+      playbackWinnersRef.current = built.winners
+      const progress = controller.getWinnerProgress()
+      built.winners?.setProgress(progress.index, progress.fraction)
+      playbackMaterialMeshRef.current = built.surface
+      playbackBoundaryMeshRef.current = built.boundary
+      playbackFlatRoundBarLowerHalfRef.current = built.lowerHalf
+      built.surface.updateWorldMatrix(true, false)
+      const fitBounds = new THREE.Box3().setFromObject(built.surface)
+      setPlaybackSurfaceMounted(sceneMounted)
+      setPlaybackLowerHalfMounted(sceneMounted && built.lowerHalf !== null)
 
       const tool = buildToolMesh({
         toolType: playbackInput.toolType,
@@ -1067,13 +998,19 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
         vBitAngle: playbackInput.vBitAngle,
         cutLength: playbackInput.toolCutLength,
         shankLength: playbackInput.toolShankLength,
+        threePalette,
       })
       scene.add(tool)
       toolMeshRef.current = tool
 
-      latestProgressRef.current = 0
-      setPlaybackProgress(0)
+      latestProgressRef.current = controller.totalPathLength > 0 ? controller.getDistanceTraveled() / controller.totalPathLength : 0
+      setPlaybackProgress(latestProgressRef.current)
+      setPlaybackStats(playbackGridStats(grid))
       updateToolMeshPose()
+      if (barRef.current && !hasAutoFramedRef.current && fitBounds && !fitBounds.isEmpty()) {
+        controlsRef.current?.fitToBounds(fitBounds, true)
+        hasAutoFramedRef.current = true
+      }
       setIsPlaybackReady(true)
       setIsPlaybackBuilding(false)
     })
@@ -1081,16 +1018,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     return () => {
       cancelled = true
       cancelAnimationFrame(buildHandle)
-      if (playbackMaterialMeshRef.current) {
-        scene.remove(playbackMaterialMeshRef.current)
-        disposeSceneObject(playbackMaterialMeshRef.current)
-        playbackMaterialMeshRef.current = null
-      }
-      if (playbackBoundaryMeshRef.current) {
-        scene.remove(playbackBoundaryMeshRef.current)
-        disposeSceneObject(playbackBoundaryMeshRef.current)
-        playbackBoundaryMeshRef.current = null
-      }
+      disposePlaybackScene()
       if (playbackHeightfieldTextureRef.current) {
         playbackHeightfieldTextureRef.current.dispose()
         playbackHeightfieldTextureRef.current = null
@@ -1103,7 +1031,8 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       playbackControllerRef.current = null
       setIsPlaybackReady(false)
     }
-  }, [playbackEnabled, playbackInput, resetPlaybackRuntime, stockColor, updateToolMeshPose])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is from stable theme; adding rebuilds on toggle. `frameKey` and `flatRoundBarKey` stand in for the objects read through refs; `barRef` and `squareBlankSideRef` are read at build time. `disposePlaybackScene` is stable.
+  }, [playbackEnabled, playbackInput, resetPlaybackRuntime, stockColor, updateToolMeshPose, frameKey, flatRoundBarKey])
 
   useEffect(() => {
     if (!playbackEnabled || !isPlaying) {
@@ -1118,7 +1047,6 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
 
     playbackLastTimeRef.current = performance.now()
-    playbackLastRebuildRef.current = performance.now()
 
     const tick = () => {
       const controllerInner = playbackControllerRef.current
@@ -1138,22 +1066,19 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       const step = playbackMaxStepRef.current > 0
         ? Math.min(requested, playbackMaxStepRef.current)
         : requested
-      const gridChanged = controllerInner.advance(step)
+      controllerInner.advance(step)
       updateToolMeshPose()
-
-      if (gridChanged && now - playbackLastRebuildRef.current >= PLAYBACK_REBUILD_INTERVAL_MS) {
-        rebuildPlaybackGeometry()
-        playbackLastRebuildRef.current = now
-      }
+      flushPlaybackGridToGpu()
 
       latestProgressRef.current = controllerInner.totalPathLength > 0
         ? controllerInner.getDistanceTraveled() / controllerInner.totalPathLength
         : 1
 
       if (controllerInner.isFinished()) {
-        rebuildPlaybackGeometry()
+        flushPlaybackGridToGpu()
 
         setPlaybackProgress(latestProgressRef.current)
+        syncPlaybackStats()
         setIsPlaying(false)
         playbackFrameRef.current = 0
         return
@@ -1168,7 +1093,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       cancelAnimationFrame(playbackFrameRef.current)
       playbackFrameRef.current = 0
     }
-  }, [isPlaying, playbackEnabled, rebuildPlaybackGeometry, updateToolMeshPose])
+  }, [isPlaying, playbackEnabled, flushPlaybackGridToGpu, updateToolMeshPose, syncPlaybackStats])
 
   // Convert a toolpath pose to machine-relative coordinates.
   // X and Z follow the usual origin-relative subtraction.
@@ -1183,6 +1108,19 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     feedScale: pose.feedScale,
   }), [origin.x, origin.y, origin.z])
 
+  // The readout pose. A flat setup shows the origin-relative tool position it
+  // always did. The bar view shows the tool as the program has it — the wrapped
+  // point in the real project origin, plus the program's own angle — so Y reads
+  // the bar's centreline and Z the real height (issue #395).
+  const toReadoutPose = useCallback((pose: PlaybackPose): PlaybackPose => {
+    const currentBar = barRef.current
+    const frame = wrappedFrameRef.current
+    if (currentBar && frame) {
+      return { ...barReadout(pose, frame, currentBar.origin), moveKind: pose.moveKind, feedScale: pose.feedScale }
+    }
+    return toOriginRelative(pose)
+  }, [toOriginRelative])
+
   // Throttled state update: pose + progress are written to refs every RAF frame,
   // flushed to React state at ~10 Hz so the UI readout stays responsive without
   // triggering a React re-render on every animation frame. Coupling setState to
@@ -1193,15 +1131,16 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
 
     // Immediately reflect the initial pose (handles seek while paused).
-    setDisplayPose(toOriginRelative(latestPoseRef.current))
+    setDisplayPose(toReadoutPose(latestPoseRef.current))
 
     const interval = setInterval(() => {
-      setDisplayPose(toOriginRelative(latestPoseRef.current))
+      setDisplayPose(toReadoutPose(latestPoseRef.current))
       setPlaybackProgress(latestProgressRef.current)
+      syncPlaybackStats()
     }, 100)
 
     return () => clearInterval(interval)
-  }, [playbackEnabled, toOriginRelative])
+  }, [playbackEnabled, toReadoutPose, syncPlaybackStats])
 
   useEffect(() => {
     if (playbackEnabled && (mode !== 'selected' || !playbackInput)) {
@@ -1228,13 +1167,14 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
     if (controller.isFinished()) {
       controller.reset()
-      rebuildPlaybackGeometry()
+      flushPlaybackGridToGpu()
       latestProgressRef.current = 0
       setPlaybackProgress(0)
+      syncPlaybackStats()
       updateToolMeshPose()
     }
     setIsPlaying((current) => !current)
-  }, [rebuildPlaybackGeometry, updateToolMeshPose])
+  }, [flushPlaybackGridToGpu, updateToolMeshPose, syncPlaybackStats])
 
   const handleStop = useCallback(() => {
     const controller = playbackControllerRef.current
@@ -1243,23 +1183,39 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
     setIsPlaying(false)
     controller.reset()
-    rebuildPlaybackGeometry()
+    flushPlaybackGridToGpu()
     updateToolMeshPose()
     latestProgressRef.current = 0
     setPlaybackProgress(0)
-  }, [rebuildPlaybackGeometry, updateToolMeshPose])
+    syncPlaybackStats()
+  }, [flushPlaybackGridToGpu, updateToolMeshPose, syncPlaybackStats])
 
+  // Scrubbing fires a change event per mousemove; each engine seek can replay a
+  // large slice of the toolpath. Coalesce to one seek per animation frame: the
+  // slider position updates immediately, the engine applies the latest
+  // requested fraction on the next RAF. Forward drags are incremental in the
+  // controller (cuts are monotonic), so only leftward drags pay for a replay.
   const handleSeek = useCallback((fraction: number) => {
-    const controller = playbackControllerRef.current
-    if (!controller) {
-      return
-    }
-    controller.seekToFraction(fraction)
-    rebuildPlaybackGeometry()
-    updateToolMeshPose()
     latestProgressRef.current = fraction
     setPlaybackProgress(fraction)
-  }, [rebuildPlaybackGeometry, updateToolMeshPose])
+    pendingSeekFractionRef.current = fraction
+    if (seekFrameRef.current) {
+      return
+    }
+    seekFrameRef.current = requestAnimationFrame(() => {
+      seekFrameRef.current = 0
+      const controller = playbackControllerRef.current
+      const pending = pendingSeekFractionRef.current
+      pendingSeekFractionRef.current = null
+      if (!controller || pending === null) {
+        return
+      }
+      controller.seekToFraction(pending)
+      flushPlaybackGridToGpu()
+      updateToolMeshPose()
+      syncPlaybackStats()
+    })
+  }, [flushPlaybackGridToGpu, updateToolMeshPose, syncPlaybackStats])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1267,25 +1223,34 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       return
     }
 
-    disposeClampMeshes(scene)
+    disposeClampMeshes()
 
-    if (clamps.length === 0) {
+    // `wrappedFrame` present means the bar view (issue #395 G3), so the bar's
+    // own visible fixtures and real round stock are what is drawn; otherwise
+    // the flat setup's clamp list and stock are.
+    const frame = wrappedFrameRef.current
+    const currentBar = barRef.current
+    const visibleClamps = frame && currentBar ? currentBar.clamps : clamps
+    if (visibleClamps.length === 0) {
       return
     }
 
     const collidingClampIdSet = new Set(collidingClampIds)
-    const nextClampMeshes = clamps.map((clamp) =>
-      buildClampMesh(clamp, clamp.id === selectedClampId, collidingClampIdSet.has(clamp.id)),
+    const nextClampMeshes = visibleClamps.map((clamp) =>
+      buildClampMesh(clamp, clamp.id === selectedClampId, collidingClampIdSet.has(clamp.id), units, threePalette, frame && currentBar ? currentBar.stock : stock),
     )
+    const parent = barTurnRef.current?.content ?? scene
     for (const mesh of nextClampMeshes) {
-      scene.add(mesh)
+      parent.add(mesh)
     }
     clampObjectsRef.current = nextClampMeshes
+    needsRenderRef.current = true
 
     return () => {
-      disposeClampMeshes(scene)
+      disposeClampMeshes()
     }
-  }, [clamps, collidingClampIds, disposeClampMeshes, selectedClampId])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is from stable theme; adding rebuilds on toggle. `frameKey` stands in for the frame object (read through its ref) so a rebuilt identical frame does not rebuild the fixtures.
+  }, [clamps, collidingClampIds, disposeClampMeshes, selectedClampId, units, stock, frameKey])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1294,7 +1259,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     }
 
     disposeOriginMesh(scene)
-    if (!origin.visible || !simulation) {
+    if (!viewOrigin.visible || !simulation) {
       return
     }
 
@@ -1308,14 +1273,16 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       ) * 0.05,
       0.05,
     )
-    const triad = buildOriginTriad(origin, axisSize)
+    const triad = buildOriginTriad(viewOrigin, axisSize, threePalette)
     scene.add(triad)
     originObjectRef.current = triad
+    needsRenderRef.current = true
 
     return () => {
       disposeOriginMesh(scene)
     }
-  }, [disposeOriginMesh, origin, simulation])
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is from stable theme; adding rebuilds on toggle
+  }, [disposeOriginMesh, viewOrigin, simulation])
 
   // Reset camera on project change so the viewport doesn't keep the previous
   // project's camera position/orientation when a new project is created.
@@ -1328,9 +1295,14 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
     // Wait for any pending simulation build (debounced 150ms) to complete,
     // then auto-frame if a mesh exists.
     const timer = setTimeout(() => {
-      const object = objectRef.current
+      const object = objectRef.current ?? null
       if (object) {
+        object.updateWorldMatrix(true, false)
         const bounds = new THREE.Box3().setFromObject(object)
+        // The flat round bar's lower half is its own mesh (#1049); frame it too.
+        if (!barRef.current && flatRoundBarLowerHalfRef.current) {
+          bounds.expandByObject(flatRoundBarLowerHalfRef.current)
+        }
         if (!bounds.isEmpty()) {
           controls.fitToBounds(bounds, true)
           hasAutoFramedRef.current = true
@@ -1360,36 +1332,49 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       }
     : null
 
+  // The fresh-stock explanation is an info button at the end of the toolbar
+  // (issue #1112 F3), not a full-width line under it.
+  const setupNote = setup?.freshStockNote
+    ? t('viewport.sim.freshStockNote', { setup: setup.name })
+    : null
+
   return (
-    <div className="simulation-viewport">
+    <div
+      ref={viewportRef}
+      className="simulation-viewport"
+      data-simulation-view={simulationView}
+      data-simulation-bar-angle="0.000"
+      // Read by the setup simulation e2e (issue #947): which setup is shown
+      // and what the heightfield removed, without sampling WebGL pixels.
+      data-simulation-setup={setup?.id}
+      data-simulation-removed-cells={simulation?.stats.removedCellCount}
+      data-simulation-min-z={simulation?.stats.minTopZ}
+      // The mounted surface, shared by every bar shape (#1016 C2). A shape that
+      // skipped the heightfield would leave these unset.
+      data-simulation-surface={staticSurfaceMounted ? 'heightfield' : undefined}
+      data-simulation-playback-surface={playbackSurfaceMounted ? 'heightfield' : undefined}
+      // A flat round bar's static lower half (issue #1049). A block, square
+      // blank or Around setup leaves this unset.
+      data-simulation-lower-half={staticLowerHalfMounted ? 'round-bar' : undefined}
+      data-simulation-playback-lower-half={playbackLowerHalfMounted ? 'round-bar' : undefined}
+      // Playback evidence read by the square playback smoke test: progress 0 on
+      // an operation is its prior operation's material, not virgin stock, and
+      // the end of the path has removed more.
+      data-simulation-playback-progress={playbackEnabled ? playbackProgress.toFixed(6) : undefined}
+      data-simulation-playback-removed-cells={
+        playbackEnabled && playbackStats !== null ? playbackStats.removedCells : undefined
+      }
+      data-simulation-playback-min-z={
+        playbackEnabled && playbackStats !== null ? playbackStats.minTopZ : undefined
+      }
+    >
       <div ref={mountRef} className="simulation-viewport__canvas" />
       {(isComputing || isPlaybackBuilding) && (
         <div className="simulation-viewport__computing-overlay">
           <div className="simulation-viewport__spinner" />
         </div>
       )}
-      {webglStatus === 'unavailable' && (
-        <div className="simulation-viewport__webgl-overlay">
-          <div className="simulation-viewport__webgl-message">
-            <strong>3D simulation isn&apos;t available</strong>
-            <p>
-              This view requires WebGL2, which your browser or graphics driver did not provide.
-              Try updating your browser or enabling hardware acceleration in its settings.
-            </p>
-          </div>
-        </div>
-      )}
-      {webglStatus === 'context-lost' && (
-        <div className="simulation-viewport__webgl-overlay">
-          <div className="simulation-viewport__webgl-message">
-            <strong>3D graphics context lost</strong>
-            <p>
-              Waiting for the browser to restore it — playback has been paused.
-              If this message persists, reload the app.
-            </p>
-          </div>
-        </div>
-      )}
+      <WebglStatusOverlay status={webglStatus} view="simulation" />
       {zoomWindowActive && (
         <div
           className="viewport-zoom-select-overlay"
@@ -1441,24 +1426,24 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
       )}
       <div className="viewport-presets">
         <div className="viewport-presets__group viewport-presets__group--status">
-          <div className="simulation-mode-toggle" role="tablist" aria-label="Simulation mode">
+          <div className="simulation-mode-toggle" role="tablist" aria-label={t('viewport.sim.modeLabel')}>
             <button
               className={`simulation-mode-toggle__btn ${mode === 'selected' ? 'simulation-mode-toggle__btn--active' : ''}`}
               type="button"
               onClick={() => onModeChange('selected')}
             >
-              Selected
+              {t('viewport.sim.modeSelected')}
             </button>
             <button
               className={`simulation-mode-toggle__btn ${mode === 'visible' ? 'simulation-mode-toggle__btn--active' : ''}`}
               type="button"
               onClick={() => onModeChange('visible')}
             >
-              Visible
+              {t('viewport.sim.modeVisible')}
             </button>
           </div>
-          <label className="simulation-detail-control" title="Simulation detail">
-            <span className="simulation-detail-control__label">Detail</span>
+          <label className="simulation-detail-control" title={t('viewport.sim.detailTitle')}>
+            <span className="simulation-detail-control__label">{t('viewport.sim.detailLabel')}</span>
             <input
               className="simulation-detail-control__slider"
               type="range"
@@ -1476,35 +1461,80 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
             onClick={handlePlaybackToggle}
             disabled={mode !== 'selected' || !playbackInput || webglStatus === 'unavailable'}
             title={mode !== 'selected'
-              ? 'Switch to Selected mode to use Tool playback'
+              ? t('viewport.sim.playToolDisabledMode')
               : !playbackInput
-                ? 'Select an operation with a valid toolpath to play'
-                : 'Toggle tool playback'}
+                ? t('viewport.sim.playToolDisabledNoOp')
+                : t('viewport.sim.playToolToggle')}
           >
-            Play Tool
+            {t('viewport.sim.playTool')}
           </button>
         </div>
         <div className="viewport-presets__group viewport-presets__group--views">
-          <div className="preset-btn-panel">
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('top')} title="Top view" type="button"><Icon id="view-top" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('bottom')} title="Bottom view" type="button"><Icon id="view-bottom" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('front')} title="Front view" type="button"><Icon id="view-front" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('back')} title="Back view" type="button"><Icon id="view-back" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('right')} title="Right view" type="button"><Icon id="view-right" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('left')} title="Left view" type="button"><Icon id="view-left" size={16} /></button>
-            <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('iso')} title="Isometric view" type="button"><Icon id="view-iso" size={16} /></button>
-          </div>
+          <ViewPresetMenu
+            activePreset={activePreset}
+            onSelect={(preset) => controlsRef.current?.setPreset(preset)}
+            onFit={() => zoomToModel()}
+            onReset={() => {
+              controlsRef.current?.reset()
+              zoomToModel()
+            }}
+          />
         </div>
+        <SimulationSetupInfo note={setupNote} />
       </div>
       {playbackEnabled && playbackInput && (
-        <div className="simulation-playback-bar">
+        <div
+          className={`simulation-playback-bar${barPosition ? ' simulation-playback-bar--dragged' : ''}`}
+          style={barPosition ? { left: barPosition.x, top: barPosition.y } : undefined}
+        >
+          <div
+            className="simulation-playback-bar__handle"
+            onPointerDown={(event) => {
+              if (event.button !== 0) return
+              event.preventDefault()
+              event.currentTarget.setPointerCapture(event.pointerId)
+              const bar = event.currentTarget.parentElement
+              const rect = bar?.getBoundingClientRect()
+              barDragRef.current = {
+                pointerId: event.pointerId,
+                startX: event.clientX,
+                startY: event.clientY,
+                startBarX: rect?.left ?? event.clientX,
+                startBarY: rect?.top ?? event.clientY,
+              }
+            }}
+            onPointerMove={(event) => {
+              const drag = barDragRef.current
+              if (!drag || drag.pointerId !== event.pointerId) return
+              event.preventDefault()
+              setBarPosition({
+                x: Math.max(0, Math.min(window.innerWidth - 200, drag.startBarX + event.clientX - drag.startX)),
+                y: Math.max(0, Math.min(window.innerHeight - 40, drag.startBarY + event.clientY - drag.startY)),
+              })
+            }}
+            onPointerUp={(event) => {
+              const drag = barDragRef.current
+              if (!drag || drag.pointerId !== event.pointerId) return
+              event.preventDefault()
+              barDragRef.current = null
+              try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+            }}
+            onPointerCancel={(event) => {
+              const drag = barDragRef.current
+              if (!drag || drag.pointerId !== event.pointerId) return
+              barDragRef.current = null
+              try { event.currentTarget.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+            }}
+          >
+            ⠿
+          </div>
           <div className="simulation-playback-bar__controls">
             <button
               type="button"
               className="simulation-playback-bar__btn simulation-playback-bar__btn--primary"
               onClick={handlePlayPause}
               disabled={playbackControlsDisabled}
-              title={isPlaying ? 'Pause' : 'Play'}
+              title={isPlaying ? t('viewport.sim.pause') : t('viewport.sim.play')}
             >
               {isPlaying ? '❚❚' : '▶'}
             </button>
@@ -1513,7 +1543,7 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
               className="simulation-playback-bar__btn"
               onClick={handleStop}
               disabled={playbackControlsDisabled}
-              title="Stop & reset"
+              title={t('viewport.sim.stop')}
             >
               ■
             </button>
@@ -1530,18 +1560,18 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
               value={Math.round(playbackProgress * 1000)}
               onChange={(event) => handleSeek(Number(event.target.value) / 1000)}
               disabled={playbackControlsDisabled}
-              aria-label="Playback progress"
+              aria-label={t('viewport.sim.progressAria')}
             />
           </div>
           <label
             className="simulation-playback-bar__speed simulation-playback-bar__speed--slider"
             title={
               playbackInput.feedPerSecond && playbackInput.feedPerSecond > 0
-                ? `Speed multiplier of operation feed (${formatSpeedLabel(baseSpeed, playbackUnits)} = 1×). Current: ${formatMultiplierLabel(playbackMultiplier)}`
-                : `Speed multiplier of fallback feed (${formatSpeedLabel(baseSpeed, playbackUnits)} = 1×). Current: ${formatMultiplierLabel(playbackMultiplier)}`
+                ? t('viewport.sim.speedTooltipFeed', { feed: formatSpeedLabel(baseSpeed, playbackUnits), multiplier: formatMultiplierLabel(playbackMultiplier) })
+                : t('viewport.sim.speedTooltipFallback', { feed: formatSpeedLabel(baseSpeed, playbackUnits), multiplier: formatMultiplierLabel(playbackMultiplier) })
             }
           >
-            <span>Speed</span>
+            <span>{t('viewport.sim.speedLabel')}</span>
             <input
               type="range"
               min={0}
@@ -1550,14 +1580,14 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
               value={multiplierToSliderPosition(playbackMultiplier)}
               onChange={(event) => setPlaybackMultiplier(sliderPositionToMultiplier(Number(event.target.value)))}
               disabled={playbackControlsDisabled}
-              aria-label="Playback speed multiplier"
+              aria-label={t('viewport.sim.speedAria')}
             />
           </label>
           <label
             className="simulation-playback-bar__speed"
-            title="Maximum distance the tool advances per frame. Smaller = smoother motion, larger = faster playback."
+            title={t('viewport.sim.stepTooltip')}
           >
-            <span>Step</span>
+            <span>{t('viewport.sim.stepLabel')}</span>
             <select
               value={playbackMaxStep}
               onChange={(event) => setPlaybackMaxStep(Number(event.target.value))}
@@ -1569,26 +1599,48 @@ export const SimulationViewport = forwardRef<SimulationViewportHandle, Simulatio
             </select>
           </label>
           <div className="simulation-playback-bar__xyz">
-            <span className="simulation-playback-bar__xyz-label">X</span>
-            <span className="simulation-playback-bar__xyz-value">{formatCoord(displayPose.x, playbackUnits)}</span>
-            <span className="simulation-playback-bar__xyz-label">Y</span>
-            <span className="simulation-playback-bar__xyz-value">{formatCoord(displayPose.y, playbackUnits)}</span>
-            <span className="simulation-playback-bar__xyz-label">Z</span>
-            <span className="simulation-playback-bar__xyz-value">{formatCoord(displayPose.z, playbackUnits)}</span>
+            <div className="simulation-playback-bar__coord">
+              <span className="simulation-playback-bar__coord-label">X</span>
+              <span className="simulation-playback-bar__coord-value">{formatCoord(displayPose.x, playbackUnits)}</span>
+            </div>
+            <div className="simulation-playback-bar__coord">
+              <span className="simulation-playback-bar__coord-label">Y</span>
+              <span className="simulation-playback-bar__coord-value">{formatCoord(displayPose.y, playbackUnits)}</span>
+            </div>
+            <div className="simulation-playback-bar__coord">
+              <span className="simulation-playback-bar__coord-label">Z</span>
+              <span className="simulation-playback-bar__coord-value">{formatCoord(displayPose.z, playbackUnits)}</span>
+            </div>
+            {bar && (
+              // The bar view's A axis (issue #395). The program's angle in
+              // degrees, never reduced to one turn, so a 1.5-turn pass reads up
+              // to 540°. A flat setup has no A axis and shows no cell.
+              <div className="simulation-playback-bar__coord simulation-playback-bar__coord--a">
+                <span className="simulation-playback-bar__coord-label">A</span>
+                <span className="simulation-playback-bar__coord-value">
+                  {displayPose.a !== undefined ? `${displayPose.a.toFixed(3)}°` : '—'}
+                </span>
+              </div>
+            )}
           </div>
           <div
             className="simulation-playback-bar__feed"
-            title="Cutting feed of the current move. Reduced slotting pocket cuts show their scaled feed here; the dot colour marks the move kind (rapids have no feed)."
+            title={t('viewport.sim.feedTooltip')}
           >
             <span
               className={`simulation-playback-bar__move-kind simulation-playback-bar__move-kind--${displayPose.moveKind ?? 'none'}`}
-              title={displayPose.moveKind ?? 'Idle'}
+              title={t('viewport.sim.moveKindIdle')}
             />
             <span className="simulation-playback-bar__feed-value">
               {(() => {
                 const feed = currentFeedPerSecond(displayPose, playbackInput.feedPerSecond, playbackInput.plungeFeedPerSecond)
-                return feed !== null ? formatSpeedLabel(feed, playbackUnits) : '—'
+                if (feed !== null) return formatSpeedLabel(feed, playbackUnits)
+                if (isPlaying && displayPose.moveKind === 'rapid') return 'Rapid'
+                return '—'
               })()}
+            </span>
+            <span className="simulation-playback-bar__engagement">
+              {displayPose.feedScale !== undefined ? `${Math.round(displayPose.feedScale * 100)}%` : '100%'}
             </span>
           </div>
         </div>

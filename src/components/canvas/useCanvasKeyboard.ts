@@ -24,32 +24,40 @@ import {
 import type {
   PendingAddTool,
   PendingDimensionTool,
+  FeatureDistributionPickTarget,
+  PendingFeatureDistribution,
   PendingMoveTool,
   PendingOffsetTool,
+  TextLayoutPickTarget,
   PendingShapeActionTool,
   PendingSketchEdit,
   PendingTransformTool,
   SelectionState,
   SketchControlRef,
+  SketchEditTool,
   TapeMeasureState,
+  PendingTextLayout,
 } from '../../store/types'
-import type { Point, Project, SketchFeature } from '../../types/project'
+import type { Point, Project } from '../../types/project'
 import type { FeatureClipboardPayload } from '../../platform/featureClipboard'
 import { formatLength } from '../../utils/units'
 import { buildArcSegmentFromThreePoints } from './draftHelpers'
 import { resolveOffsetPreview } from './draftGeometry'
 import {
   computeRotateDegreesFromPreview,
+  formatDirectionAngle,
   computeScaleFactorFromPreview,
   type OperationDimEdit,
 } from './manualEntry'
 import type { ResolvedSnap } from './snappingHelpers'
-import { computeViewTransform, type SketchViewState } from './viewTransform'
+import { computeSketchViewTransform, type SketchViewState } from './viewTransform'
+import { faceAngles } from '../../store/helpers/activeFace'
 import type { ConstraintWorkflow } from './useConstraintWorkflow'
 import type { DimensionEditWorkflow } from './useDimensionEditWorkflow'
 import type { FilletWorkflow } from './useFilletWorkflow'
 import type { MoveWorkflow } from './useMoveWorkflow'
 import type { TransformExactWorkflow } from './useTransformExactWorkflow'
+import { resolveFeatureInstance, resolveFeatureInstances } from '../../store/helpers/resolveFeatures'
 
 interface PendingPreviewPoint {
   point: Point
@@ -73,6 +81,11 @@ export interface CanvasKeyboardCtx {
   pendingMoveRef: MutableRefObject<PendingMoveTool | null>
   pendingTransformRef: MutableRefObject<PendingTransformTool | null>
   pendingOffsetRef: MutableRefObject<PendingOffsetTool | null>
+  pendingFeatureDistributionRef: MutableRefObject<PendingFeatureDistribution | null>
+  setTextLayoutPickTarget: (target: TextLayoutPickTarget) => void
+  setTextLayoutCenter: (center: Point | null) => void
+  cancelTextLayout: () => void
+  pendingTextLayoutRef: MutableRefObject<PendingTextLayout | null>
   pendingShapeActionRef: MutableRefObject<PendingShapeActionTool | null>
   pendingSketchEditRef: MutableRefObject<PendingSketchEdit | null>
   viewStateRef: MutableRefObject<SketchViewState>
@@ -92,6 +105,7 @@ export interface CanvasKeyboardCtx {
   originPreviewPointRef: MutableRefObject<PendingPreviewPoint | null>
   hoveredEditControlRef: MutableRefObject<SketchControlRef | null>
   canvasRef: RefObject<HTMLCanvasElement | null>
+  overlapFeaturePickerOpen: boolean
 
   dimEdit: DimensionEditWorkflow
   constraint: ConstraintWorkflow
@@ -113,9 +127,12 @@ export interface CanvasKeyboardCtx {
   cancelPendingMove: () => void
   cancelPendingTransform: () => void
   cancelPendingOffset: () => void
+  cancelFeatureDistribution: () => void
+  setFeatureDistributionPickTarget: (target: FeatureDistributionPickTarget) => void
   confirmCutCutters: () => void
   cancelPendingShapeAction: () => void
-  cancelPendingSketchEdit: () => void
+  setSketchEditTool: (tool: SketchEditTool | null) => void
+  cancelOverlapFeaturePicker: () => void
   completePendingMove: (toPoint: Point, copyCount?: number) => void
   completePendingShapeAction: () => void
   beginHistoryTransaction: () => void
@@ -128,6 +145,8 @@ export interface CanvasKeyboardCtx {
   setPendingTransformPreviewPointRef: (nextPoint: PendingPreviewPoint | null) => void
   setPendingOffsetPreviewPointRef: (nextPoint: PendingPreviewPoint | null) => void
   setPendingOffsetRawPreviewPointRef: (nextPoint: PendingPreviewPoint | null) => void
+  setPendingShapeActionKeepOriginals: (keepOriginals: boolean) => void
+  setPendingTransformKeepOriginals: (keepOriginals: boolean) => void
   setCopyCountDraft: Dispatch<SetStateAction<string>>
   setOperationDimEdit: Dispatch<SetStateAction<OperationDimEdit | null>>
   copyCountDraft: string
@@ -146,6 +165,11 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     pendingMoveRef,
     pendingTransformRef,
     pendingOffsetRef,
+    pendingFeatureDistributionRef,
+    setTextLayoutPickTarget,
+    setTextLayoutCenter,
+    cancelTextLayout,
+    pendingTextLayoutRef,
     pendingShapeActionRef,
     pendingSketchEditRef,
     viewStateRef,
@@ -165,6 +189,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     originPreviewPointRef,
     hoveredEditControlRef,
     canvasRef,
+    overlapFeaturePickerOpen,
     dimEdit,
     constraint,
     move,
@@ -184,9 +209,12 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     cancelPendingMove,
     cancelPendingTransform,
     cancelPendingOffset,
+    cancelFeatureDistribution,
+    setFeatureDistributionPickTarget,
     confirmCutCutters,
     cancelPendingShapeAction,
-    cancelPendingSketchEdit,
+    setSketchEditTool,
+    cancelOverlapFeaturePicker,
     completePendingMove,
     completePendingShapeAction,
     beginHistoryTransaction,
@@ -198,6 +226,8 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     setPendingTransformPreviewPointRef,
     setPendingOffsetPreviewPointRef,
     setPendingOffsetRawPreviewPointRef,
+    setPendingShapeActionKeepOriginals,
+    setPendingTransformKeepOriginals,
     setCopyCountDraft,
     setOperationDimEdit,
     copyCountDraft,
@@ -213,8 +243,15 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     const pendingMove = pendingMoveRef.current
     const pendingTransform = pendingTransformRef.current
     const pendingOffset = pendingOffsetRef.current
+    const pendingFeatureDistribution = pendingFeatureDistributionRef.current
     const pendingShapeAction = pendingShapeActionRef.current
     const viewState = viewStateRef.current
+
+    if (event.key === 'Escape' && overlapFeaturePickerOpen) {
+      event.preventDefault()
+      cancelOverlapFeaturePicker()
+      return
+    }
 
     // ── Measure & dimension tools ──
     if (event.key === 'Escape' && tapeMeasureRef.current) {
@@ -304,7 +341,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
           const dx = previewPoint.x - fromPoint.x
           const dy = previewPoint.y - fromPoint.y
           const len = Math.hypot(dx, dy)
-          const angleDeg = Math.atan2(dy, dx) * (180 / Math.PI)
+          const angleText = formatDirectionAngle(dx, dy, faceAngles(projectRef.current))
           dimEdit.setDimensionEdit({
             shape: pendingAdd.shape,
             anchor: fromPoint,
@@ -315,7 +352,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
             height: '',
             radius: '',
             length: formatLength(len, units),
-            angle: angleDeg.toFixed(2).replace(/\.?0+$/, ''),
+            angle: angleText,
           })
         } else if (currentEdit.activeField === 'length') {
           dimEdit.setDimensionEdit({ ...currentEdit, activeField: 'angle' })
@@ -386,7 +423,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
           const dx = previewPoint.x - fromPoint.x
           const dy = previewPoint.y - fromPoint.y
           const len = Math.hypot(dx, dy)
-          const angleDeg = Math.atan2(dy, dx) * (180 / Math.PI)
+          const angleText = formatDirectionAngle(dx, dy, faceAngles(projectRef.current))
           dimEdit.setDimensionEdit({
             shape: 'composite',
             anchor: fromPoint,
@@ -397,7 +434,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
             height: '',
             radius: '',
             length: formatLength(len, units),
-            angle: angleDeg.toFixed(2).replace(/\.?0+$/, ''),
+            angle: angleText,
           })
         } else if (currentEdit.activeField === 'length') {
           dimEdit.setDimensionEdit({ ...currentEdit, activeField: 'angle' })
@@ -417,7 +454,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
           const dy = previewPoint ? previewPoint.y - p1.y : 0
           const len = Math.hypot(dx, dy)
           const defaultLen = len > 1e-10 ? len : (units === 'mm' ? 20 : 1)
-          const angleDeg = len > 1e-10 ? (Math.atan2(dy, dx) * (180 / Math.PI)).toFixed(2).replace(/\.?0+$/, '') : '0'
+          const angleDeg = len > 1e-10 ? formatDirectionAngle(dx, dy, faceAngles(projectRef.current)) : '0'
           dimEdit.setDimensionEdit({ shape: 'slot', anchor: p1, arcStart: p1, signX: 1, signY: 1, activeField: 'length', length: formatLength(defaultLen, units), angle: angleDeg, radius: formatLength(units === 'mm' ? 6 : 0.25, units), width: '', height: '' })
         } else if (currentEdit.activeField === 'length') {
           dimEdit.setDimensionEdit({ ...currentEdit, activeField: 'angle' })
@@ -455,7 +492,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
         if (!currentEdit) {
           const previewPoint = pendingPreviewPointRef.current?.point ?? pendingAdd.anchor
           const r = Math.hypot(previewPoint.x - pendingAdd.anchor.x, previewPoint.y - pendingAdd.anchor.y)
-          const angleDeg = (Math.atan2(previewPoint.y - pendingAdd.anchor.y, previewPoint.x - pendingAdd.anchor.x) * (180 / Math.PI)).toFixed(2).replace(/\.?0+$/, '')
+          const angleDeg = formatDirectionAngle(previewPoint.x - pendingAdd.anchor.x, previewPoint.y - pendingAdd.anchor.y, faceAngles(projectRef.current))
           dimEdit.setDimensionEdit({ shape: 'ngon', anchor: pendingAdd.anchor, signX: 1, signY: 1, activeField: 'radius', width: '', height: '', radius: formatLength(r, units), length: '', angle: angleDeg })
         } else {
           dimEdit.setDimensionEdit(null)
@@ -472,7 +509,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
             : pendingAdd.anchor
           const previewPoint = pendingPreviewPointRef.current?.point ?? fallbackPoint
           const r = Math.hypot(previewPoint.x - pendingAdd.anchor.x, previewPoint.y - pendingAdd.anchor.y)
-          const angleDeg = (Math.atan2(previewPoint.y - pendingAdd.anchor.y, previewPoint.x - pendingAdd.anchor.x) * (180 / Math.PI)).toFixed(2).replace(/\.?0+$/, '')
+          const angleDeg = formatDirectionAngle(previewPoint.x - pendingAdd.anchor.x, previewPoint.y - pendingAdd.anchor.y, faceAngles(projectRef.current))
           dimEdit.setDimensionEdit({ shape: 'gear', anchor: pendingAdd.anchor, signX: 1, signY: 1, activeField: 'radius', width: '', height: '', radius: formatLength(r, units), length: '', angle: angleDeg })
         } else {
           dimEdit.setDimensionEdit(null)
@@ -482,7 +519,19 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
       }
     }
 
-    if (event.key === 'Tab' && pendingMove && pendingMove.fromPoint && !pendingMove.toPoint) {
+    if (event.key === 'Tab' && (pendingMove?.modelPlacementBounds || pendingTransform?.modelAlignment)) {
+      const panel = pendingMove?.modelPlacementBounds
+        ? move.moveWorkflowPanel.panelRef.current
+        : transformExact.transformWorkflowPanel.panelRef.current
+      const field = panel?.querySelector<HTMLElement>('input[type="text"], button[aria-pressed]')
+        ?? panel?.querySelector<HTMLElement>('button:not(:disabled)')
+      if (field) {
+        event.preventDefault()
+        field.focus({ preventScroll: true })
+      }
+      return
+    }
+    if (event.key === 'Tab' && pendingMove && !pendingMove.modelPlacementBounds && pendingMove.fromPoint && !pendingMove.toPoint) {
       event.preventDefault()
       const currentEdit = operationDimEditRef.current
       if (!currentEdit) {
@@ -515,7 +564,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
       return
     }
 
-    if (event.key === 'Tab' && pendingTransform?.mode === 'rotate' && pendingTransform.referenceStart && pendingTransform.referenceEnd) {
+    if (event.key === 'Tab' && pendingTransform?.mode === 'rotate' && !pendingTransform.modelAlignment && pendingTransform.referenceStart && pendingTransform.referenceEnd) {
       event.preventDefault()
       const currentEdit = operationDimEditRef.current
       if (!currentEdit) {
@@ -526,6 +575,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
             pendingTransform.referenceStart,
             pendingTransform.referenceEnd,
             previewPoint,
+            faceAngles(projectRef.current),
           )
         }
         setOperationDimEdit({ kind: 'rotate', angle })
@@ -547,10 +597,8 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
         if (rawOffsetPoint && snappedOffsetPoint) {
           const canvas = canvasRef.current
           if (canvas) {
-            const vt = computeViewTransform(project.stock, canvas.width, canvas.height, viewState)
-            const sourceFeatures = pendingOffset.entityIds
-              .map((id) => project.features.find((f) => f.id === id) ?? null)
-              .filter((f): f is SketchFeature => f !== null)
+            const vt = computeSketchViewTransform(project, canvas.width, canvas.height, viewState)
+            const sourceFeatures = resolveFeatureInstances(project, pendingOffset.entityIds)
               .filter((f) => f.sketch.profile.closed)
             const previewInput = resolveOffsetPreview(sourceFeatures, rawOffsetPoint, snappedOffsetPoint, activeSnapRef.current?.mode ?? null, vt)
             if (previewInput) {
@@ -596,7 +644,7 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
 
       const featureId = selection.selectedFeatureId
       if (!featureId) return
-      const feature = projectRef.current.features.find((f) => f.id === featureId)
+      const feature = resolveFeatureInstance(projectRef.current, featureId)
       if (!feature) return
 
       const profile = feature.sketch.profile
@@ -667,6 +715,23 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
       }
     }
 
+    // Esc backs a text layout edit out one step at a time — guide picking
+    // first, then the arc centre — so a mis-click does not close the panel and
+    // throw away the settings with it.
+    if (event.key === 'Escape' && pendingTextLayoutRef.current) {
+      const pendingLayout = pendingTextLayoutRef.current
+      if (pendingLayout.pickTarget) {
+        setTextLayoutPickTarget(null)
+        return
+      }
+      if (pendingLayout.center) {
+        setTextLayoutCenter(null)
+        return
+      }
+      cancelTextLayout()
+      return
+    }
+
     if (event.key === 'Escape' && pendingAdd) {
       originPreviewPointRef.current = null
       cancelPendingAdd()
@@ -700,14 +765,51 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
       return
     }
 
+    if (event.key === 'Escape' && pendingFeatureDistribution) {
+      if (pendingFeatureDistribution.pickTarget) {
+        setFeatureDistributionPickTarget(null)
+        return
+      }
+      cancelFeatureDistribution()
+      return
+    }
+
     if (event.key === 'Tab' && pendingShapeAction?.kind === 'cut' && pendingShapeAction.phase === 'cutters' && pendingShapeAction.cutterIds.length > 0) {
       event.preventDefault()
       confirmCutCutters()
       return
     }
 
-    if (event.key === 'Escape' && pendingSketchEditRef.current) {
-      cancelPendingSketchEdit()
+    // K toggles "keep originals" wherever that checkbox is on screen: the join and
+    // cut panels always, the transform panel only in the phases that render it.
+    // Modifier-free like the `c` constraint binding, so Cmd/Ctrl/Alt+K stay free.
+    if (
+      (event.key === 'k' || event.key === 'K')
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+    ) {
+      if (pendingShapeAction) {
+        event.preventDefault()
+        setPendingShapeActionKeepOriginals(!pendingShapeAction.keepOriginals)
+        return
+      }
+      const transformOffersKeepOriginals = !!pendingTransform && !pendingTransform.modelAlignment && (
+        (pendingTransform.mode === 'rotate' && !!pendingTransform.referenceStart && !!pendingTransform.referenceEnd)
+        || (pendingTransform.mode === 'mirror' && !!pendingTransform.referenceStart)
+      )
+      if (pendingTransform && transformOffersKeepOriginals) {
+        event.preventDefault()
+        setPendingTransformKeepOriginals(!pendingTransform.keepOriginals)
+        return
+      }
+    }
+
+    // Escape ladder, narrowest scope first (issue #556): a picked trim/extend
+    // subject is cleared without leaving the tool; with nothing picked the next
+    // rung (active tool) exits the mode.
+    if (event.key === 'Escape' && pendingSketchEditRef.current?.subject) {
+      setSketchEditTool(pendingSketchEditRef.current.tool)
       return
     }
 
@@ -740,7 +842,8 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     }
 
     if (event.key === 'Escape' && selection.mode === 'sketch_edit' && fillet.filletDimensionEditRef.current && pendingSketchFilletRef.current) {
-      fillet.cancelFilletDimension()
+      // Close the radius editor but keep the picked corner (issue #556).
+      fillet.dismissFilletDimension()
       return
     }
 
@@ -750,7 +853,9 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     }
 
     if (event.key === 'Escape' && selection.mode === 'sketch_edit' && dimEdit.dimensionEditRef.current && dimEdit.dimensionEditControlRef.current) {
-      dimEdit.cancelEditDimension()
+      // Live segment edits: Escape closes the inspector and keeps the values,
+      // exactly like Enter (issue #556).
+      dimEdit.commitEditDimension()
       return
     }
 
@@ -770,6 +875,15 @@ export function useCanvasKeyboard(ctx: CanvasKeyboardCtx): {
     ) {
       event.preventDefault()
       beginConstraint(selection.selectedFeatureId)
+      return
+    }
+
+    // Rung: an active tool exits before the session is touched. Escape and
+    // Enter are both "done with this mode" — the edits made in it survive
+    // (issue #556). The session can only be applied or discarded from the
+    // base Move state.
+    if (selection.mode === 'sketch_edit' && selection.sketchEditTool && (event.key === 'Escape' || event.key === 'Enter')) {
+      setSketchEditTool(null)
       return
     }
 

@@ -22,7 +22,7 @@
 
 import type { FeatureOperation, SketchFeature } from '../../types/project'
 import { rectProfile } from '../../types/project'
-import { isConstruction, isMachinable, isRegion, modelFeatures, sectionForOperation } from './featureRoles'
+import { isConstruction, isMachinable, isRegion, isSolid, modelFeatures, sectionForOperation } from './featureRoles'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
@@ -78,6 +78,28 @@ assert(sectionForOperation('subtract') === 'features', 'subtract → features se
 assert(sectionForOperation('model') === 'features', 'model → features section')
 assert(sectionForOperation('line') === 'features', 'line → features section')
 assert(sectionForOperation(undefined) === 'features', 'undefined → features section')
+
+// ── isSolid distinguishes solid-contributing from path-only machinable ──
+
+for (const operation of ALL_OPERATIONS) {
+  const feature = makeFeature(`fs-${operation}`, operation)
+  assert(isSolid(feature) === (operation === 'add' || operation === 'subtract' || operation === 'model'),
+    `isSolid(${operation})`)
+}
+
+// ── isSolid ignores Around features (#395) ───────────────────────
+//
+// Around features are unrolled onto the bar and take no part in the solid, so
+// the base-solid "first feature must be Add" rule must not see them.
+
+for (const operation of ['add', 'subtract', 'model'] as FeatureOperation[]) {
+  const around = { ...makeFeature(`fa-${operation}`, operation), authoringFace: 'around' as const }
+  assert(!isSolid(around), `isSolid(${operation}) is false on Around`)
+  const flat = { ...makeFeature(`ff-${operation}`, operation), authoringFace: 'top' as const }
+  assert(isSolid(flat), `isSolid(${operation}) stays true on Top`)
+}
+assert(!isSolid({ ...makeFeature('fa-line', 'line'), authoringFace: 'around' }), 'an Around line is not solid')
+assert(!isSolid(makeFeature('ff-line', 'line')), 'a flat line is not solid, Around or not')
 
 // ── modelFeatures excludes construction only ─────────────────────
 

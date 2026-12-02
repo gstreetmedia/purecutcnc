@@ -14,12 +14,17 @@
  * limitations under the License.
  */
 
+import { useI18n } from '../../../i18n/i18nContext'
+import type { MessageKey } from '../../../i18n/locales/en'
 import { ToolbarActionButton } from './primitives'
 
 function FeatureEditActions({
   enabled,
   hasLockedSelection,
   hasClosedSelection,
+  hasCannedSelection,
+  hasRotaryCannedSelection,
+  rotaryCannedShapeLabelKey,
   pendingMoveMode,
   pendingTransformMode,
   pendingOffset,
@@ -37,6 +42,17 @@ function FeatureEditActions({
   enabled: boolean
   hasLockedSelection: boolean
   hasClosedSelection: boolean
+  /** A generated shape is selected, so offset and constraints refuse. */
+  hasCannedSelection: boolean
+  /**
+   * A rotary canned shape (Turn, Polygon, Thread, Flutes) is selected, so
+   * Resize, Rotate and Mirror refuse — its size and orientation live in its
+   * parameters (issue #1112 rt7-f). The same refusal the context menu shows,
+   * so no toolbar button can start what the menu would not offer.
+   */
+  hasRotaryCannedSelection: boolean
+  /** The rotary shape a Resize refusal names, when one can be named. */
+  rotaryCannedShapeLabelKey: string | null
   pendingMoveMode: 'move' | 'copy' | null
   pendingTransformMode: 'resize' | 'rotate' | 'mirror' | null
   pendingOffset: boolean
@@ -51,6 +67,21 @@ function FeatureEditActions({
   onConstraint: () => void
   constraintActive: boolean
 }) {
+  const { t } = useI18n()
+  const cannedReason = hasCannedSelection ? t('sketch.canned.actionRefused') : undefined
+  // A rotary shape's Resize names its own editor, as the menu's does; Rotate
+  // and Mirror keep the shared generated-shape refusal (issue #1112 rt7-f).
+  const rotaryReason = hasRotaryCannedSelection ? t('sketch.canned.actionRefused') : undefined
+  const rotaryResizeReason = hasRotaryCannedSelection
+    ? rotaryCannedShapeLabelKey
+      ? t('featureTree.contextMenu.resizeCannedTooltip', {
+          edit: t('featureTree.properties.canned.edit', {
+            shape: t(rotaryCannedShapeLabelKey as MessageKey),
+          }),
+        })
+      : t('sketch.canned.actionRefused')
+    : undefined
+
   if (!enabled) return null
 
   return (
@@ -58,14 +89,14 @@ function FeatureEditActions({
       <div className="toolbar-group">
         <ToolbarActionButton
           icon="copy"
-          label={pendingMoveMode === 'copy' ? 'Cancel copy' : 'Copy selected features'}
+          label={pendingMoveMode === 'copy' ? t('sketch.transform.cancelCopy') : t('sketch.transform.copy')}
           active={pendingMoveMode === 'copy'}
           tooltipSide={tooltipSide}
           onClick={onCopy}
         />
         <ToolbarActionButton
           icon="move"
-          label={pendingMoveMode === 'move' ? 'Cancel move' : 'Move selected features'}
+          label={pendingMoveMode === 'move' ? t('sketch.transform.cancelMove') : t('sketch.transform.move')}
           active={pendingMoveMode === 'move'}
           disabled={hasLockedSelection}
           tooltipSide={tooltipSide}
@@ -73,47 +104,52 @@ function FeatureEditActions({
         />
         <ToolbarActionButton
           icon="trash"
-          label="Delete selected features"
+          label={t('sketch.transform.delete')}
           tooltipSide={tooltipSide}
           onClick={onDelete}
         />
         <ToolbarActionButton
           icon="resize"
-          label={pendingTransformMode === 'resize' ? 'Cancel resize' : 'Resize selected features'}
+          label={pendingTransformMode === 'resize' ? t('sketch.transform.cancelResize') : t('sketch.transform.resize')}
           active={pendingTransformMode === 'resize'}
-          disabled={hasLockedSelection}
+          disabled={hasLockedSelection || hasRotaryCannedSelection}
+          disabledReason={rotaryResizeReason}
           tooltipSide={tooltipSide}
           onClick={onResize}
         />
         <ToolbarActionButton
           icon="rotate"
-          label={pendingTransformMode === 'rotate' ? 'Cancel rotate' : 'Rotate selected features'}
+          label={pendingTransformMode === 'rotate' ? t('sketch.transform.cancelRotate') : t('sketch.transform.rotate')}
           active={pendingTransformMode === 'rotate'}
-          disabled={hasLockedSelection}
+          disabled={hasLockedSelection || hasRotaryCannedSelection}
+          disabledReason={rotaryReason}
           tooltipSide={tooltipSide}
           onClick={onRotate}
         />
         <ToolbarActionButton
           icon="mirror"
-          label={pendingTransformMode === 'mirror' ? 'Cancel mirror' : 'Mirror selected features'}
+          label={pendingTransformMode === 'mirror' ? t('sketch.transform.cancelMirror') : t('sketch.transform.mirror')}
           active={pendingTransformMode === 'mirror'}
-          disabled={hasLockedSelection}
+          disabled={hasLockedSelection || hasRotaryCannedSelection}
+          disabledReason={rotaryReason}
           tooltipSide={tooltipSide}
           onClick={onMirror}
         />
         <ToolbarActionButton
           icon="offset"
-          label={pendingOffset ? 'Cancel offset' : 'Create offset feature'}
+          label={pendingOffset ? t('sketch.boolean.cancelOffset') : t('sketch.boolean.offset')}
           active={pendingOffset}
-          disabled={hasLockedSelection || !hasClosedSelection}
+          disabled={hasLockedSelection || !hasClosedSelection || hasCannedSelection}
+          disabledReason={hasCannedSelection ? cannedReason : undefined}
           tooltipSide={tooltipSide}
           onClick={onOffset}
         />
         <ToolbarActionButton
           icon="constraint"
-          label={constraintActive ? 'Cancel constraint' : 'Add constraint'}
+          label={constraintActive ? t('sketch.constraint.cancel') : t('sketch.constraint.add')}
           active={constraintActive}
-          disabled={hasLockedSelection}
+          disabled={hasLockedSelection || hasCannedSelection}
+          disabledReason={hasCannedSelection ? cannedReason : undefined}
           tooltipSide={tooltipSide}
           onClick={onConstraint}
         />

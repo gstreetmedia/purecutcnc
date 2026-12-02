@@ -17,8 +17,16 @@
 import * as THREE from 'three'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js'
-import type { PersistedImportedMesh } from '../types/project'
+import type { ImportedModelSourceFormat, ModelOrientation, PersistedImportedMesh } from '../types/project'
+import {
+  isIdentityModelOrientation,
+  modelOrientationAroundBoundsMatrix4,
+  modelOrientationKey,
+  normalizeModelOrientation,
+  rotatePointByModelOrientation,
+} from './importedModelTransform'
 
+/** Formats the synchronous parsers read. STEP is tessellated by `src/import/stepImportClient.ts` instead. */
 export type ImportedModelFormat = 'stl' | 'obj'
 export type ModelAxisOrientation = 'none' | 'yz' | 'xz' | 'xy'
 
@@ -77,11 +85,13 @@ export const MAX_UINT16_INDEX = 65535
 
 const GEOMETRY_CACHE_LIMIT = 6
 const TRIANGLE_MESH_CACHE_LIMIT = 6
+const ORIENTED_MESH_CACHE_LIMIT = 4
 const geometryCache = new Map<string, CachedGeometryEntry>()
 const triangleMeshCache = new Map<string, CachedTriangleMeshEntry>()
 const persistedTriangleMeshCache = new Map<string, CachedPersistedTriangleMeshEntry>()
 const persistedGeometryCache = new Map<string, CachedPersistedGeometryEntry>()
 const persistedGeometryChunksCache = new Map<string, CachedPersistedGeometryChunksEntry>()
+const orientedMeshCache = new Map<string, ImportedTriangleMesh>()
 
 export function clearImportedSourceCaches(): void {
   for (const entry of geometryCache.values()) {
@@ -93,6 +103,7 @@ export function clearImportedSourceCaches(): void {
 
 export function clearImportedModelCaches(): void {
   clearImportedSourceCaches()
+  orientedMeshCache.clear()
   persistedTriangleMeshCache.clear()
   for (const entry of persistedGeometryCache.values()) {
     entry.geometry.dispose()
@@ -110,13 +121,26 @@ function decodeBase64Data(data: string): ArrayBuffer | null {
   const base64 = data.includes(',') ? data.split(',')[1] : data
   if (!base64) return null
 
-  if (typeof window !== 'undefined' && typeof window.atob === 'function') {
-    const binaryString = window.atob(base64)
-    const bytes = new Uint8Array(binaryString.length)
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i)
+  // `globalThis`, not `window`: a Web Worker, a Node `worker_threads` angle
+  // worker and Node itself all have `atob` but no `window`, and the hand-rolled
+  // fallback below is ~13x slower — about 0.7 s on a 30 MB mesh. `atob` refuses
+  // characters the fallback would silently strip, so a refusal still falls
+  // through to it and malformed input decodes exactly as before.
+  const atob = (globalThis as { atob?: (data: string) => string }).atob
+  if (typeof atob === 'function') {
+    let binaryString: string | null = null
+    try {
+      binaryString = atob(base64)
+    } catch {
+      binaryString = null
     }
-    return bytes.buffer
+    if (binaryString !== null) {
+      const bytes = new Uint8Array(binaryString.length)
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i)
+      }
+      return bytes.buffer
+    }
   }
 
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
@@ -195,9 +219,82 @@ export function normalizeImportedMeshForStorage(mesh: ImportedTriangleMesh, scal
   return { positions, index, bounds: computeMeshBounds(positions) }
 }
 
+/**
+ * Copy of `positions` with its plan Y negated — the axis conversion between the
+ * world frame model files use (X right, Y away from the front, Z up) and project
+ * space (Y increasing downward).
+ *
+ * The conversion is its own inverse, so the import and the model export share
+ * this pair of functions — {@link flipImportedMeshPlanY} on the way in,
+ * `modelExport/assemble.ts` on the way out — and an exported file re-imports
+ * unchanged (issue #824). A mirror reverses the winding too, so pairing it with
+ * {@link reverseTriangleWinding} is what keeps the mesh outward-facing.
+ */
+export function negatePlanYPositions(positions: Float32Array): Float32Array {
+  const negated = new Float32Array(positions.length)
+  for (let i = 0; i < positions.length; i += 3) {
+    negated[i] = positions[i]
+    negated[i + 1] = -positions[i + 1]
+    negated[i + 2] = positions[i + 2]
+  }
+  return negated
+}
+
+/**
+ * Copy of `index` with each triangle's last two vertices swapped — the winding
+ * flip a mirrored mesh needs to keep facing outward.
+ */
+export function reverseTriangleWinding(index: Uint32Array): Uint32Array {
+  const reversed = new Uint32Array(index)
+  for (let i = 0; i < reversed.length; i += 3) {
+    const swap = reversed[i + 1]
+    reversed[i + 1] = reversed[i + 2]
+    reversed[i + 2] = swap
+  }
+  return reversed
+}
+
+/**
+ * Convert a parsed model's plan coordinates into project space by negating Y
+ * (issue #824).
+ *
+ * Every world-coordinate source is negated on the way in — `convertPoint` in
+ * `src/import/dxf.ts` maps a DXF point at world y = 10 to project y = -10 — and
+ * the G-code export negates again (`projectToMachinePoint`), so a world point at
+ * y = 10 is cut at machine Y = 10. Mesh files carry that same world frame, so an
+ * imported model needs the same negation; without it the part is machined as its
+ * own mirror about the XZ plane, and an axis swap — a transposition, and so a
+ * mirror itself — stays one instead of composing into a rotation.
+ *
+ * `axisOrientation` is the swap the caller has already applied, because it
+ * decides the winding: a mirror inverts the orientation of every triangle, and
+ * an inside-out mesh lights from behind — the top-view shader in
+ * `src/import/stl.ts` reads `nz` off the index order, so a mirrored mesh drew
+ * flat and dim until the winding was reversed (#825). The negation and the swap
+ * compose to a mirror only when no swap ran: each swap is a transposition, also
+ * a reflection, so one swap cancels the negation's handedness and no reversal is
+ * due.
+ *
+ * Deliberately not folded into {@link normalizeImportedMeshForStorage}: the
+ * legacy `.camj` asset rebuild (`store/helpers/modelAssets.ts`) shares that
+ * helper and must keep re-deriving meshes in the frame the silhouette stored
+ * beside them was projected in.
+ *
+ * Returns a new mesh — `loadImportedTriangleMesh` hands back a cached, shared
+ * one, so the negation is never applied in place.
+ */
+export function flipImportedMeshPlanY(
+  mesh: ImportedTriangleMesh,
+  axisOrientation: ModelAxisOrientation,
+): ImportedTriangleMesh {
+  const positions = negatePlanYPositions(mesh.positions)
+  const index = axisOrientation === 'none' ? reverseTriangleWinding(mesh.index) : mesh.index
+  return { positions, index, bounds: computeMeshBounds(positions) }
+}
+
 export function serializeImportedMesh(
   mesh: ImportedTriangleMesh,
-  sourceFormat?: ImportedModelFormat,
+  sourceFormat?: ImportedModelSourceFormat,
 ): PersistedImportedMesh {
   return {
     storage: 'mesh-v1',
@@ -269,6 +366,83 @@ export function applyAxisOrientationToPositions(
       positions[i + 1] = tmp
     }
   }
+}
+
+/**
+ * Rotate mesh positions in place by a post-import {@link ModelOrientation}
+ * (issue #241). Rigid — lengths and angles are preserved, so the caller must
+ * recompute bounds afterwards rather than reusing the source ones.
+ */
+export function applyModelOrientationToPositions(
+  positions: Float32Array,
+  orientation: ModelOrientation,
+): void {
+  if (isIdentityModelOrientation(orientation)) return
+
+  for (let i = 0; i < positions.length; i += 3) {
+    const rotated = rotatePointByModelOrientation(
+      orientation,
+      positions[i],
+      positions[i + 1],
+      positions[i + 2],
+    )
+    positions[i] = rotated.x
+    positions[i + 1] = rotated.y
+    positions[i + 2] = rotated.z
+  }
+}
+
+/**
+ * Return the mesh rotated about its original 3D bounds center, with bounds
+ * recomputed from the rotated vertices. The feature's Z fit reseats its bottom
+ * at the intended height after this rigid rotation.
+ *
+ * Identity orientation returns the **same object**, so every project that
+ * predates the field — and every model the user never rotated — pays nothing.
+ * Results are cached per (mesh identity, orientation) because callers on the
+ * CAM and preview paths ask for the same pair repeatedly.
+ */
+export function orientImportedMesh(
+  mesh: ImportedTriangleMesh,
+  orientation: ModelOrientation | null | undefined,
+  cacheId?: string,
+): ImportedTriangleMesh {
+  const normalized = normalizeModelOrientation(orientation)
+  if (!normalized) return mesh
+
+  const key = cacheId ? `${cacheId}|${modelOrientationKey(normalized)}` : null
+  if (key) {
+    const cached = orientedMeshCache.get(key)
+    if (cached) {
+      orientedMeshCache.delete(key)
+      orientedMeshCache.set(key, cached)
+      return cached
+    }
+  }
+
+  const positions = new Float32Array(mesh.positions)
+  applyModelOrientationToPositions(positions, normalized)
+  const placement = modelOrientationAroundBoundsMatrix4(normalized, mesh.bounds)
+  for (let i = 0; i < positions.length; i += 3) {
+    positions[i] += placement[12]
+    positions[i + 1] += placement[13]
+    positions[i + 2] += placement[14]
+  }
+  const oriented: ImportedTriangleMesh = {
+    positions,
+    index: mesh.index,
+    bounds: computeMeshBounds(positions),
+  }
+
+  if (key) {
+    orientedMeshCache.set(key, oriented)
+    while (orientedMeshCache.size > ORIENTED_MESH_CACHE_LIMIT) {
+      const oldestKey = orientedMeshCache.keys().next().value
+      if (!oldestKey) break
+      orientedMeshCache.delete(oldestKey)
+    }
+  }
+  return oriented
 }
 
 function getCachedGeometry(key: string, sourceData: ImportedSourceData): THREE.BufferGeometry | null {
@@ -880,6 +1054,35 @@ export function splitMeshByConnectedComponents(mesh: ImportedTriangleMesh): Impo
   }
 
   return subMeshes
+}
+
+/**
+ * Join meshes into one, offsetting each mesh's indices past the vertices before
+ * it. Vertices are not welded, so each input keeps its own shading seams.
+ */
+export function concatenateTriangleMeshes(meshes: readonly ImportedTriangleMesh[]): ImportedTriangleMesh {
+  let positionCount = 0
+  let indexCount = 0
+  for (const mesh of meshes) {
+    positionCount += mesh.positions.length
+    indexCount += mesh.index.length
+  }
+
+  const positions = new Float32Array(positionCount)
+  const index = new Uint32Array(indexCount)
+  let positionOffset = 0
+  let indexOffset = 0
+  for (const mesh of meshes) {
+    positions.set(mesh.positions, positionOffset)
+    const vertexOffset = positionOffset / 3
+    for (let i = 0; i < mesh.index.length; i += 1) {
+      index[indexOffset + i] = mesh.index[i] + vertexOffset
+    }
+    positionOffset += mesh.positions.length
+    indexOffset += mesh.index.length
+  }
+
+  return { positions, index, bounds: computeMeshBounds(positions) }
 }
 
 export function computeMeshBounds(positions: Float32Array): ImportedMeshBounds {

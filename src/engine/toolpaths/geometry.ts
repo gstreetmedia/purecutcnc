@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+import ClipperLib from 'clipper-lib'
+import { copyCurveChords, markCurveChord, offsetPathsWithCurves } from './curveChordEvidence'
+import type { ToolpathWarning } from './warningCodes'
 import type {
   DimensionRef,
   Operation,
@@ -24,7 +27,9 @@ import type {
   Tool,
 } from '../../types/project'
 import { sampleProfilePoints } from '../../types/project'
+import { isToolCompatibleWithOperation } from '../../toolPolicy'
 import { convertToolUnits } from '../../utils/units'
+import { DEFAULT_CLIPPER_SCALE } from '../clipperScale'
 import type {
   ClipperPath,
   FlattenedPath,
@@ -33,7 +38,10 @@ import type {
   ResolvedToolpathOperation,
 } from './types'
 
-export const DEFAULT_CLIPPER_SCALE = 10_000
+// Re-exported for the many callers that already read it from this module; the
+// value lives in `clipperScale.ts` so a Clipper-only analysis can avoid this
+// module's store/Three.js-reaching import graph.
+export { DEFAULT_CLIPPER_SCALE } from '../clipperScale'
 
 // Default curve-flattening parameters used when sampling profiles into
 // polylines for Clipper. These are exported (rather than left as inline
@@ -47,7 +55,83 @@ function clonePoint(point: Point): Point {
   return { x: point.x, y: point.y }
 }
 
-export function resolveDimensionRef(project: Project, value: DimensionRef): number {
+export function xyDistanceSquared(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  return dx * dx + dy * dy
+}
+
+export interface NearestNeighborOptions<T> {
+  /** Position used to measure distance to a candidate. */
+  positionOf: (item: T) => { x: number; y: number }
+  /** Where the tool ends after visiting the item. Defaults to positionOf. */
+  exitOf?: (item: T) => { x: number; y: number }
+  /** Explicit start point. Omit to keep the first item in place and seed from it. */
+  start?: { x: number; y: number } | null
+  /** When provided, exact ties prefer the lower value. Omit for first-encountered-wins. */
+  tieBreakOf?: (item: T) => number
+}
+
+interface NearestNeighborEntry<T> {
+  item: T
+  position: { x: number; y: number }
+  exit: { x: number; y: number }
+  tieBreak: number | null
+}
+
+export function greedyNearestNeighbor<T>(items: T[], options: NearestNeighborOptions<T>): T[] {
+  if (items.length <= 1) return items
+
+  const entries = items.map<NearestNeighborEntry<T>>((item) => {
+    const position = options.positionOf(item)
+    return {
+      item,
+      position,
+      exit: options.exitOf?.(item) ?? position,
+      tieBreak: options.tieBreakOf?.(item) ?? null,
+    }
+  })
+  const explicitStart = options.start ?? null
+  const ordered = explicitStart ? [] : [entries[0]]
+  const remaining = explicitStart ? entries : entries.slice(1)
+  let current = explicitStart
+    ? { x: explicitStart.x, y: explicitStart.y }
+    : { x: entries[0].exit.x, y: entries[0].exit.y }
+
+  while (remaining.length > 0) {
+    let bestIndex = 0
+    let bestDistance = xyDistanceSquared(current, remaining[0].position)
+    for (let index = 1; index < remaining.length; index += 1) {
+      const distance = xyDistanceSquared(current, remaining[index].position)
+      const candidateTieBreak = remaining[index].tieBreak
+      const bestTieBreak = remaining[bestIndex].tieBreak
+      if (
+        distance < bestDistance
+        || (
+          distance === bestDistance
+          && options.tieBreakOf !== undefined
+          && candidateTieBreak !== null
+          && bestTieBreak !== null
+          && candidateTieBreak < bestTieBreak
+        )
+      ) {
+        bestIndex = index
+        bestDistance = distance
+      }
+    }
+
+    const [next] = remaining.splice(bestIndex, 1)
+    ordered.push(next)
+    current = { x: next.exit.x, y: next.exit.y }
+  }
+
+  return ordered.map((entry) => entry.item)
+}
+
+export function resolveDimensionRef(project: Pick<Project, 'dimensions'>, value: DimensionRef): number {
   if (typeof value === 'number') {
     return value
   }
@@ -58,7 +142,7 @@ export function resolveDimensionRef(project: Project, value: DimensionRef): numb
   return named.value
 }
 
-export function resolveFeatureZSpan(project: Project, feature: SketchFeature): ResolvedFeatureZSpan {
+export function resolveFeatureZSpan(project: Pick<Project, 'dimensions'>, feature: SketchFeature): ResolvedFeatureZSpan {
   const top = resolveDimensionRef(project, feature.z_top)
   const bottom = resolveDimensionRef(project, feature.z_bottom)
   const min = Math.min(top, bottom)
@@ -74,6 +158,7 @@ export function resolveFeatureZSpan(project: Project, feature: SketchFeature): R
 
 export function normalizeToolForProject(tool: Tool, project: Project): NormalizedTool {
   const normalizedTool = tool.units === project.meta.units ? tool : convertToolUnits(tool, project.meta.units)
+  const milling = normalizedTool.type !== 'plasma'
   return {
     id: tool.id,
     name: tool.name,
@@ -82,15 +167,25 @@ export function normalizeToolForProject(tool: Tool, project: Project): Normalize
     type: normalizedTool.type,
     diameter: normalizedTool.diameter,
     radius: normalizedTool.diameter / 2,
+    ...(!milling ? {
+      pierceHeight: normalizedTool.pierceHeight ?? 0, cutHeight: normalizedTool.cutHeight ?? 0,
+      pierceDelay: normalizedTool.pierceDelay ?? 0, qtplasmacMaterialNumber: normalizedTool.qtplasmacMaterialNumber,
+    } : {}),
     vBitAngle: normalizedTool.type === 'v_bit' ? normalizedTool.vBitAngle ?? 60 : null,
-    flutes: normalizedTool.flutes,
+    flutes: milling ? normalizedTool.flutes : 0,
     material: normalizedTool.material,
-    defaultRpm: normalizedTool.defaultRpm,
+    defaultRpm: milling ? normalizedTool.defaultRpm : 0,
     defaultFeed: normalizedTool.defaultFeed,
+    // A plasma tool's plunge feed is its drop feed: G-code piercing drops from
+    // pierce height to cut height at it (#983). It is a consumable value the
+    // operator configures, so it survives normalization (converted to project
+    // units with the rest of the tool) instead of being zeroed like the
+    // milling-only fields below. Zero stays zero: an unconfigured tool blocks
+    // the export rather than inventing a physical feed.
     defaultPlungeFeed: normalizedTool.defaultPlungeFeed,
-    defaultStepdown: normalizedTool.defaultStepdown,
-    defaultStepover: normalizedTool.defaultStepover,
-    maxCutDepth: normalizedTool.maxCutDepth,
+    defaultStepdown: milling ? normalizedTool.defaultStepdown : 0,
+    defaultStepover: milling ? normalizedTool.defaultStepover : 0,
+    maxCutDepth: milling ? normalizedTool.maxCutDepth : 0,
   }
 }
 
@@ -98,25 +193,33 @@ export function resolveOperationTool(project: Project, operation: Operation): Re
   const tool = operation.toolRef ? project.tools.find((c) => c.id === operation.toolRef) ?? null : null
   return {
     operation,
-    tool: tool ? normalizeToolForProject(tool, project) : null,
+    tool: tool && isToolCompatibleWithOperation(tool, operation.kind) ? normalizeToolForProject(tool, project) : null,
     units: project.meta.units,
   }
 }
 
 export function flattenProfile(profile: SketchProfile, curveSamples = DEFAULT_FLATTEN_CURVE_SAMPLES, arcStepRadians = DEFAULT_FLATTEN_ARC_STEP): FlattenedPath {
-  const sampled = sampleProfilePoints(profile, curveSamples, arcStepRadians)
-  return {
-    points: sampled.map(clonePoint),
-    closed: profile.closed,
+  const spans: Array<{ start: number; count: number; center: Point }> = []
+  const points = sampleProfilePoints(profile, curveSamples, arcStepRadians, (start, count, center) => {
+    spans.push({ start, count, center })
+  }).map(clonePoint)
+  for (const { start, count, center } of spans) {
+    for (let i = start; i < start + count; i++) {
+      // A closed profile drops its duplicate last vertex in the sampler.
+      markCurveChord(points[i], points[(i + 1) % points.length], center)
+    }
   }
+  return { points, closed: profile.closed }
 }
 
 export function ensureClosedPath(points: Point[]): Point[] {
   if (points.length === 0) return []
   const first = points[0]
   const last = points[points.length - 1]
-  if (first.x === last.x && first.y === last.y) return points.map(clonePoint)
-  return [...points.map(clonePoint), clonePoint(first)]
+  const closed = points.map(clonePoint)
+  if (first.x !== last.x || first.y !== last.y) closed.push(clonePoint(first))
+  copyCurveChords(points, closed)
+  return closed
 }
 
 export function signedArea(points: Point[]): number {
@@ -245,16 +348,68 @@ export function applyContourDirectionBySide(
 }
 
 export function toClipperPath(points: Point[], scale = DEFAULT_CLIPPER_SCALE): ClipperPath {
-  return ensureClosedPath(points).map((p) => ({ X: Math.round(p.x * scale), Y: Math.round(p.y * scale) }))
+  const closed = ensureClosedPath(points)
+  const path = closed.map(p => ({ X: Math.round(p.x * scale), Y: Math.round(p.y * scale) }))
+  copyCurveChords(closed, path, center => ({ x: center.x * scale, y: center.y * scale }))
+  return path
 }
 
 export function fromClipperPath(path: ClipperPath, scale = DEFAULT_CLIPPER_SCALE): Point[] {
-  return path.map((p) => ({ x: p.X / scale, y: p.Y / scale }))
+  const points = path.map(p => ({ x: p.X / scale, y: p.Y / scale }))
+  copyCurveChords(path, points, center => ({ x: center.x / scale, y: center.y / scale }))
+  return points
 }
 
-export function checkMaxCutDepthWarning(tool: NormalizedTool, cutDepth: number): string | null {
+const MAX_ROUND_JOIN_ARC_TOLERANCE = DEFAULT_CLIPPER_SCALE * 0.01
+const ROUND_JOIN_ARC_TOLERANCE_RATIO = 0.01
+
+/** Coincidence tolerance for XY comparisons in project units. */
+export const XY_EPSILON = 1e-9
+
+/** True when two points are coincident in XY within `epsilon`. */
+export function samePointXY(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  epsilon = XY_EPSILON,
+): boolean {
+  return Math.abs(a.x - b.x) <= epsilon && Math.abs(a.y - b.y) <= epsilon
+}
+
+/**
+ * Grow (or shrink) a closed keep-out boundary. `delta` is in **Clipper units**,
+ * not project units — unlike `modelProtection.offsetClipperPaths`, which scales
+ * for you. Callers here pass `distance * DEFAULT_CLIPPER_SCALE`.
+ *
+ * The arc tolerance is bounded both relatively and absolutely so a round join
+ * never deviates from the true arc by more than 0.01 mm: small offsets stay
+ * proportionally accurate, large ones do not accumulate error. Every consumer
+ * that grows a keep-out (tab footprints, retained walls, obstacle envelopes)
+ * must share this policy — two callers approximating the same boundary to
+ * different tolerances is how one keep-out ends up with two disagreeing edges,
+ * and a cutter threading the gap between them.
+ */
+export function offsetKeepOutPaths(
+  paths: ClipperPath[],
+  delta: number,
+  joinType: number = ClipperLib.JoinType.jtMiter,
+): ClipperPath[] {
+  if (paths.length === 0) {
+    return []
+  }
+
+  const arcTolerance = Math.max(
+    1,
+    Math.min(MAX_ROUND_JOIN_ARC_TOLERANCE, Math.abs(delta) * ROUND_JOIN_ARC_TOLERANCE_RATIO),
+  )
+  return offsetPathsWithCurves(paths, delta, joinType, arcTolerance)
+}
+
+export function checkMaxCutDepthWarning(tool: NormalizedTool, cutDepth: number): ToolpathWarning | null {
   if (tool.maxCutDepth > 0 && cutDepth > tool.maxCutDepth) {
-    return `Cut depth ${cutDepth.toFixed(3)} ${tool.units} exceeds tool max cut depth ${tool.maxCutDepth.toFixed(3)} ${tool.units}`
+    return {
+      code: 'cutDepthExceedsToolMax',
+      params: { depth: cutDepth.toFixed(3), max: tool.maxCutDepth.toFixed(3), units: tool.units },
+    }
   }
   return null
 }

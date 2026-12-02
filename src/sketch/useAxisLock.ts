@@ -19,12 +19,15 @@ import type { LockMode } from '../types/axisLock'
 import type { Point } from '../types/project'
 import { useStableEvent } from '../hooks/useStableEvent'
 import { useWindowEvent } from '../hooks/useEventListener'
+import { canvasRgba } from '../components/canvas/canvasPalette'
 
 /**
+ * @param isActive - Whether the sketch view currently owns keyboard shortcuts.
  * @param onLockChange - Called whenever the lock mode changes so the caller can redraw.
  */
-export function useAxisLock(onLockChange?: () => void) {
+export function useAxisLock(isActive: boolean, onLockChange?: () => void) {
   const lockModeRef = useRef<LockMode>('none')
+  const altTapPendingRef = useRef(false)
   const [lockMode, setLockMode] = useState<LockMode>('none')
   // Stable wrapper so the latest `onLockChange` is invoked without writing a ref
   // during render (react-hooks/refs).
@@ -37,12 +40,30 @@ export function useAxisLock(onLockChange?: () => void) {
   }
 
   useWindowEvent('keydown', (event) => {
+    if (event.key !== 'Alt') {
+      altTapPendingRef.current = false
+      return
+    }
+    if (event.repeat) return
+    altTapPendingRef.current = isActive && !isEditableKeyboardTarget(event.target) && !event.ctrlKey && !event.metaKey
+      && !event.shiftKey && !event.getModifierState('AltGraph')
+  })
+
+  useWindowEvent('keyup', (event) => {
     if (event.key !== 'Alt') return
-    event.preventDefault()
-    setLock(cycleLockMode(lockModeRef.current))
+    const completedTap = altTapPendingRef.current && isActive && document.hasFocus()
+      && !isEditableKeyboardTarget(event.target)
+      && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.getModifierState('AltGraph')
+    altTapPendingRef.current = false
+    if (completedTap) setLock(cycleLockMode(lockModeRef.current))
+  })
+
+  useWindowEvent('blur', () => {
+    altTapPendingRef.current = false
   })
 
   const reset = useCallback(() => {
+    altTapPendingRef.current = false
     lockModeRef.current = 'none'
     setLockMode('none')
   }, [])
@@ -69,6 +90,12 @@ export function useAxisLock(onLockChange?: () => void) {
   return { lockModeRef, lockMode, applyLock, cycleLock, reset }
 }
 
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (
+    target.isContentEditable || target.closest('input, textarea, select, [role="textbox"]') !== null
+  )
+}
+
 /** Cycles through lock modes: none → x → y → none */
 export function cycleLockMode(current: LockMode): LockMode {
   if (current === 'none') return 'x'
@@ -78,7 +105,9 @@ export function cycleLockMode(current: LockMode): LockMode {
 
 /** Returns the stroke color for the move guide based on lock mode. */
 export function lockModeGuideColor(mode: LockMode): string {
-  if (mode === 'x') return 'rgba(220, 60, 60, 0.85)'
-  if (mode === 'y') return 'rgba(60, 180, 60, 0.85)'
-  return 'rgba(239, 188, 122, 0.75)'
+  // Reuses the origin axis colours so an X/Y lock reads the same as the axis it
+  // constrains to; the unlocked guide follows the draft accent.
+  if (mode === 'x') return canvasRgba('originAxisX', 0.85)
+  if (mode === 'y') return canvasRgba('originAxisY', 0.85)
+  return canvasRgba('draft', 0.75)
 }

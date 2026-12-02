@@ -14,48 +14,117 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { DragEvent } from 'react'
+import { verticalOvercutFieldNotice } from './verticalOvercutNotice'
+import { isRotaryOperationKind } from '../../types/project'
+import { usePlasmaStartPointPick } from './plasmaStartPointPick'
+import { PlasmaOperationFields } from './PlasmaOperationFields'
+
+import { activeSetup } from '../../store/helpers/activeFace'
+import { camSetupSections, crossFaceTargets, operationOnActiveSetup } from './setupSections'
+import { CamSetupSectionView } from './CamSetupSectionView'
+import { SetupPropertiesDialog } from './SetupPropertiesDialog'
+import { SetupOperationControls } from './SetupOperationControls'
+import { OperationCuts } from './OperationCuts'
+import { SurfaceSlopeFields } from './SurfaceSlopeFields'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { DragEvent, ReactNode } from 'react'
+import { useI18n } from '../../i18n/i18nContext'
+import { toolpathWarningText } from '../../i18n/warningText'
+import type { ToolpathWarning } from '../../engine/toolpaths/warningCodes'
 import { createPortal } from 'react-dom'
 import type { SelectionState } from '../../store/types'
 import { useProjectStore } from '../../store/projectStore'
 import { loadBundledToolLibrary, type ToolLibraryEntry } from '../../toolLibrary'
+import { ToolLibraryDialog } from './ToolLibraryDialog'
+import { CAMPlanDialog } from './CAMPlanDialog'
+import { createCamPlan, type CamPlanDraft } from '../../engine/operations/camPlan'
+import { setupFace, setupForOperation } from '../../engine/setupOrientation'
 import { Select } from '../Select'
 import { OperationAddMenu } from './OperationAddMenu'
+import { OperationNoteField } from './OperationNoteField'
 import { OperationParameterReference } from './OperationParameterReference'
+import { allToolpathsToggle, allToolpathsToggleEnabled } from './toolpathToggle'
 import { DisclosureSection } from '../common/DisclosureSection'
 import type {
   DrillType,
-  Operation,
+  EntryStrategy,
   OperationKind,
   OperationPass,
   PocketPattern,
-  OperationTarget,
   Project,
+  RotaryPassDirection,
   Tool,
   ToolType,
+  XyLeadStrategy,
 } from '../../types/project'
+import { findMillingOperationTool, isSelectableQtPlasmacMaterialNumber, isToolCompatibleWithOperation, defaultPlasmaTool } from '../../toolPolicy'
+import { defaultTool, defaultRetractOffset, isTrochoidalEdgeRoughing, isTrochoidalPocket } from '../../types/project'
 import type { ToolpathResult } from '../../engine/toolpaths'
 import { normalizeToolForProject } from '../../engine/toolpaths/geometry'
+import { offeredPocketPatterns, TROCHOIDAL_RING_STEPOVER } from '../../engine/toolpaths/pocketPatterns'
+import { countersinkTipDepth } from '../../engine/toolpaths/drilling'
+import {
+  DEFAULT_WATERLINE_STEEP_SLOPE_DEGREES,
+  spacingToScallopHeight,
+} from '../../engine/toolpaths/scallopHeight'
 import { createOperationBookletPdf } from '../../engine/operationBooklet'
+import { ScallopHeightField } from './ScallopHeightField'
 import { renderOperationSnapshotPng } from '../canvas/operationSnapshot'
+import { afterNextPaint, BOOKLET_STAGE_MESSAGE_KEYS, bookletFileName, runBookletExport, type BookletStage } from './bookletExport'
 import { platform } from '../../platform'
-import { isConstruction, isMachinable, isRegion } from '../../store/helpers/featureRoles'
-import { featureHasClosedGeometry } from '../../text'
-import { getOperationAddHint, operationKindLabel, operationRequiresClosedProfiles, operationTargetsRegion, selectAllCompatibleFeatureIds } from './operationValidity'
+import { rotaryOperationHint, getOperationAddHint, operationKindLabel, operationTargetFromSelection, operationTargetsRegion } from './operationValidity'
+import { operationAddEntries, operationAddHint } from './operationAddEntries'
+import { operationUncutWarning } from './uncutWork'
+import { UncutWorkBadge } from '../common/UncutWorkBadge'
+import { UncutWorkNote } from '../common/UncutWorkNote'
+import { machineMode, operationCutOnMachine, selectableToolTypes, showsMillingAuthoring, uncutOperationCount } from './machineMode'
+import { projectType } from '../../store/helpers/projectType'
 import { convertToolUnits, formatLength, parseLengthInput } from '../../utils/units'
+import { formatScallopHeight, formatStoredScallopHeight } from '../../utils/scallopHeightFormat'
 import { Icon } from '../Icon'
+import { GenerationSettingsMenu, type GenerationSettingsMenuProps } from './GenerationSettingsMenu'
 import { isTabletMode, useShellMode } from '../layout/useShellMode'
 import { PanelSplit } from './PanelSplit'
+import { camT, camTPlural } from './camI18n'
+import { exportDialectLabels } from '../export/exportDialectLabels'
+import { getActiveMachineDefinition } from '../../engine/gcode/definitions'
+import {
+  OPERATION_FIELD_GROUPS,
+  isCountersinkDrill,
+  isTrochoidalOperation,
+  operationFieldsForGroup,
+  resolvedEntryStrategy,
+  stockRadialRefVariant,
+  type OperationFieldId,
+} from './operationFields'
 
 interface CAMPanelProps {
   mode: 'operations' | 'tools'
   selectedOperationId: string | null
   onSelectedOperationIdChange: (operationId: string | null) => void
-  onExport: () => void
-  generateToolpath: (operation: Operation) => ToolpathResult | null
-  toolpathWarnings?: string[] | null
+  onExport: (operationIds?: string[]) => void
+  /** Open the Export G-code dialog scoped to a single operation. */
+  onExportOperation: (operationId: string) => void
+  /**
+   * Asynchronous acquisition (issue #675). The booklet awaits one operation's
+   * path from the snapshot captured when the action started.
+   */
+  requestToolpath: (operationId: string, purpose: 'booklet', signal?: AbortSignal) => Promise<ToolpathResult | null>
+  /** The document session the panel is looking at, so a booklet cannot span two. */
+  documentKey: number
+  toolpathWarnings?: ToolpathWarning[] | null
   generatingOperationIds?: Set<string>
+  /** Operations whose toolpath has a warning or error; their rows take the warning colour. */
+  warningOperationIds?: Set<string>
+  /**
+   * True while the user has stopped automatic generation. The operations in
+   * `generatingOperationIds` still need generating — that is why they are
+   * listed — but nothing is working on them, so a spinner would be claiming
+   * progress that is not happening (issue #675).
+   */
+  generationPaused?: boolean
+  /** Generation status and controls, shown behind the header gear (issue #675). */
+  generationSettings?: GenerationSettingsMenuProps
   /** A1.3: arm an operation kind (on hover in the Add menu) for the canvas highlight. */
   onOperationHighlightChange?: (kind: OperationKind | null) => void
 }
@@ -80,6 +149,7 @@ function DraftTextInput({ value, onCommit }: DraftTextInputProps) {
 
   return (
     <input
+      key={value}
       type="text"
       defaultValue={value}
       spellCheck={false}
@@ -99,48 +169,31 @@ function DraftTextInput({ value, onCommit }: DraftTextInputProps) {
   )
 }
 
-function DraftTextArea({ value, onCommit }: DraftTextInputProps) {
-  function reset(element: HTMLTextAreaElement) {
-    element.value = value
-  }
-
-  function commit(element: HTMLTextAreaElement) {
-    if (element.value !== value) {
-      onCommit(element.value)
-    } else {
-      reset(element)
-    }
-  }
-
-  return (
-    <textarea
-      defaultValue={value}
-      spellCheck
-      onBlur={(event) => commit(event.currentTarget)}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') {
-          reset(event.currentTarget)
-          event.currentTarget.blur()
-        }
-      }}
-    />
-  )
-}
-
 interface DraftLengthInputProps {
   value: number
   units: 'mm' | 'inch'
   min?: number
   max?: number
+  /**
+   * Shows the value in place of `formatLength`. A field that sets it shows the
+   * stored value exactly, so leaving it untouched must not write anything back.
+   */
+  format?: (value: number) => string
   onCommit: (value: number) => void
 }
 
-function DraftLengthInput({ value, units, min, max, onCommit }: DraftLengthInputProps) {
+function DraftLengthInput({ value, units, min, max, format, onCommit }: DraftLengthInputProps) {
+  const displayValue = format ? format(value) : formatLength(value, units)
+
   function reset(element: HTMLInputElement) {
-    element.value = formatLength(value, units)
+    element.value = displayValue
   }
 
   function commit(element: HTMLInputElement) {
+    if (format && element.value.trim() === displayValue) {
+      reset(element)
+      return
+    }
     const next = parseLengthInput(element.value, units)
     if (next === null || !Number.isFinite(next)) {
       reset(element)
@@ -164,9 +217,10 @@ function DraftLengthInput({ value, units, min, max, onCommit }: DraftLengthInput
 
   return (
     <input
+      key={value}
       type="text"
       inputMode="decimal"
-      defaultValue={formatLength(value, units)}
+      defaultValue={displayValue}
       spellCheck={false}
       onBlur={(event) => commit(event.currentTarget)}
       onKeyDown={(event) => {
@@ -220,6 +274,7 @@ function DraftNumberInput({ value, min, max, onCommit }: DraftNumberInputProps) 
 
   return (
     <input
+      key={value}
       type="text"
       inputMode="decimal"
       defaultValue={String(value)}
@@ -243,35 +298,20 @@ function DraftNumberInput({ value, min, max, onCommit }: DraftNumberInputProps) 
 function toolTypeLabel(type: ToolType): string {
   switch (type) {
     case 'flat_endmill':
-      return 'Flat Endmill'
+      return camT('cam.toolType.flatEndmill')
     case 'ball_endmill':
-      return 'Ball Endmill'
+      return camT('cam.toolType.ballEndmill')
     case 'v_bit':
-      return 'V-Bit'
+      return camT('cam.toolType.vBit')
     case 'drill':
-      return 'Drill'
+      return camT('cam.toolType.drill')
+    case 'plasma':
+      return camT('cam.toolType.plasma')
   }
 }
 
 function toolUnitsLabel(units: Tool['units']): string {
   return units === 'inch' ? 'in' : 'mm'
-}
-
-function toolMatchesLibraryEntry(tool: Tool, libraryEntry: ToolLibraryEntry): boolean {
-  return (
-    tool.name === libraryEntry.name
-    && tool.units === libraryEntry.units
-    && tool.type === libraryEntry.type
-    && tool.diameter === libraryEntry.diameter
-    && tool.vBitAngle === libraryEntry.vBitAngle
-    && tool.flutes === libraryEntry.flutes
-    && tool.material === libraryEntry.material
-    && tool.defaultRpm === libraryEntry.defaultRpm
-    && tool.defaultFeed === libraryEntry.defaultFeed
-    && tool.defaultPlungeFeed === libraryEntry.defaultPlungeFeed
-    && tool.defaultStepdown === libraryEntry.defaultStepdown
-    && tool.defaultStepover === libraryEntry.defaultStepover
-  )
 }
 
 function toolInProjectUnits(tool: Tool | null, units: Project['meta']['units']): Tool | null {
@@ -296,37 +336,10 @@ function resolvedWaterlineAdaptiveSpacing(
   return normalizedTool ? Math.max(0, operation.stepover * normalizedTool.diameter) : 0
 }
 
-function operationAddButtonLabel(kind: OperationKind): string {
-  switch (kind) {
-    case 'pocket':
-      return 'Pocket'
-    case 'v_carve':
-      return 'V-Carve offset'
-    case 'v_carve_recursive':
-      return 'V-Carve skeleton'
-    case 'edge_route_inside':
-      return 'Edge in'
-    case 'edge_route_outside':
-      return 'Edge out'
-    case 'surface_clean':
-      return 'Surface'
-    case 'rough_surface':
-      return '3D Surface rough'
-    case 'finish_surface':
-      return '3D Surface finish'
-    case 'finish_surface_cleanup':
-      return '3D Surface cleanup'
-    case 'follow_line':
-      return 'Engrave'
-    case 'drilling':
-      return 'Drill'
-  }
-}
-
 function operationSupportsPassSelection(kind: OperationKind): boolean {
-  return kind !== 'follow_line'
+  return !isRotaryOperationKind(kind) && kind !== 'plasma_profile' && kind !== 'follow_line'
     && kind !== 'v_carve'
-    && kind !== 'v_carve_recursive'
+    && kind !== 'v_carve_medial'
     && kind !== 'drilling'
     && kind !== 'rough_surface'
     && kind !== 'finish_surface'
@@ -336,245 +349,53 @@ function operationSupportsPassSelection(kind: OperationKind): boolean {
 function drillTypeLabel(type: DrillType): string {
   switch (type) {
     case 'simple':
-      return 'Simple (G81)'
+      return camT('cam.drillType.simple')
     case 'peck':
-      return 'Peck (G83)'
+      return camT('cam.drillType.peck')
     case 'dwell':
-      return 'Dwell (G82)'
+      return camT('cam.drillType.dwell')
     case 'chip_breaking':
-      return 'Chip breaking (G73)'
+      return camT('cam.drillType.chipBreaking')
+    case 'helical':
+      return camT('cam.drillType.helical')
+    case 'countersink':
+      return camT('cam.drillType.countersink')
   }
-}
-
-function operationTargetSummary(project: Project, target: OperationTarget): string {
-  if (target.source === 'stock') {
-    return 'Stock'
-  }
-
-  const features = target.featureIds
-    .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-    .filter((feature): feature is Project['features'][number] => feature !== null)
-  const names = features
-    .filter(isMachinable)
-    .map((feature) => feature.name)
-  const regionNames = features
-    .filter(isRegion)
-    .map((feature) => feature.name)
-
-  if (names.length === 0 && regionNames.length === 0) {
-    return 'No features'
-  }
-
-  const machiningSummary = names.length > 0 ? names.join(', ') : 'No machining target'
-  return regionNames.length > 0
-    ? `${machiningSummary}; filters: ${regionNames.join(', ')}`
-    : machiningSummary
 }
 
 function pocketPatternLabel(pattern: PocketPattern): string {
   switch (pattern) {
     case 'offset':
-      return 'Offset'
+      return camT('cam.pocketPattern.offset')
     case 'parallel':
-      return 'Parallel'
+      return camT('cam.pocketPattern.parallel')
     case 'waterline':
-      return 'Waterline'
+      return camT('cam.pocketPattern.waterline')
+    case 'constant_scallop':
+      return camT('cam.pocketPattern.constantScallop')
+    case 'seeded_offset':
+      return camT('cam.pocketPattern.seededOffset')
+    case 'trochoidal':
+      return camT('cam.pocketPattern.trochoidal')
   }
-}
-
-function showStepdown(operation: Project['operations'][number]): boolean {
-  if (
-    operation.kind === 'v_carve'
-    || operation.kind === 'v_carve_recursive'
-    || operation.kind === 'drilling'
-    || operation.kind === 'finish_surface_cleanup'
-  ) {
-    return false
-  }
-  if ((operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside') && operation.pass === 'finish') {
-    return false
-  }
-  return true
-}
-
-function getValidOperationTarget(project: Project, selection: SelectionState, kind: OperationKind): OperationTarget | null {
-  // Construction geometry can never be part of an operation target (issue #199).
-  if (selection.selectedFeatureIds.some((featureId) => {
-    const feature = project.features.find((entry) => entry.id === featureId)
-    return feature !== undefined && isConstruction(feature)
-  })) {
-    return null
-  }
-
-  if (kind === 'drilling') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    if (features.length !== selection.selectedFeatureIds.length) {
-      return null
-    }
-
-    const machiningFeatures = features.filter(isMachinable)
-    const regionFeatures = features.filter(isRegion)
-    return machiningFeatures.length > 0
-      && machiningFeatures.every((feature) => feature.kind === 'circle')
-      && regionFeatures.every((feature) => featureHasClosedGeometry(feature))
-      ? { source: 'features', featureIds: features.map((feature) => feature.id) }
-      : null
-  }
-
-  if (kind === 'follow_line') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    const machiningFeatures = features.filter(isMachinable)
-    const regionFeatures = features.filter(isRegion)
-    return features.length === selection.selectedFeatureIds.length
-      && machiningFeatures.length > 0
-      && regionFeatures.every((feature) => featureHasClosedGeometry(feature))
-      ? { source: 'features', featureIds: features.map((feature) => feature.id) }
-      : null
-  }
-
-  if (kind === 'surface_clean') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    if (features.length !== selection.selectedFeatureIds.length) {
-      return null
-    }
-
-    const machiningFeatures = features.filter(isMachinable)
-    const regionFeatures = features.filter(isRegion)
-    return machiningFeatures.length > 0
-      && machiningFeatures.every((feature) => (feature.operation === 'add' || feature.operation === 'model') && (!operationRequiresClosedProfiles(kind) || featureHasClosedGeometry(feature)))
-      && regionFeatures.every((feature) => featureHasClosedGeometry(feature))
-      ? { source: 'features', featureIds: features.map((feature) => feature.id) }
-      : null
-  }
-
-  if (kind === 'v_carve' || kind === 'v_carve_recursive') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    if (features.length !== selection.selectedFeatureIds.length) {
-      return null
-    }
-
-    const machiningFeatures = features.filter(isMachinable)
-    const regionFeatures = features.filter(isRegion)
-    return machiningFeatures.length > 0
-      && machiningFeatures.every((feature) => feature.operation === 'subtract' && featureHasClosedGeometry(feature))
-      && regionFeatures.every((feature) => featureHasClosedGeometry(feature))
-      ? { source: 'features', featureIds: features.map((feature) => feature.id) }
-      : null
-  }
-
-  if (kind === 'rough_surface') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    if (features.length !== selection.selectedFeatureIds.length) {
-      return null
-    }
-
-    const machiningFeatures = features.filter(isMachinable)
-    const regionFeatures = features.filter(isRegion)
-    const hasModel = machiningFeatures.some((f) => f.operation === 'model' && f.kind === 'stl')
-    return hasModel && regionFeatures.every((feature) => featureHasClosedGeometry(feature))
-      ? { source: 'features', featureIds: features.map((f) => f.id) }
-      : null
-  }
-
-  if (kind === 'finish_surface' || kind === 'finish_surface_cleanup') {
-    if (selection.selectedFeatureIds.length === 0) {
-      return null
-    }
-
-    const features = selection.selectedFeatureIds
-      .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-      .filter((feature): feature is Project['features'][number] => feature !== null)
-
-    if (features.length !== selection.selectedFeatureIds.length) {
-      return null
-    }
-
-    const modelCount = features.filter((feature) => feature.operation === 'model' && feature.kind === 'stl').length
-    const allValid = features.every((feature) => (
-      (feature.operation === 'model' && feature.kind === 'stl')
-      || (feature.operation === 'region' && featureHasClosedGeometry(feature))
-    ))
-    return modelCount === 1 && allValid
-      ? { source: 'features', featureIds: features.map((f) => f.id) }
-      : null
-  }
-
-  if (selection.selectedFeatureIds.length === 0) {
-    return null
-  }
-
-  const features = selection.selectedFeatureIds
-    .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-    .filter((feature): feature is Project['features'][number] => feature !== null)
-
-  if (features.length !== selection.selectedFeatureIds.length) {
-    return null
-  }
-
-  const wantsSubtract = kind === 'pocket' || kind === 'edge_route_inside'
-  const expectedOperation = wantsSubtract ? 'subtract' : 'add'
-  const machiningFeatures = features.filter(isMachinable)
-  const regionFeatures = features.filter(isRegion)
-  if (machiningFeatures.length === 0) {
-    return null
-  }
-  if (!machiningFeatures.every((feature) => feature.operation === expectedOperation || (!wantsSubtract && feature.operation === 'model'))) {
-    return null
-  }
-  if (!regionFeatures.every((feature) => featureHasClosedGeometry(feature))) {
-    return null
-  }
-
-  if (operationRequiresClosedProfiles(kind) && !features.every((feature) => featureHasClosedGeometry(feature))) {
-    return null
-  }
-
-  return { source: 'features', featureIds: features.map((feature) => feature.id) }
 }
 
 function getOperationTargetUpdateHint(project: Project, selection: SelectionState, operation: Project['operations'][number]): string | null {
-  const nextTarget = getValidOperationTarget(project, selection, operation.kind)
+  // An update needs a real selection: adding a rotary operation may default to
+  // every model, but "Use current selection" on an existing one must not reset
+  // its target (and its region filter) from an empty selection (#1096). The
+  // current target keeps the model half when the selection is only a region
+  // (#1096 review, P2).
+  const nextTarget = operationTargetFromSelection(project, selection, operation.kind, {
+    requireSelection: true,
+    currentTarget: operation.target,
+  })
   if (nextTarget) {
     return null
   }
 
   if (selection.selectedFeatureIds.length === 0) {
-    return 'Select one or more compatible features in the tree or sketch'
+    return camT('cam.hint.selectCompatible')
   }
 
   return getOperationAddHint(project, selection, operation.kind)
@@ -585,19 +406,29 @@ export function CAMPanel({
   selectedOperationId: selectedOperationIdProp,
   onSelectedOperationIdChange,
   onExport,
-  generateToolpath,
+  onExportOperation,
+  requestToolpath,
+  documentKey,
   toolpathWarnings,
   generatingOperationIds,
+  warningOperationIds,
+  generationPaused = false,
+  generationSettings,
   onOperationHighlightChange,
 }: CAMPanelProps) {
+  // Subscribe to locale changes: camT() reads the i18n store without
+  // subscribing, so this context read is what re-renders the panel (and its
+  // in-file subcomponents) when the language switches.
+  useI18n()
   const [selectedToolIdState, setSelectedToolId] = useState<string | null>(null)
   const [libraryTools, setLibraryTools] = useState<ToolLibraryEntry[]>([])
   const [libraryLoading, setLibraryLoading] = useState(false)
   const [libraryError, setLibraryError] = useState<string | null>(null)
-  const [showLibraryBrowser, setShowLibraryBrowser] = useState(false)
-  const [libraryTypeFilter, setLibraryTypeFilter] = useState<ToolType | 'all'>('all')
-  const [libraryUnitsFilter, setLibraryUnitsFilter] = useState<Tool['units'] | 'all'>('all')
+  const [showLibraryDialog, setShowLibraryDialog] = useState(false)
   const [showAddOperationMenu, setShowAddOperationMenu] = useState(false)
+  const [editingSetupId, setEditingSetupId] = useState<string | null>(null)
+  const [showCamPlan, setShowCamPlan] = useState(false)
+  const [camPlan, setCamPlan] = useState<CamPlanDraft | null>(null)
   const [selectedNewOperationKind, setSelectedNewOperationKind] = useState<OperationKind | null>(null)
   const [targetUpdateMessage, setTargetUpdateMessage] = useState<{
     operationId: string
@@ -614,7 +445,13 @@ export function CAMPanel({
     text: string
   } | null>(null)
   const [exportingBookletOperationId, setExportingBookletOperationId] = useState<string | null>(null)
+  const [bookletExportStage, setBookletExportStage] = useState<BookletStage | null>(null)
   const [expandedCamSection, setExpandedCamSection] = useState<null | 'operation' | 'tool'>(null)
+  useEffect(() => usePlasmaStartPointPick.subscribe(({ request }) => {
+    if (request) setExpandedCamSection(null)
+  }), [])
+  const importLibraryButtonRef = useRef<HTMLButtonElement>(null)
+  const camPlanButtonRef = useRef<HTMLButtonElement>(null)
   const shellMode = useShellMode()
   const tabletShell = isTabletMode(shellMode)
   const [dragOperationId, setDragOperationId] = useState<string | null>(null)
@@ -635,12 +472,31 @@ export function CAMPanel({
     addOperation,
     updateOperation,
     setAllOperationToolpathVisibility,
+    setSetupOperationToolpathVisibility,
     deleteOperation,
     duplicateOperation,
     reorderOperations,
     autoPlaceTabsForOperation,
     createRestOperation,
   } = useProjectStore()
+  // #960: the machine this CAM panel follows, derived once from the selected
+  // definition. It restricts what may be *added* — an operation or tool the
+  // project already has stays listed and editable (machineMode.ts).
+  const machine = machineMode(project)
+  const uncutOperations = uncutOperationCount(machine, project.operations)
+  // The export action is named after what the project's machine exports:
+  // G-code, or a ShopBot part file (issue #953).
+  const exportLabels = exportDialectLabels(getActiveMachineDefinition(project))
+  const setupSections = camSetupSections(project)
+  // One eye for the whole list (issue #1102, proposal 17): it hides while any
+  // toolpath is drawn and shows once every one is hidden.
+  const toolpathToggle = allToolpathsToggle(project.operations)
+  const currentSetup = activeSetup(project)
+  // The active setup's face decides what the CAM panel offers: Around hides
+  // the cross-face target picker and the automatic plan (issue #395).
+  const currentSetupFace = setupFace(currentSetup)
+  const editingSetup = setupSections.sections.find((section) => section.setup.id === editingSetupId)?.setup
+  const closeSetupProperties = useCallback(() => setEditingSetupId(null), [])
 
   const selectedToolId =
     selectedToolIdState && project.tools.some((tool) => tool.id === selectedToolIdState)
@@ -650,15 +506,6 @@ export function CAMPanel({
   const selectedTool = selectedToolId
     ? project.tools.find((tool) => tool.id === selectedToolId) ?? null
     : null
-
-  const filteredLibraryTools = useMemo(
-    () => libraryTools.filter((libraryTool) => {
-      if (libraryTypeFilter !== 'all' && libraryTool.type !== libraryTypeFilter) return false
-      if (libraryUnitsFilter !== 'all' && libraryTool.units !== libraryUnitsFilter) return false
-      return true
-    }),
-    [libraryTools, libraryTypeFilter, libraryUnitsFilter]
-  )
 
   const selectedOperationId =
     selectedOperationIdProp && project.operations.some((operation) => operation.id === selectedOperationIdProp)
@@ -701,7 +548,7 @@ export function CAMPanel({
       setLibraryError(null)
       return library.tools
     } catch (error) {
-      setLibraryError(error instanceof Error ? error.message : 'Failed to load tool library.')
+      setLibraryError(error instanceof Error ? error.message : camT('cam.library.failed'))
       return []
     } finally {
       setLibraryLoading(false)
@@ -728,38 +575,35 @@ export function CAMPanel({
   }, [expandedCamSection])
 
 
-  const operationButtons = useMemo<Array<{ kind: OperationKind; label: string; hint?: string; selectAllFeatureIds: string[] }>>(
-    () => {
-      const button = (kind: OperationKind) => {
-        const hint = getOperationAddHint(project, selection, kind)
-        return {
-          kind,
-          label: operationAddButtonLabel(kind),
-          hint: hint ?? undefined,
-          // "Select all" is only offered while the hint is showing, so skip
-          // the compatibility scan when the current selection is already valid.
-          selectAllFeatureIds: hint ? selectAllCompatibleFeatureIds(project, kind) : [],
-        }
-      }
-      return [
-        button('pocket'),
-        button('v_carve'),
-        button('v_carve_recursive'),
-        button('edge_route_inside'),
-        button('edge_route_outside'),
-        button('surface_clean'),
-        button('follow_line'),
-        button('drilling'),
-        button('rough_surface'),
-        button('finish_surface_cleanup'),
-        button('finish_surface'),
-      ]
-    },
-    [project, selection]
+  // The menu's contents are `operationAddEntries`'s (issue #1112 K): the
+  // Around face offers only wrapped work and leads with its rotary rows, and a
+  // square blank keeps the round-only rows listed with the stock reason.
+  const operationButtons = useMemo(
+    () => operationAddEntries(project, selection, machine, currentSetupFace),
+    [project, selection, machine, currentSetupFace]
   )
 
+  // Kept work that can no longer be cut (issue #1112 K). The generation guard
+  // and its feature map are expensive, so answer once per project change and
+  // look up by id — never per row, per render, ghost rows included.
+  const uncutWarnings = useMemo(() => {
+    const warnings = new Map<string, string>()
+    for (const operation of project.operations) {
+      const warning = operationUncutWarning(project, operation)
+      if (warning) warnings.set(operation.id, warning)
+    }
+    return warnings
+  }, [project])
+
   const selectedNewOperationHint = selectedNewOperationKind
-    ? getOperationAddHint(project, selection, selectedNewOperationKind)
+    ? operationAddHint(project, selection, machine, currentSetupFace, selectedNewOperationKind)
+    : null
+
+  // #732: with nothing selected every kind is invalid for the same reason, so
+  // the Add menu states that precondition once instead of drawing eleven
+  // per-kind `cam.hint.empty.*` rows.
+  const emptySelectionHint = selection.selectedFeatureIds.length === 0
+    ? camT('cam.addMenu.selectFirst')
     : null
 
   useEffect(() => {
@@ -830,36 +674,37 @@ export function CAMPanel({
     }
   }
 
-  async function handleOpenLibraryBrowser() {
-    if (!showLibraryBrowser) {
-      await ensureBundledLibraryLoaded()
-    }
-    setShowLibraryBrowser((prev) => !prev)
+  function handleOpenLibraryDialog() {
+    setShowLibraryDialog(true)
+    void ensureBundledLibraryLoaded()
   }
 
-  function handleImportLibraryTool(entry: ToolLibraryEntry) {
-    const importedIds = importTools([{
-      name: entry.name,
-      units: entry.units,
-      type: entry.type,
-      diameter: entry.diameter,
-      vBitAngle: entry.vBitAngle,
-      flutes: entry.flutes,
-      material: entry.material,
-      defaultRpm: entry.defaultRpm,
-      defaultFeed: entry.defaultFeed,
-      defaultPlungeFeed: entry.defaultPlungeFeed,
-      defaultStepdown: entry.defaultStepdown,
-      defaultStepover: entry.defaultStepover,
-      maxCutDepth: entry.maxCutDepth,
-    }])
+  async function calculateCamPlan(): Promise<CamPlanDraft> {
+    const availableTools = await ensureBundledLibraryLoaded()
+    return createCamPlan(useProjectStore.getState().project, availableTools)
+  }
+
+  async function handleOpenCamPlan() {
+    const next = await calculateCamPlan()
+    setCamPlan(next)
+    setShowCamPlan(true)
+  }
+
+  function handleLibraryDialogClose() {
+    setShowLibraryDialog(false)
+  }
+
+  function handleLibraryImport(tools: Array<Omit<Tool, 'id'>>): string[] {
+    const importedIds = importTools(tools)
     if (importedIds.length > 0) {
       setSelectedToolId(importedIds[0] ?? null)
+      setShowLibraryDialog(false)
     }
+    return importedIds
   }
 
   async function handleAddOperation(kind: OperationKind, mode: OperationPass | 'pair' = 'rough') {
-    const target = getValidOperationTarget(project, selection, kind)
+    const target = operationTargetFromSelection(project, selection, kind)
     if (!target) {
       setSelectedNewOperationKind(kind)
       return
@@ -868,7 +713,7 @@ export function CAMPanel({
     // Load the bundled library so addOperation can auto-pick/import a proper tool.
     const libraryTools = await ensureBundledLibraryLoaded()
 
-    if ((kind === 'follow_line' || kind === 'v_carve' || kind === 'v_carve_recursive' || kind === 'drilling' || kind === 'rough_surface' || kind === 'finish_surface') && mode === 'pair') {
+    if ((kind === 'follow_line' || kind === 'v_carve' || kind === 'v_carve_medial' || kind === 'drilling' || kind === 'rough_surface' || kind === 'finish_surface') && mode === 'pair') {
       const operationId = addOperation(kind, 'rough', target, libraryTools)
       if (operationId) {
         onSelectedOperationIdChange(operationId)
@@ -901,7 +746,7 @@ export function CAMPanel({
   function handleChooseOperationForAdd(kind: OperationKind) {
     setSelectedNewOperationKind(kind)
 
-    const target = getValidOperationTarget(project, selection, kind)
+    const target = operationTargetFromSelection(project, selection, kind)
     if (!target) {
       return
     }
@@ -919,8 +764,11 @@ export function CAMPanel({
   }
 
   function handleDeleteOperation(operationId: string) {
-    const currentIndex = project.operations.findIndex((operation) => operation.id === operationId)
-    const fallback = project.operations[currentIndex - 1]?.id ?? project.operations[currentIndex + 1]?.id ?? null
+    // The next selection is a neighbour on the face in view (issue #1102):
+    // an operation from the other face is never selected from here.
+    const onFace = project.operations.filter((operation) => operation.id === operationId || operationOnActiveSetup(project, operation))
+    const currentIndex = onFace.findIndex((operation) => operation.id === operationId)
+    const fallback = onFace[currentIndex - 1]?.id ?? onFace[currentIndex + 1]?.id ?? null
     deleteOperation(operationId)
     onSelectedOperationIdChange(fallback)
   }
@@ -932,8 +780,8 @@ export function CAMPanel({
 
     const result = createRestOperation(selectedOperation.id)
     const text = result.operationId
-      ? `Created rest operation with ${result.regionIds.length} region${result.regionIds.length === 1 ? '' : 's'}; choose a smaller tool`
-      : result.warnings[0] ?? 'No unreachable pocket areas found for this tool'
+      ? camTPlural(result.regionIds.length, 'cam.restOp.created.one', 'cam.restOp.created.other')
+      : (result.warnings[0] ? toolpathWarningText(result.warnings[0]) : camT('cam.restOp.empty'))
     setOperationActionMessage({ operationId: result.operationId ?? selectedOperation.id, text })
     if (result.operationId) {
       onSelectedOperationIdChange(result.operationId)
@@ -960,12 +808,20 @@ export function CAMPanel({
     selectFeatures(operation.target.featureIds)
   }
 
-  function handleOperationDragStart(operationId: string) {
+  // WebKitGTK (the Linux desktop webview) will not complete an HTML5 drag whose
+  // data store is empty: `dragover` fires but `drop` never does, so operations
+  // dragged in the desktop build never reordered (#1178). The id also keeps the
+  // payload available to other drop targets; the local drag state still decides
+  // what the drop means.
+  function handleOperationDragStart(event: DragEvent, operationId: string) {
+    event.dataTransfer.setData('text/plain', operationId)
+    event.dataTransfer.effectAllowed = 'move'
     setDragOperationId(operationId)
   }
 
   function handleOperationDragOver(event: DragEvent, operationId: string) {
     event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
     dragOverOperationId.current = operationId
   }
 
@@ -1009,7 +865,10 @@ export function CAMPanel({
       return
     }
 
-    const target = getValidOperationTarget(project, selection, selectedOperation.kind)
+    const target = operationTargetFromSelection(project, selection, selectedOperation.kind, {
+      requireSelection: true,
+      currentTarget: selectedOperation.target,
+    })
     if (!target) {
       setTargetUpdateMessage(
         {
@@ -1017,7 +876,7 @@ export function CAMPanel({
           selectionKey,
           text:
             getOperationTargetUpdateHint(project, selection, selectedOperation)
-            ?? 'Current selection is not compatible with this operation',
+            ?? camT('cam.hint.notCompatible'),
         }
       )
       return
@@ -1044,652 +903,1195 @@ export function CAMPanel({
     autoPlaceTabsForOperation(selectedOperation.id)
   }
 
+  const bookletBusy = exportingBookletOperationId !== null && exportingBookletOperationId === selectedOperation?.id
+
   async function handleExportBooklet() {
     if (!selectedOperation) {
       return
     }
 
-    setExportingBookletOperationId(selectedOperation.id)
-    setBookletExportMessage({ operationId: selectedOperation.id, text: 'Building booklet...' })
+    // Captured together, before the first await: the picture, the parameter
+    // rows and the moves in the finished booklet must all describe one
+    // revision, and every step below is asynchronous (issue #675).
+    const captured = { project, operation: selectedOperation, documentKey }
+    const operationId = captured.operation.id
+    const showMessage = (text: string): void => setBookletExportMessage({ operationId, text })
+    setExportingBookletOperationId(operationId)
 
     try {
-      const toolpath = generateToolpath(selectedOperation)
-      const toolRecord = selectedOperation.toolRef
-        ? project.tools.find((tool) => tool.id === selectedOperation.toolRef) ?? null
-        : null
-      const tool = toolRecord ? normalizeToolForProject(toolRecord, project) : null
-      const snapshotPng = await renderOperationSnapshotPng(project, selectedOperation, toolpath)
-      const pdfBytes = await createOperationBookletPdf({
-        project,
-        operation: selectedOperation,
-        tool,
-        toolpath,
-        snapshotPng,
+      const outcome = await runBookletExport({
+        requestToolpath: () => requestToolpath(operationId, 'booklet'),
+        normalizeTool: () => {
+          const toolRecord = findMillingOperationTool(captured.project, captured.operation)
+          return toolRecord ? normalizeToolForProject(toolRecord, captured.project) : null
+        },
+        renderSnapshot: (toolpath) => renderOperationSnapshotPng(captured.project, captured.operation, toolpath),
+        buildPdf: ({ tool, toolpath, snapshotPng }) => createOperationBookletPdf({
+          project: captured.project,
+          operation: captured.operation,
+          tool,
+          toolpath,
+          snapshotPng,
+        }),
+        save: (pdfBytes) => platform.saveBinaryFile(
+          bookletFileName(captured.project, captured.operation),
+          pdfBytes,
+          'pdf',
+          'application/pdf',
+        ),
+        yieldToPaint: afterNextPaint,
+      }, (stage) => {
+        setBookletExportStage(stage)
+        showMessage(camT(BOOKLET_STAGE_MESSAGE_KEYS[stage]))
       })
-      const safeProjectName = project.meta.name.trim().replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '') || 'project'
-      const safeOperationName = selectedOperation.name.trim().replace(/[^a-z0-9_-]+/gi, '_').replace(/^_+|_+$/g, '') || 'operation'
-      const exportedPath = await platform.saveBinaryFile(
-        `${safeProjectName}_${safeOperationName}_booklet`,
-        pdfBytes,
-        'pdf',
-        'application/pdf',
-      )
-      setBookletExportMessage({
-        operationId: selectedOperation.id,
-        text: exportedPath ? `Booklet exported: ${exportedPath}` : 'Booklet export cancelled',
-      })
+      showMessage(outcome.status === 'exported'
+        ? camT('cam.booklet.exported', { path: outcome.path })
+        : outcome.status === 'cancelled' ? camT('cam.booklet.cancelled') : camT('cam.booklet.failed'))
     } catch (error) {
-      setBookletExportMessage({
-        operationId: selectedOperation.id,
-        text: error instanceof Error ? error.message : 'Failed to export booklet',
-      })
+      showMessage(error instanceof Error ? error.message : camT('cam.booklet.failed'))
     } finally {
       setExportingBookletOperationId(null)
+      setBookletExportStage(null)
     }
   }
 
   function renderOperationProperties() {
     if (!selectedOperation) {
-      return <div className="panel-empty">Select an operation to edit its parameters.</div>
+      return <div className="panel-empty">{camT('cam.panel.emptyOperation')}</div>
     }
+    const operation = selectedOperation
+    // The operation's own setup, not the workspace's face: a reference picture
+    // describes where this operation cuts.
+    const operationFace = setupFace(setupForOperation(project, operation) ?? currentSetup)
+    const operationTool = selectedOperationTool
+      ? normalizeToolForProject(selectedOperationTool, project)
+      : null
+    const ballRadius = operationTool?.type === 'ball_endmill' ? operationTool.radius : null
+    const slopeThreshold = operation.finishSlopeMin ?? DEFAULT_WATERLINE_STEEP_SLOPE_DEGREES
+    const impliedScallop = (spacing: number): string | null => {
+      if (ballRadius === null) return null
+      const height = spacingToScallopHeight(ballRadius, spacing)
+      return height === null ? null : formatScallopHeight(height, project.meta.units)
+    }
+    const stepoverScallop = impliedScallop(operation.stepover * (operationTool?.diameter ?? 0))
+    const adaptiveScallop = impliedScallop(selectedOperationWaterlineSpacing)
+    const slopeSin = Math.sin(slopeThreshold * Math.PI / 180)
+    const stepdownScallop = slopeSin > 0 ? impliedScallop(operation.stepdown / slopeSin) : null
+    // Shared predicates, not second spellings of them: generation, this panel's
+    // field visibility, and the channel-width readout must agree exactly.
+    const isTrochoidalRoughEdge = isTrochoidalEdgeRoughing(operation)
+    const isTrochoidalOp = isTrochoidalOperation(operation)
+    const trochoidalTool = selectedOperationTool && selectedOperationTool.units !== project.meta.units
+      ? convertToolUnits(selectedOperationTool, project.meta.units)
+      : selectedOperationTool
+    const trochoidalToolDiameter = trochoidalTool?.diameter ?? 0
+    const trochoidalAdvance = operation.trochoidalAdvance ?? 0.1
+    // Undefined means "follow the tool". Only an explicit edit pins the value,
+    // so swapping cutters re-derives the channel instead of leaving a width
+    // that belonged to the previous tool.
+    const trochoidalCutWidth = operation.trochoidalCutWidth ?? trochoidalToolDiameter * 1.5
+    const trochoidalCutWidthFloor = trochoidalToolDiameter * 1.15
+    // A pinned width can fall under the floor when the tool grows. The engine
+    // refuses to generate in that case, so say so at the field rather than
+    // leaving the user to find it in the warnings list.
+    const trochoidalCutWidthBelowFloor = isTrochoidalOp
+      && trochoidalToolDiameter > 0
+      && trochoidalCutWidth < trochoidalCutWidthFloor
+    // Countersink (issue #489). The depth is derived, never entered: it comes
+    // from the requested mouth diameter and the V-bit's included angle. Both the
+    // normalization and the formula are the engine's own, so the number shown
+    // here is the number that will be cut.
+    const countersinkTool = isCountersinkDrill(operation) && operationTool
+      ? operationTool
+      : null
+    const countersinkDiameter = operation.countersinkDiameter ?? 0
+    const countersinkAngle = countersinkTool?.type === 'v_bit' ? countersinkTool.vBitAngle : null
+    const countersinkDepth = countersinkAngle !== null && countersinkDiameter > 0
+      ? countersinkTipDepth(countersinkDiameter, countersinkAngle)
+      : null
+    // The two conditions the operator can fix at this field. Everything else the
+    // engine rejects (per-target hole size, max cut depth) surfaces in the
+    // warnings list, which already renders below.
+    const countersinkNeedsVBit = countersinkTool !== null && countersinkTool.type !== 'v_bit'
+    const countersinkExceedsTool = countersinkTool?.type === 'v_bit'
+      && countersinkDiameter > countersinkTool.diameter
+    const entryStrategy = resolvedEntryStrategy(operation)
+
+    // One renderer per registry row. The `Record<OperationFieldId, …>` makes the
+    // pairing exhaustive: a field declared in `operationFields.ts` without a
+    // renderer here (or the reverse) fails to compile, so the declared order can
+    // never drift from what is actually drawn.
+    const fieldRenderers: Record<OperationFieldId, () => ReactNode> = {
+      name: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.name')}</span>
+          <DraftTextInput value={operation.name} onCommit={(value) => updateOperation(operation.id, { name: value })} />
+        </label>
+      ),
+      description: () => (
+        <OperationNoteField
+          key={operation.id}
+          value={operation.description ?? ''}
+          onCommit={(value) => updateOperation(operation.id, { description: value })}
+        />
+      ),
+      kind: () => (
+        <div className="properties-field">
+          <span>{camT('cam.operation.kind')}</span>
+          <span className="properties-value">{operationKindLabel(operation.kind)}</span>
+        </div>
+      ),
+      pass: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.pass')}</span>
+          <Select
+            value={operation.pass}
+            options={[
+              { value: 'rough', label: camT('cam.pass.rough') },
+              { value: 'finish', label: camT('cam.pass.finish') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { pass: value })}
+          />
+        </label>
+      ),
+      maxCarveDepth: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.maxCarveDepth')}</span>
+          <DraftLengthInput
+            value={operation.maxCarveDepth}
+            units={project.meta.units}
+            min={0.0001}
+            onCommit={(value) => updateOperation(operation.id, { maxCarveDepth: value })}
+          />
+          <OperationParameterReference kind="maxDepth" />
+        </label>
+      ),
+      carveDepth: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.carveDepth')}</span>
+          <DraftLengthInput
+            value={operation.carveDepth}
+            units={project.meta.units}
+            min={0.0001}
+            onCommit={(value) => updateOperation(operation.id, { carveDepth: value })}
+          />
+          <OperationParameterReference kind="maxDepth" />
+        </label>
+      ),
+      target: () => (
+        <>
+          {/* Two siblings in one fragment need distinct keys, or React reports
+              a duplicated child for every selected operation. */}
+          <SetupOperationControls key={`${operation.id}:controls`} operation={operation} requestToolpath={requestToolpath} />
+          <OperationCuts key={`${operation.id}:cuts`} project={project} operation={operation} />
+          {selectedOperationTargetsRegion ? (
+            <div className="cam-region-note">
+              <span className="cam-region-note__badge">{camT('cam.regionNote.badge')}</span>
+              <span>{camT('cam.regionNote.text')}</span>
+            </div>
+          ) : null}
+        </>
+      ),
+      targetSource: () => (
+        <>
+          {/* #1096: the same target control every other operation has. For a
+              rotary operation the selected model narrows the target and a
+              selected closed Around region joins it as the mask that limits
+              where the operation may cut; with nothing selected the operation
+              keeps its target. An update needs a real selection, so a stray
+              click cannot reset the target to every model. The Cuts list above
+              removes a model the user no longer wants (issue #1112 I). */}
+          <div className="properties-field">
+            <span>{camT('cam.operation.targetSource')}</span>
+            <button
+              className="feat-btn"
+              type="button"
+              title={getOperationTargetUpdateHint(project, selection, operation) ?? undefined}
+              onClick={handleApplySelectionToOperation}
+            >
+              {camT('cam.operation.useCurrentSelection')}
+            </button>
+            {selectionUpdateConfirm === operation.id ? (
+              <span className="cam-field-message cam-field-message--success">{camT('cam.operation.targetUpdated')}</span>
+            ) : targetUpdateMessage
+              && targetUpdateMessage.operationId === operation.id
+              && targetUpdateMessage.selectionKey === selectionKey ? (
+              <span className="cam-field-message">{targetUpdateMessage.text}</span>
+            ) : null}
+          </div>
+        </>
+      ),
+      restMachining: () => (
+        <div className="properties-field">
+          <span>{camT('cam.operation.restMachining')}</span>
+          <button
+            className="feat-btn"
+            type="button"
+            disabled={isTrochoidalRoughEdge}
+            title={isTrochoidalRoughEdge ? camT('cam.operation.restTrochoidalUnavailable') : undefined}
+            onClick={handleCreateRestOperation}
+          >
+            {camT('cam.operation.createRestOp')}
+          </button>
+          {isTrochoidalRoughEdge ? (
+            <span className="cam-field-message">{camT('cam.operation.restTrochoidalUnavailable')}</span>
+          ) : null}
+          {operationActionMessage?.operationId === operation.id ? (
+            <span className="cam-field-message">{operationActionMessage.text}</span>
+          ) : null}
+        </div>
+      ),
+      // #960: adding tabs is milling authoring, so a plasma machine does not
+      // offer it. Tabs the project already has stay listed and editable in the
+      // feature tree.
+      tabs: () => showsMillingAuthoring(machine) ? (
+        <div className="properties-field">
+          <span>{camT('cam.operation.tabs')}</span>
+          <button className="feat-btn" type="button" onClick={handleAutoPlaceTabs}>
+            {camT('cam.operation.autoPlaceTabs')}
+          </button>
+        </div>
+      ) : null,
+      tool: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.tool')}</span>
+          <Select
+            value={operation.toolRef ?? ''}
+            options={[
+              { value: '', label: camT('cam.operation.noTool') },
+              ...project.tools.filter((tool) => isToolCompatibleWithOperation(tool, operation.kind)
+                && (operation.kind !== 'v_carve' && operation.kind !== 'v_carve_medial' || tool.type === 'v_bit')).map((tool) => ({ value: tool.id, label: tool.name })),
+            ]}
+            onChange={(newToolId) => {
+              const id = newToolId || null
+              const newTool = id ? project.tools.find((t) => t.id === id) ?? null : null
+              const toolInProjectUnits = newTool && newTool.units !== project.meta.units
+                ? convertToolUnits(newTool, project.meta.units)
+                : newTool
+              const isVCarve = operation.kind === 'v_carve' || operation.kind === 'v_carve_medial'
+              const waterlineSpacing = operation.kind === 'finish_surface' && operation.pocketPattern === 'waterline'
+                ? defaultWaterlineAdaptiveSpacing(newTool, project.meta.units)
+                : 0
+              updateOperation(operation.id, {
+                toolRef: id,
+                ...(toolInProjectUnits ? {
+                  feed: toolInProjectUnits.defaultFeed,
+                  plungeFeed: toolInProjectUnits.defaultPlungeFeed,
+                  ...(operation.kind !== 'finish_surface_cleanup'
+                    ? { stepdown: toolInProjectUnits.defaultStepdown }
+                    : {}),
+                  stepover: toolInProjectUnits.defaultStepover,
+                  rpm: toolInProjectUnits.defaultRpm,
+                  ...(isVCarve && toolInProjectUnits.maxCutDepth > 0 ? {
+                    maxCarveDepth: toolInProjectUnits.maxCutDepth,
+                  } : {}),
+                  ...(waterlineSpacing > 0 ? {
+                    waterlineMicroStepover: waterlineSpacing,
+                  } : {}),
+                } : {}),
+              })
+            }}
+          />
+        </label>
+      ),
+      enabled: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.enabled}
+            onChange={(event) => updateOperation(operation.id, { enabled: event.target.checked })}
+          />
+          <span>{camT('cam.operation.enabled')}</span>
+        </label>
+      ),
+      arcFitting: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.arcFittingEnabled ?? true}
+            onChange={(event) => updateOperation(operation.id, { arcFittingEnabled: event.target.checked })}
+            title={camT('cam.operation.arcFittingTip')}
+          />
+          <span>{camT('cam.operation.arcFitting')}</span>
+        </label>
+      ),
+      stepdown: () => (
+        <>
+          <label className="properties-field">
+            <span>{camT('cam.operation.stepdown')}</span>
+            <DraftLengthInput
+              value={operation.stepdown}
+              units={project.meta.units}
+              min={0.0001}
+              onCommit={(value) => updateOperation(operation.id, {
+                stepdown: value,
+                ...(operation.kind === 'finish_surface' ? { finishScallopHeight: 0 } : {}),
+              })}
+            />
+            <OperationParameterReference kind="stepdown" />
+          </label>
+          {operation.kind === 'finish_surface' && stepdownScallop !== null ? (
+            <span className="properties-hint">
+              {camT('cam.operation.impliedScallopAtSlope', { value: stepdownScallop, angle: slopeThreshold })}
+            </span>
+          ) : null}
+        </>
+      ),
+      edgeStrategy: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.edgeStrategy')}</span>
+          <Select
+            value={operation.edgeStrategy ?? 'contour'}
+            options={[
+              { value: 'contour', label: camT('cam.operation.edgeStrategyContour') },
+              { value: 'trochoidal', label: camT('cam.operation.edgeStrategyTrochoidal') },
+            ]}
+            // Write only the strategy. Cut width and advance stay
+            // undefined until the user edits them so they keep
+            // tracking the assigned tool, and machiningOrder is left
+            // alone so switching back to Contour does not silently
+            // discard the user's choice (trochoidal ignores it).
+            onChange={(edgeStrategy) => updateOperation(operation.id, { edgeStrategy })}
+          />
+          <OperationParameterReference kind="edgeStrategy" variant={operation.edgeStrategy ?? 'contour'} />
+        </label>
+      ),
+      carveStrategy: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.carveStrategy')}</span>
+          <Select
+            value={operation.carveStrategy ?? 'direct'}
+            options={[
+              { value: 'direct', label: camT('cam.operation.carveStrategyDirect') },
+              { value: 'trochoidal', label: camT('cam.operation.carveStrategyTrochoidal') },
+            ]}
+            onChange={(carveStrategy) => updateOperation(operation.id, { carveStrategy })}
+          />
+          <OperationParameterReference kind="edgeStrategy" variant={operation.carveStrategy === 'trochoidal' ? 'trochoidal' : 'contour'} />
+        </label>
+      ),
+      trochoidalCutWidth: () => (
+        <>
+          <label className="properties-field">
+            <span>{camT('cam.operation.trochoidalCutWidth')}</span>
+            <DraftLengthInput
+              value={trochoidalCutWidth}
+              units={project.meta.units}
+              min={Math.max(0.0001, trochoidalCutWidthFloor)}
+              onCommit={(value) => updateOperation(operation.id, { trochoidalCutWidth: value })}
+            />
+            <OperationParameterReference kind="trochoidalCutWidth" />
+          </label>
+          {trochoidalCutWidthBelowFloor ? (
+            <div className="properties-field">
+              <span />
+              <span className="cam-field-message">
+                {camT('cam.operation.trochoidalCutWidthBelowFloor', {
+                  minimum: formatLength(trochoidalCutWidthFloor, project.meta.units),
+                })}
+              </span>
+            </div>
+          ) : null}
+        </>
+      ),
+      trochoidalAdvance: () => (
+        <>
+          <label className="properties-field">
+            <span>{camT('cam.operation.trochoidalAdvancePercent')}</span>
+            {/* Percent of tool diameter is the only stored form. An
+                absolute-distance twin fought this field: each wrote
+                the same ratio back through a rounded display, so
+                editing either nudged the other. The distance is
+                shown derived instead. */}
+            <DraftNumberInput
+              value={trochoidalAdvance * 100}
+              min={1}
+              max={100}
+              onCommit={(value) => updateOperation(operation.id, {
+                trochoidalAdvance: Math.min(1, Math.max(0.01, value / 100)),
+              })}
+            />
+            <OperationParameterReference kind="trochoidalAdvance" />
+          </label>
+          <div className="properties-field">
+            <span>{camT('cam.operation.trochoidalAdvanceDistance')}</span>
+            <span className="cam-field-derived">
+              {formatLength(trochoidalAdvance * trochoidalToolDiameter, project.meta.units)}
+            </span>
+          </div>
+        </>
+      ),
+      trochoidalCarveChannel: () => (
+        <>
+          <div className="properties-field">
+            <span>{camT('cam.operation.carveChannelWidth')}</span>
+            <span className="cam-field-derived">{formatLength(trochoidalCutWidth, project.meta.units)}</span>
+          </div>
+          <div className="properties-field">
+            <span />
+            <span className="cam-field-message">
+              {camT('cam.operation.carveChannelWidthNote', { width: formatLength(trochoidalCutWidth, project.meta.units) })}
+            </span>
+          </div>
+          {trochoidalTool?.type === 'v_bit' ? (
+            <div className="properties-field">
+              <span />
+              <span className="cam-field-message">
+                {camT('cam.operation.carveTrochoidalNeedsConstantDiameterTool')}
+              </span>
+            </div>
+          ) : null}
+        </>
+      ),
+      scallopHeight: () => operation.pocketPattern === 'constant_scallop' && ballRadius !== null ? (
+        <ScallopHeightField
+          key={`${operation.id}:${ballRadius}:${operation.finishScallopHeight}:${operation.stepover}:${project.meta.units}`}
+          height={operation.finishScallopHeight}
+          radius={ballRadius}
+          legacySpacing={operation.stepover * ballRadius * 2}
+          units={project.meta.units}
+          onCommit={(value) => updateOperation(operation.id, { finishScallopHeight: value })}
+        />
+      ) : (
+        <>
+          <label className="properties-field" title={camT('cam.operation.scallopHeightTooltip')}>
+            <span>{camT('cam.operation.scallopHeight')}</span>
+            <DraftLengthInput
+              value={operation.finishScallopHeight ?? 0}
+              units={project.meta.units}
+              min={0}
+              max={ballRadius ?? undefined}
+              format={formatStoredScallopHeight}
+              onCommit={(value) => updateOperation(operation.id, { finishScallopHeight: value })}
+            />
+            <OperationParameterReference kind="scallopHeight" />
+          </label>
+          <span className="properties-hint">{camT('cam.operation.scallopHeightZeroHint')}</span>
+          {operation.pocketPattern === 'waterline' && operation.finishSlopeMin === undefined ? (
+            <span className="properties-hint">
+              {camT('cam.operation.scallopWaterlineAssumption', {
+                angle: DEFAULT_WATERLINE_STEEP_SLOPE_DEGREES,
+              })}
+            </span>
+          ) : null}
+        </>
+      ),
+      stepover: () => (
+        <>
+          <label
+            className="properties-field"
+            // A rotary stepover measures a different distance depending on the
+            // Passes choice: round the bar in along mode, along it in around
+            // mode (#1045 slice B). The field keeps its name in both.
+            title={isRotaryOperationKind(operation.kind)
+              ? camT(operation.rotaryPassDirection === 'around'
+                ? 'cam.rotary.stepoverAroundTooltip'
+                : 'cam.rotary.stepoverAlongTooltip')
+              : undefined}
+          >
+            <span>
+              {operation.kind === 'v_carve'
+                ? camT('cam.operation.contourSpacing')
+                : camT('cam.operation.stepoverRatio')}
+            </span>
+            <DraftNumberInput
+              value={operation.stepover}
+              min={0.001}
+              onCommit={(value) => updateOperation(operation.id, {
+                stepover: value,
+                ...(operation.kind === 'finish_surface' ? { finishScallopHeight: 0 } : {}),
+              })}
+            />
+            <OperationParameterReference kind="stepover" />
+          </label>
+          {operation.kind === 'finish_surface' && stepoverScallop !== null ? (
+            <span className="properties-hint">
+              {camT('cam.operation.impliedScallop', { value: stepoverScallop })}
+            </span>
+          ) : null}
+          {/* Trochoidal measures the stepover against the CHANNEL, not the
+              cutter, so the same number means a different distance than it does
+              on every other pattern. The resolved pitch says which, at the
+              field, rather than leaving it to be inferred. */}
+          {isTrochoidalPocket(operation) && trochoidalCutWidth > 0 ? (
+            <div className="properties-field">
+              <span />
+              <span className="cam-field-message">
+                {camT('cam.operation.trochoidalRingPitch', {
+                  pitch: formatLength(trochoidalCutWidth * operation.stepover, project.meta.units),
+                  width: formatLength(trochoidalCutWidth, project.meta.units),
+                })}
+              </span>
+            </div>
+          ) : null}
+        </>
+      ),
+      entryStrategy: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.entryStrategy')}</span>
+          <Select<EntryStrategy>
+            value={entryStrategy}
+            options={[
+              { value: 'plunge', label: camT('cam.operation.entryPlunge') },
+              { value: 'helix', label: camT('cam.operation.entryHelix') },
+              ...(isTrochoidalOp ? [] : [{ value: 'ramp' as EntryStrategy, label: camT('cam.operation.entryRamp') }]),
+            ]}
+            onChange={(value) => updateOperation(operation.id, { entryStrategy: value })}
+          />
+          <OperationParameterReference kind="entryStrategy" variant={entryStrategy} />
+        </label>
+      ),
+      entryRampAngle: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.entryRampAngle')}</span>
+          <DraftNumberInput
+            value={operation.entryRampAngle ?? 5}
+            min={0.1}
+            max={45}
+            onCommit={(value) => updateOperation(operation.id, {
+              entryRampAngle: Math.min(45, Math.max(0.1, value)),
+            })}
+          />
+          <OperationParameterReference kind="entryRampAngle" />
+        </label>
+      ),
+      entryHelixDiameter: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.entryHelixDiameter')}</span>
+          <DraftNumberInput
+            value={operation.entryHelixDiameterPercent ?? 80}
+            min={1}
+            max={100}
+            onCommit={(value) => updateOperation(operation.id, {
+              entryHelixDiameterPercent: Math.min(100, Math.max(1, value)),
+            })}
+          />
+          <OperationParameterReference kind="entryHelixDiameter" />
+        </label>
+      ),
+      pattern: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.pattern')}</span>
+          <Select
+            value={operation.pocketPattern}
+            // The offered patterns are the kind's own, and the kind's own is
+            // `OPERATION_PATTERN_SUPPORT` — the same table the generators
+            // dispatch on, so a pattern can never be offered by a kind that
+            // does not implement it (issue #609).
+            options={offeredPocketPatterns(operation.kind).map((pattern) => ({
+              value: pattern,
+              label: pocketPatternLabel(pattern),
+            }))}
+            onChange={(value) => {
+              const waterlineSpacing = value === 'waterline'
+                ? defaultWaterlineAdaptiveSpacing(selectedOperationTool, project.meta.units)
+                : 0
+              // Trochoidal spaces its rings by the channel width, not the tool
+              // diameter, so the contour-tuned stepover means something different
+              // here. Retune it on the switch, where the user can see the new
+              // number in the field and edit it.
+              const trochoidalStepover = value === 'trochoidal' && operation.pocketPattern !== 'trochoidal'
+                ? TROCHOIDAL_RING_STEPOVER
+                : 0
+              updateOperation(operation.id, {
+                pocketPattern: value,
+                ...(waterlineSpacing > 0 && !(operation.waterlineMicroStepover && operation.waterlineMicroStepover > 0)
+                  ? { waterlineMicroStepover: waterlineSpacing }
+                  : {}),
+                ...(trochoidalStepover > 0 ? { stepover: trochoidalStepover } : {}),
+              })
+            }}
+          />
+          <OperationParameterReference kind="pattern" variant={operation.pocketPattern} />
+        </label>
+      ),
+      rasterAngle: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.angle')}</span>
+          <DraftNumberInput
+            value={operation.pocketAngle}
+            onCommit={(value) => updateOperation(operation.id, { pocketAngle: value })}
+          />
+          <OperationParameterReference kind="rasterAngle" />
+        </label>
+      ),
+      cutDirection: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.cutDirection')}</span>
+          <Select
+            value={operation.cutDirection ?? 'conventional'}
+            options={[
+              { value: 'conventional', label: camT('cam.operation.conventional') },
+              { value: 'climb', label: camT('cam.operation.climb') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { cutDirection: value })}
+          />
+          <OperationParameterReference kind="cutDirection" variant={operation.cutDirection ?? 'conventional'} />
+        </label>
+      ),
+      machiningOrder: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.machiningOrder')}</span>
+          <Select
+            value={operation.machiningOrder ?? 'level_first'}
+            options={[
+              { value: 'feature_first', label: camT('cam.operation.featureFirst') },
+              { value: 'level_first', label: camT('cam.operation.levelFirst') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { machiningOrder: value })}
+          />
+          <OperationParameterReference kind="machiningOrder" variant={operation.machiningOrder ?? 'level_first'} />
+        </label>
+      ),
+      roundOutsideCorners: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.roundOutsideCorners ?? false}
+            onChange={(event) => updateOperation(operation.id, { roundOutsideCorners: event.target.checked })}
+          />
+          <span>{camT('cam.operation.roundOutsideCorners')}</span>
+        </label>
+      ),
+      roundLinkCorners: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.roundLinkCorners ?? false}
+            onChange={(event) => updateOperation(operation.id, { roundLinkCorners: event.target.checked })}
+          />
+          <span>{camT('cam.operation.roundLinkCorners')}</span>
+        </label>
+      ),
+      cleanWallCorners: () => (
+        <label
+          className="properties-check"
+          title={camT('cam.operation.cleanWallCornersTooltip')}
+        >
+          <input
+            type="checkbox"
+            checked={operation.cleanWallCorners ?? false}
+            onChange={(event) => updateOperation(operation.id, { cleanWallCorners: event.target.checked })}
+          />
+          <span>{camT('cam.operation.cleanWallCorners')}</span>
+        </label>
+      ),
+      cornerRelief: () => (
+        <label
+          className="properties-field"
+          title={camT('cam.operation.cornerReliefTooltip')}
+        >
+          <span>{camT('cam.operation.cornerRelief')}</span>
+          <Select
+            value={operation.cornerRelief ?? 'none'}
+            options={[
+              { value: 'none', label: camT('cam.operation.cornerReliefNone') },
+              { value: 'dogbone', label: camT('cam.operation.cornerReliefDogbone') },
+              { value: 't_bone', label: camT('cam.operation.cornerReliefTBone') },
+              { value: 'longest_edge', label: camT('cam.operation.cornerReliefLongestEdge') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { cornerRelief: value })}
+          />
+          <OperationParameterReference
+            kind="cornerRelief"
+            variant={operation.cornerRelief ?? 'none'}
+          />
+        </label>
+      ),
+      drillType: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.drillType')}</span>
+          <Select
+            value={operation.drillType ?? 'simple'}
+            options={[
+              { value: 'simple', label: drillTypeLabel('simple') },
+              { value: 'peck', label: drillTypeLabel('peck') },
+              { value: 'dwell', label: drillTypeLabel('dwell') },
+              { value: 'chip_breaking', label: drillTypeLabel('chip_breaking') },
+              { value: 'helical', label: drillTypeLabel('helical') },
+              { value: 'countersink', label: drillTypeLabel('countersink') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { drillType: value })}
+          />
+          <OperationParameterReference kind="drillType" variant={operation.drillType ?? 'simple'} />
+        </label>
+      ),
+      peckDepth: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.peckDepth')}</span>
+          <DraftLengthInput
+            value={operation.peckDepth ?? 0}
+            units={project.meta.units}
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { peckDepth: value })}
+          />
+          <OperationParameterReference kind="peckDepth" />
+        </label>
+      ),
+      dwellTime: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.dwellTime')}</span>
+          <DraftNumberInput
+            value={operation.dwellTime ?? 0}
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { dwellTime: value })}
+          />
+          <OperationParameterReference kind="dwell" />
+        </label>
+      ),
+      countersinkDiameter: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.countersinkDiameter')}</span>
+          <DraftLengthInput
+            value={countersinkDiameter}
+            units={project.meta.units}
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { countersinkDiameter: value })}
+          />
+          <OperationParameterReference kind="countersinkDiameter" />
+        </label>
+      ),
+      countersinkDepth: () => (
+        <>
+          <div className="properties-field">
+            <span>{camT('cam.operation.countersinkDepth')}</span>
+            <span className="cam-field-derived">
+              {countersinkDepth !== null ? formatLength(countersinkDepth, project.meta.units) : '—'}
+            </span>
+          </div>
+          {countersinkNeedsVBit ? (
+            <div className="properties-field">
+              <span />
+              <span className="cam-field-message">{camT('cam.operation.countersinkNeedsVBit')}</span>
+            </div>
+          ) : null}
+          {countersinkExceedsTool ? (
+            <div className="properties-field">
+              <span />
+              <span className="cam-field-message">
+                {camT('cam.operation.countersinkExceedsTool', {
+                  toolDiameter: formatLength(countersinkTool?.diameter ?? 0, project.meta.units),
+                })}
+              </span>
+            </div>
+          ) : null}
+        </>
+      ),
+      xyLeadStrategy: () => (
+        <label
+          className="properties-field"
+          title={camT('cam.operation.xyLeadStrategyTooltip')}
+        >
+          <span>{camT('cam.operation.xyLeadStrategy')}</span>
+          <Select<XyLeadStrategy>
+            value={operation.xyLeadStrategy ?? 'none'}
+            options={[
+              { value: 'none', label: camT('cam.operation.xyLeadNone') },
+              { value: 'arc', label: camT('cam.operation.xyLeadArc') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { xyLeadStrategy: value })}
+          />
+          <OperationParameterReference kind="xyLeadStrategy" variant={operation.xyLeadStrategy ?? 'none'} />
+        </label>
+      ),
+      retractHeight: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.retractHeight')}</span>
+          <DraftLengthInput
+            value={operation.retractHeight ?? defaultRetractOffset(project.meta.units)}
+            units={project.meta.units}
+            // A distance above the material surface (issue #481), so it cannot
+            // be negative; the generator clamps negatives to the surface anyway.
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { retractHeight: value })}
+          />
+          <OperationParameterReference kind="retractHeight" />
+        </label>
+      ),
+      finishWalls: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.finishWalls}
+            onChange={(event) => updateOperation(operation.id, { finishWalls: event.target.checked })}
+          />
+          <span>{camT('cam.operation.finishWalls')}</span>
+          <OperationParameterReference kind="finishWalls" />
+        </label>
+      ),
+      finishFloor: () => (
+        <label className="properties-check">
+          <input
+            type="checkbox"
+            checked={operation.finishFloor}
+            onChange={(event) => updateOperation(operation.id, { finishFloor: event.target.checked })}
+          />
+          <span>{camT('cam.operation.finishFloor')}</span>
+          <OperationParameterReference kind="finishFloor" />
+        </label>
+      ),
+      feed: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.feed')}</span>
+          <DraftLengthInput
+            value={operation.feed}
+            units={project.meta.units}
+            min={0.0001}
+            onCommit={(value) => updateOperation(operation.id, { feed: value })}
+          />
+          <OperationParameterReference kind="feed" />
+        </label>
+      ),
+      plungeFeed: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.plungeFeed')}</span>
+          <DraftLengthInput
+            value={operation.plungeFeed}
+            units={project.meta.units}
+            min={0.0001}
+            onCommit={(value) => updateOperation(operation.id, { plungeFeed: value })}
+          />
+          <OperationParameterReference kind="plungeFeed" />
+        </label>
+      ),
+      slotFeed: () => (
+        <label
+          className="properties-field"
+          title={camT('cam.operation.slotFeedTooltip')}
+        >
+          <span>{camT('cam.operation.slotFeed')}</span>
+          <DraftNumberInput
+            value={operation.pocketSlotFeedPercent ?? 100}
+            min={1}
+            max={100}
+            onCommit={(value) => updateOperation(operation.id, {
+              pocketSlotFeedPercent: Math.min(100, Math.max(1, Math.round(value))),
+            })}
+          />
+          <OperationParameterReference kind="slotFeed" />
+        </label>
+      ),
+      engagementMode: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.engagementMode')}</span>
+          <Select
+            value={operation.pocketFeedReduction ?? 'slots_only'}
+            options={[
+              { value: 'slots_only', label: camT('cam.operation.engagementModeLegacy') },
+              { value: 'engagement', label: camT('cam.operation.engagementModeEngagementFeed') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { pocketFeedReduction: value })}
+          />
+          <OperationParameterReference
+            kind="engagementMode"
+            variant={operation.pocketFeedReduction ?? 'slots_only'}
+          />
+        </label>
+      ),
+      rpm: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.rpm')}</span>
+          <DraftNumberInput
+            value={operation.rpm}
+            min={1}
+            onCommit={(value) => updateOperation(operation.id, { rpm: Math.round(value) })}
+          />
+          <OperationParameterReference kind="rpm" />
+        </label>
+      ),
+      stockToLeaveRadial: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.stockToLeaveRadial')}</span>
+          <DraftLengthInput
+            value={operation.stockToLeaveRadial}
+            units={project.meta.units}
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { stockToLeaveRadial: value })}
+          />
+          {/* On a rotary operation the cleared wall is the bar's circumference,
+              so the leave is drawn across a radial cross-section; any other
+              operation on Around keeps the pocket picture with its radial-wall
+              note (#1112 decisions 7.10, 8.16). */}
+          <OperationParameterReference
+            kind="stockRadial"
+            variant={stockRadialRefVariant(operation, operationFace)}
+          />
+        </label>
+      ),
+      slopeFilter: () => <SurfaceSlopeFields operation={operation} onPatch={(patch) => updateOperation(operation.id, patch)} />,
+      adaptiveRefinement: () => (
+        <label
+          className="properties-check"
+          title={camT('cam.operation.adaptiveRefinementTooltip')}
+        >
+          <input
+            type="checkbox"
+            checked={operation.waterlineAdaptiveRefinement ?? true}
+            onChange={(event) => {
+              const enabled = event.target.checked
+              const waterlineSpacing = defaultWaterlineAdaptiveSpacing(selectedOperationTool, project.meta.units)
+              updateOperation(operation.id, {
+                waterlineAdaptiveRefinement: enabled,
+                ...(enabled
+                  && waterlineSpacing > 0
+                  && !(operation.waterlineMicroStepover && operation.waterlineMicroStepover > 0)
+                  ? { waterlineMicroStepover: waterlineSpacing }
+                  : {}),
+              })
+            }}
+          />
+          <span>{camT('cam.operation.adaptiveRefinement')}</span>
+          <OperationParameterReference kind="adaptiveRefinement" />
+        </label>
+      ),
+      adaptiveSpacing: () => (
+        <>
+          <label
+            className="properties-field"
+            title={camT('cam.operation.adaptiveSpacingTooltip')}
+          >
+            <span>{camT('cam.operation.adaptiveSpacing')}</span>
+            <DraftLengthInput
+              value={selectedOperationWaterlineSpacing}
+              units={project.meta.units}
+              min={0.0001}
+              onCommit={(value) => updateOperation(operation.id, {
+                waterlineMicroStepover: value,
+                finishScallopHeight: 0,
+              })}
+            />
+            <OperationParameterReference kind="adaptiveSpacing" />
+          </label>
+          {adaptiveScallop !== null ? (
+            <span className="properties-hint">
+              {camT('cam.operation.impliedScallop', { value: adaptiveScallop })}
+            </span>
+          ) : null}
+        </>
+      ),
+      maxRings: () => (
+        <label
+          className="properties-field"
+          title={camT('cam.operation.maxRingsTooltip')}
+        >
+          <span>{camT('cam.operation.maxRingsBand')}</span>
+          <DraftNumberInput
+            value={operation.waterlineMaxRingsPerBand ?? 0}
+            min={0}
+            max={512}
+            onCommit={(value) => updateOperation(operation.id, { waterlineMaxRingsPerBand: Math.floor(value) })}
+          />
+          <OperationParameterReference kind="maxRings" />
+        </label>
+      ),
+      rotaryChuckSupport: () => (
+        <label className="properties-field" title={camT('cam.rotary.chuckSupportTooltip')}>
+          <span>{camT('cam.rotary.chuckSupport')}</span>
+          <DraftLengthInput value={operation.rotaryChuckSupport ?? 0} units={project.meta.units} min={0}
+            onCommit={(value) => updateOperation(operation.id, { rotaryChuckSupport: value })} />
+          <OperationParameterReference kind="rotaryChuckSupport" />
+        </label>
+      ),
+      rotaryTailSupport: () => (
+        <label className="properties-field" title={camT('cam.rotary.tailSupportTooltip')}>
+          <span>{camT('cam.rotary.tailSupport')}</span>
+          <DraftLengthInput value={operation.rotaryTailSupport ?? 0} units={project.meta.units} min={0}
+            onCommit={(value) => updateOperation(operation.id, { rotaryTailSupport: value })} />
+          <OperationParameterReference kind="rotaryTailSupport" />
+        </label>
+      ),
+      rotaryPassDirection: () => (
+        <label className="properties-field" title={camT('cam.rotary.passesTooltip')}>
+          <span>{camT('cam.rotary.passes')}</span>
+          <Select<RotaryPassDirection>
+            value={operation.rotaryPassDirection ?? 'along'}
+            options={[
+              { value: 'along', label: camT('cam.rotary.passAlong') },
+              { value: 'around', label: camT('cam.rotary.passAround') },
+            ]}
+            onChange={(value) => updateOperation(operation.id, { rotaryPassDirection: value })}
+          />
+          {/* Two motions, two pictures: along runs down the bar and steps
+              around; around turns the bar under the cutter (#1112). */}
+          <OperationParameterReference
+            kind="passes"
+            variant={operation.rotaryPassDirection ?? 'along'}
+          />
+        </label>
+      ),
+      rotaryContinuousHelix: () => (
+        <label className="properties-check" title={camT('cam.rotary.continuousHelixTooltip')}>
+          <input
+            type="checkbox"
+            checked={operation.rotaryContinuousHelix ?? false}
+            onChange={(event) => updateOperation(operation.id, { rotaryContinuousHelix: event.target.checked })}
+          />
+          <span>{camT('cam.rotary.continuousHelix')}</span>
+        </label>
+      ),
+      stockToLeaveAxial: () => (
+        <label className="properties-field">
+          <span>{camT('cam.operation.stockToLeaveAxial')}</span>
+          <DraftLengthInput
+            value={operation.stockToLeaveAxial}
+            units={project.meta.units}
+            min={0}
+            onCommit={(value) => updateOperation(operation.id, { stockToLeaveAxial: value })}
+          />
+          <OperationParameterReference kind="stockAxial" />
+        </label>
+      ),
+      verticalOvercut: () => {
+        // Spoilboard overcut of the final bottom (issue #834). No `max`: a value
+        // past the project limit is said and refused, never quietly rejected.
+        const notice = verticalOvercutFieldNotice(project, operation)
+        const stored: unknown = operation.verticalOvercut
+        return (
+          <>
+            <label className="properties-field">
+              <span>{camT('cam.operation.verticalOvercut')}</span>
+              <DraftLengthInput
+                value={stored === undefined ? 0 : typeof stored === 'number' ? stored : Number.NaN}
+                units={project.meta.units}
+                min={0}
+                onCommit={(value) => updateOperation(operation.id, { verticalOvercut: value })}
+              />
+            </label>
+            {notice ? (
+              <div className="properties-field">
+                <span />
+                <span
+                  className={notice.tone === 'error' ? 'cam-field-message' : `cam-field-message cam-field-message--${notice.tone}`}
+                  data-testid="vertical-overcut-notice"
+                  role={notice.tone === 'error' ? 'alert' : undefined}
+                >
+                  {camT(notice.key, notice.params)}
+                </span>
+              </div>
+            ) : null}
+          </>
+        )
+      },
+    }
+
+    const rotaryHint = rotaryOperationHint(project, operation)
+    const uncutWarning = uncutWarnings.get(operation.id) ?? null
+    const hasWarnings = Boolean(toolpathWarnings && toolpathWarnings.length > 0)
+    const showBookletMessage = bookletExportMessage?.operationId === operation.id
+
     return (
-      <div key={`${selectedOperation.id}-${selectedOperation.toolRef ?? ''}`} className="properties-panel cam-tool-properties cam-operation-properties">
-                    <div className="properties-group">
-                  <label className="properties-field">
-                    <span>Name</span>
-                    <DraftTextInput value={selectedOperation.name} onCommit={(value) => updateOperation(selectedOperation.id, { name: value })} />
-                  </label>
-                  <label className="properties-field properties-field--textarea">
-                    <span>Description</span>
-                    <DraftTextArea
-                      value={selectedOperation.description ?? ''}
-                      onCommit={(value) => updateOperation(selectedOperation.id, { description: value })}
-                    />
-                  </label>
-                  <label className="properties-field">
-                    <span>Kind</span>
-                    <input type="text" value={operationKindLabel(selectedOperation.kind)} readOnly />
-                  </label>
-                  {selectedOperation.kind !== 'v_carve' && selectedOperation.kind !== 'v_carve_recursive' && selectedOperation.kind !== 'drilling' && selectedOperation.kind !== 'rough_surface' && selectedOperation.kind !== 'finish_surface' && selectedOperation.kind !== 'finish_surface_cleanup' ? (
-                    <label className="properties-field">
-                      <span>Pass</span>
-                      <Select
-                        value={selectedOperation.pass}
-                        options={[
-                          { value: 'rough', label: 'Rough' },
-                          { value: 'finish', label: 'Finish' },
-                        ]}
-                        onChange={(value) => updateOperation(selectedOperation.id, { pass: value })}
-                      />
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind === 'v_carve' || selectedOperation.kind === 'v_carve_recursive' ? (
-                    <label className="properties-field">
-                      <span>Max Carve Depth</span>
-                      <DraftLengthInput
-                        value={selectedOperation.maxCarveDepth}
-                        units={project.meta.units}
-                        min={0.0001}
-                        onCommit={(value) => updateOperation(selectedOperation.id, { maxCarveDepth: value })}
-                      />
-                      <OperationParameterReference kind="maxDepth" />
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind === 'follow_line' ? (
-                    <label className="properties-field">
-                      <span>Carve Depth</span>
-                      <DraftLengthInput
-                        value={selectedOperation.carveDepth}
-                        units={project.meta.units}
-                        min={0.0001}
-                        onCommit={(value) => updateOperation(selectedOperation.id, { carveDepth: value })}
-                      />
-                      <OperationParameterReference kind="maxDepth" />
-                    </label>
-                  ) : null}
-                  <label className="properties-field">
-                    <span>Target</span>
-                    <input type="text" value={operationTargetSummary(project, selectedOperation.target)} readOnly />
-                  </label>
-                  {selectedOperationTargetsRegion ? (
-                    <div className="cam-region-note">
-                      <span className="cam-region-note__badge">mask</span>
-                      <span>Regions limit where this operation may cut — not shapes to machine.</span>
-                    </div>
-                  ) : null}
-                  <div className="properties-field">
-                    <span>Target Source</span>
-                    <button
-                      className="feat-btn"
-                      type="button"
-                      title={getOperationTargetUpdateHint(project, selection, selectedOperation) ?? undefined}
-                      onClick={handleApplySelectionToOperation}
-                    >
-                      Use current selection
-                    </button>
-                    {selectionUpdateConfirm === selectedOperation.id ? (
-                      <span className="cam-field-message cam-field-message--success">✓ Target updated</span>
-                    ) : targetUpdateMessage
-                      && targetUpdateMessage.operationId === selectedOperation.id
-                      && targetUpdateMessage.selectionKey === selectionKey ? (
-                      <span className="cam-field-message">{targetUpdateMessage.text}</span>
-                    ) : null}
+      <div key={`${operation.id}-${operation.toolRef ?? ''}`} className="properties-panel cam-tool-properties cam-operation-properties">
+        {/* Status, not properties. Pinned above the groups so what the
+            generator objected to is not something you scroll past between
+            "Stepdown" and "Feed". */}
+        {hasWarnings || showBookletMessage ? (
+          <div className="cam-operation-status">
+            {showBookletMessage ? (
+              <div className="cam-field-message">{bookletExportMessage?.text}</div>
+            ) : null}
+            {hasWarnings ? (
+              <DisclosureSection
+                title={camT('cam.operation.toolpathWarnings')}
+                storageKey="cam-op-warnings"
+                defaultOpen
+                className="cam-operation-warnings"
+                collapsedSuffix={`(${toolpathWarnings?.length ?? 0})`}
+              >
+                {toolpathWarnings?.map((warning, index) => (
+                  <div key={`${operation.id}-warning-${index}`} className="cam-field-note">
+                    {toolpathWarningText(warning)}
                   </div>
-                  {(selectedOperation.kind === 'pocket' || selectedOperation.kind === 'edge_route_inside' || selectedOperation.kind === 'edge_route_outside') ? (
-                    <div className="properties-field">
-                      <span>Rest Machining</span>
-                      <button className="feat-btn" type="button" onClick={handleCreateRestOperation}>
-                        Create rest operation
-                      </button>
-                      {operationActionMessage?.operationId === selectedOperation.id ? (
-                        <span className="cam-field-message">{operationActionMessage.text}</span>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  <div className="properties-field">
-                    <span>Booklet</span>
-                    <button
-                      className="feat-btn"
-                      type="button"
-                      onClick={handleExportBooklet}
-                      disabled={exportingBookletOperationId === selectedOperation.id}
-                    >
-                      {exportingBookletOperationId === selectedOperation.id ? 'Exporting...' : 'Export PDF'}
-                    </button>
-                    {bookletExportMessage?.operationId === selectedOperation.id ? (
-                      <span className="cam-field-message">{bookletExportMessage.text}</span>
-                    ) : null}
-                  </div>
-                  {(selectedOperation.kind === 'edge_route_inside' || selectedOperation.kind === 'edge_route_outside') ? (
-                    <div className="properties-field">
-                      <span>Tabs</span>
-                      <button className="feat-btn" type="button" onClick={handleAutoPlaceTabs}>
-                        Auto place tabs
-                      </button>
-                    </div>
-                  ) : null}
-                  {toolpathWarnings && toolpathWarnings.length > 0 ? (
-                    <div className="properties-field">
-                      <span>Toolpath warnings</span>
-                      <div className="cam-field-note-list">
-                        {toolpathWarnings.map((warning, index) => (
-                          <div key={`${selectedOperation.id}-warning-${index}`} className="cam-field-note">
-                            {warning}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
-                  <label className="properties-field">
-                    <span>Tool</span>
-                    <Select
-                      value={selectedOperation.toolRef ?? ''}
-                      options={[
-                        { value: '', label: 'No Tool' },
-                        ...(selectedOperation.kind === 'v_carve' || selectedOperation.kind === 'v_carve_recursive'
-                          ? project.tools.filter((tool) => tool.type === 'v_bit')
-                          : project.tools
-                        ).map((tool) => ({ value: tool.id, label: tool.name })),
-                      ]}
-                      onChange={(newToolId) => {
-                        const id = newToolId || null
-                        const newTool = id ? project.tools.find((t) => t.id === id) ?? null : null
-                        const toolInProjectUnits = newTool && newTool.units !== project.meta.units
-                          ? convertToolUnits(newTool, project.meta.units)
-                          : newTool
-                        const isVCarve = selectedOperation.kind === 'v_carve' || selectedOperation.kind === 'v_carve_recursive'
-                        const waterlineSpacing = selectedOperation.kind === 'finish_surface' && selectedOperation.pocketPattern === 'waterline'
-                          ? defaultWaterlineAdaptiveSpacing(newTool, project.meta.units)
-                          : 0
-                        updateOperation(selectedOperation.id, {
-                          toolRef: id,
-                          ...(toolInProjectUnits ? {
-                            feed: toolInProjectUnits.defaultFeed,
-                            plungeFeed: toolInProjectUnits.defaultPlungeFeed,
-                            ...(selectedOperation.kind !== 'finish_surface_cleanup'
-                              ? { stepdown: toolInProjectUnits.defaultStepdown }
-                              : {}),
-                            stepover: toolInProjectUnits.defaultStepover,
-                            rpm: toolInProjectUnits.defaultRpm,
-                            ...(isVCarve && toolInProjectUnits.maxCutDepth > 0 ? {
-                              maxCarveDepth: toolInProjectUnits.maxCutDepth,
-                            } : {}),
-                            ...(waterlineSpacing > 0 ? {
-                              waterlineMicroStepover: waterlineSpacing,
-                            } : {}),
-                          } : {}),
-                        })
-                      }}
-                    />
-                  </label>
-                  <label className="properties-check">
-                    <input
-                      type="checkbox"
-                      checked={selectedOperation.enabled}
-                      onChange={(event) => updateOperation(selectedOperation.id, { enabled: event.target.checked })}
-                    />
-                    <span>Enabled</span>
-                  </label>
-                  {showStepdown(selectedOperation) ? (
-                    <label className="properties-field">
-                      <span>Stepdown</span>
-                      <DraftLengthInput
-                        value={selectedOperation.stepdown}
-                        units={project.meta.units}
-                        min={0.0001}
-                        onCommit={(value) => updateOperation(selectedOperation.id, { stepdown: value })}
-                      />
-                      <OperationParameterReference kind="stepdown" />
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind !== 'follow_line'
-                    && selectedOperation.kind !== 'drilling'
-                    && !(selectedOperation.kind === 'finish_surface' && selectedOperation.pocketPattern === 'waterline') ? (
-                    <label className="properties-field">
-                      <span>
-                        {selectedOperation.kind === 'v_carve_recursive'
-                          ? 'Step Size'
-                          : selectedOperation.kind === 'v_carve'
-                            ? 'Contour Spacing'
-                            : 'Stepover Ratio'}
-                      </span>
-                      <DraftNumberInput
-                        value={selectedOperation.stepover}
-                        min={0.001}
-                        onCommit={(value) => updateOperation(selectedOperation.id, { stepover: value })}
-                      />
-                      <OperationParameterReference kind="stepover" />
-                    </label>
-                  ) : null}
-                  <DisclosureSection title="Advanced" storageKey="cam-operation-advanced">
-                  {selectedOperation.kind === 'pocket' || selectedOperation.kind === 'surface_clean' ? (
-                    <label className="properties-field">
-                      <span>Pattern</span>
-                      <Select
-                        value={selectedOperation.pocketPattern}
-                        options={[
-                          { value: 'offset', label: pocketPatternLabel('offset') },
-                          { value: 'parallel', label: pocketPatternLabel('parallel') },
-                        ]}
-                        onChange={(value) => {
-                          const waterlineSpacing = value === 'waterline'
-                            ? defaultWaterlineAdaptiveSpacing(selectedOperationTool, project.meta.units)
-                            : 0
-                          updateOperation(selectedOperation.id, {
-                            pocketPattern: value,
-                            ...(waterlineSpacing > 0 && !(selectedOperation.waterlineMicroStepover && selectedOperation.waterlineMicroStepover > 0)
-                              ? { waterlineMicroStepover: waterlineSpacing }
-                              : {}),
-                          })
-                        }}
-                      />
-                      <OperationParameterReference kind="pattern" variant={selectedOperation.pocketPattern} />
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind === 'finish_surface' ? (
-                    <label className="properties-field">
-                      <span>Pattern</span>
-                      <Select
-                        value={selectedOperation.pocketPattern}
-                        options={[
-                          { value: 'parallel', label: pocketPatternLabel('parallel') },
-                          { value: 'waterline', label: pocketPatternLabel('waterline') },
-                        ]}
-                        onChange={(value) => updateOperation(selectedOperation.id, { pocketPattern: value })}
-                      />
-                      <OperationParameterReference kind="pattern" variant={selectedOperation.pocketPattern} />
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind === 'finish_surface_cleanup' ? (
-                    <label className="properties-field">
-                      <span>Pattern</span>
-                      <Select
-                        value={selectedOperation.pocketPattern}
-                        options={[
-                          { value: 'offset', label: pocketPatternLabel('offset') },
-                          { value: 'parallel', label: pocketPatternLabel('parallel') },
-                        ]}
-                        onChange={(value) => updateOperation(selectedOperation.id, { pocketPattern: value })}
-                      />
-                      <OperationParameterReference kind="pattern" variant={selectedOperation.pocketPattern} />
-                    </label>
-                  ) : null}
-                  {(selectedOperation.kind === 'pocket' || selectedOperation.kind === 'surface_clean' || selectedOperation.kind === 'finish_surface' || selectedOperation.kind === 'finish_surface_cleanup') && selectedOperation.pocketPattern === 'parallel' ? (
-                    <label className="properties-field">
-                      <span>Angle</span>
-                      <DraftNumberInput
-                        value={selectedOperation.pocketAngle}
-                        onCommit={(value) => updateOperation(selectedOperation.id, { pocketAngle: value })}
-                      />
-                      <OperationParameterReference kind="rasterAngle" />
-                    </label>
-                  ) : null}
-                  {(selectedOperation.kind === 'pocket' || selectedOperation.kind === 'edge_route_inside' || selectedOperation.kind === 'edge_route_outside' || selectedOperation.kind === 'v_carve' || selectedOperation.kind === 'surface_clean' || selectedOperation.kind === 'rough_surface' || selectedOperation.kind === 'finish_surface' || selectedOperation.kind === 'finish_surface_cleanup') ? (
-                    <label className="properties-field">
-                      <span>Cut Direction</span>
-                      <Select
-                        value={selectedOperation.cutDirection ?? 'conventional'}
-                        options={[
-                          { value: 'conventional', label: 'Conventional' },
-                          { value: 'climb', label: 'Climb' },
-                        ]}
-                        onChange={(value) => updateOperation(selectedOperation.id, { cutDirection: value })}
-                      />
-                      <OperationParameterReference kind="cutDirection" variant={selectedOperation.cutDirection ?? 'conventional'} />
-                    </label>
-                  ) : null}
-                  {(selectedOperation.kind === 'pocket'
-                    || selectedOperation.kind === 'edge_route_inside'
-                    || selectedOperation.kind === 'edge_route_outside') ? (
-                    <label className="properties-field">
-                      <span>Machining Order</span>
-                      <Select
-                        value={selectedOperation.machiningOrder ?? 'level_first'}
-                        options={[
-                          { value: 'feature_first', label: 'Feature first' },
-                          { value: 'level_first', label: 'Level first' },
-                        ]}
-                        onChange={(value) => updateOperation(selectedOperation.id, { machiningOrder: value })}
-                      />
-                      <OperationParameterReference kind="machiningOrder" variant={selectedOperation.machiningOrder ?? 'level_first'} />
-                    </label>
-                  ) : null}
-                  {(selectedOperation.kind === 'edge_route_outside'
-                    || (selectedOperation.kind === 'pocket' && selectedOperation.pass === 'finish' && selectedOperation.finishWalls)) ? (
-                    <label className="properties-check">
-                      <input
-                        type="checkbox"
-                        checked={selectedOperation.roundOutsideCorners ?? false}
-                        onChange={(event) => updateOperation(selectedOperation.id, { roundOutsideCorners: event.target.checked })}
-                      />
-                      <span>Round outside corners</span>
-                    </label>
-                  ) : null}
-                  {selectedOperation.kind === 'drilling' ? (
-                    <>
-                      <label className="properties-field">
-                        <span>Drill Type</span>
-                        <Select
-                          value={selectedOperation.drillType ?? 'simple'}
-                          options={[
-                            { value: 'simple', label: drillTypeLabel('simple') },
-                            { value: 'peck', label: drillTypeLabel('peck') },
-                            { value: 'dwell', label: drillTypeLabel('dwell') },
-                            { value: 'chip_breaking', label: drillTypeLabel('chip_breaking') },
-                          ]}
-                          onChange={(value) => updateOperation(selectedOperation.id, { drillType: value })}
-                        />
-                        <OperationParameterReference kind="drillType" variant={selectedOperation.drillType ?? 'simple'} />
-                      </label>
-                      {(selectedOperation.drillType === 'peck' || selectedOperation.drillType === 'chip_breaking') ? (
-                        <label className="properties-field">
-                          <span>Peck Depth</span>
-                          <DraftLengthInput
-                            value={selectedOperation.peckDepth ?? 0}
-                            units={project.meta.units}
-                            min={0}
-                            onCommit={(value) => updateOperation(selectedOperation.id, { peckDepth: value })}
-                          />
-                          <OperationParameterReference kind="peckDepth" />
-                        </label>
-                      ) : null}
-                      {selectedOperation.drillType === 'dwell' ? (
-                        <label className="properties-field">
-                          <span>Dwell Time (s)</span>
-                          <DraftNumberInput
-                            value={selectedOperation.dwellTime ?? 0}
-                            min={0}
-                            onCommit={(value) => updateOperation(selectedOperation.id, { dwellTime: value })}
-                          />
-                          <OperationParameterReference kind="dwell" />
-                        </label>
-                      ) : null}
-                      <label className="properties-field">
-                        <span>Retract Height</span>
-                        <DraftLengthInput
-                          value={selectedOperation.retractHeight ?? (project.stock.thickness + 1)}
-                          units={project.meta.units}
-                          min={0}
-                          onCommit={(value) => updateOperation(selectedOperation.id, { retractHeight: value })}
-                        />
-                        <OperationParameterReference kind="retractHeight" />
-                      </label>
-                    </>
-                  ) : null}
-                  {((selectedOperation.kind === 'pocket' || selectedOperation.kind === 'surface_clean') && selectedOperation.pass === 'finish')
-                    || selectedOperation.kind === 'finish_surface_cleanup' ? (
-                    <>
-                      <label className="properties-check">
-                        <input
-                          type="checkbox"
-                          checked={selectedOperation.finishWalls}
-                          onChange={(event) => updateOperation(selectedOperation.id, { finishWalls: event.target.checked })}
-                        />
-                        <span>Finish Walls</span>
-                        <OperationParameterReference kind="finishWalls" />
-                      </label>
-                      <label className="properties-check">
-                        <input
-                          type="checkbox"
-                          checked={selectedOperation.finishFloor}
-                          onChange={(event) => updateOperation(selectedOperation.id, { finishFloor: event.target.checked })}
-                        />
-                        <span>Finish Floor</span>
-                        <OperationParameterReference kind="finishFloor" />
-                      </label>
-                    </>
-                  ) : null}
-                  <label className="properties-check">
-                    <input
-                      type="checkbox"
-                      checked={selectedOperation.debugToolpath}
-                      onChange={(event) => updateOperation(selectedOperation.id, { debugToolpath: event.target.checked })}
-                    />
-                    <span>Debug toolpath</span>
-                  </label>
-                  <label className="properties-field">
-                    <span>Feed</span>
-                    <DraftLengthInput
-                      value={selectedOperation.feed}
-                      units={project.meta.units}
-                      min={0.0001}
-                      onCommit={(value) => updateOperation(selectedOperation.id, { feed: value })}
-                    />
-                    <OperationParameterReference kind="feed" />
-                  </label>
-                  <label className="properties-field">
-                    <span>Plunge Feed</span>
-                    <DraftLengthInput
-                      value={selectedOperation.plungeFeed}
-                      units={project.meta.units}
-                      min={0.0001}
-                      onCommit={(value) => updateOperation(selectedOperation.id, { plungeFeed: value })}
-                    />
-                    <OperationParameterReference kind="plungeFeed" />
-                  </label>
-                  {selectedOperation.kind === 'pocket'
-                    && (selectedOperation.pass === 'rough'
-                      || (selectedOperation.pass === 'finish' && selectedOperation.finishFloor)) ? (
-                    <label
-                      className="properties-field"
-                      title="Feed percentage for fully engaged (slotting) cuts: each section's innermost loop, uncleared crossings, the parallel boundary pass, and the first fill line. 100 disables the reduction."
-                    >
-                      <span>Slot Feed (%)</span>
-                      <DraftNumberInput
-                        value={selectedOperation.pocketSlotFeedPercent ?? 100}
-                        min={1}
-                        max={100}
-                        onCommit={(value) => updateOperation(selectedOperation.id, {
-                          pocketSlotFeedPercent: Math.min(100, Math.max(1, Math.round(value))),
-                        })}
-                      />
-                      <OperationParameterReference kind="slotFeed" />
-                    </label>
-                  ) : null}
-                  <label className="properties-field">
-                    <span>RPM</span>
-                    <DraftNumberInput
-                      value={selectedOperation.rpm}
-                      min={1}
-                      onCommit={(value) => updateOperation(selectedOperation.id, { rpm: Math.round(value) })}
-                    />
-                    <OperationParameterReference kind="rpm" />
-                  </label>
-                  {selectedOperation.kind !== 'follow_line'
-                    && selectedOperation.kind !== 'v_carve'
-                    && selectedOperation.kind !== 'v_carve_recursive'
-                    && selectedOperation.kind !== 'drilling'
-                    && selectedOperation.kind !== 'finish_surface' ? (
-                    <>
-                      <label className="properties-field">
-                        <span>Stock To Leave Radial</span>
-                        <DraftLengthInput
-                          value={selectedOperation.stockToLeaveRadial}
-                          units={project.meta.units}
-                          min={0}
-                          onCommit={(value) => updateOperation(selectedOperation.id, { stockToLeaveRadial: value })}
-                        />
-                        <OperationParameterReference kind="stockRadial" />
-                      </label>
-                      <label className="properties-field">
-                        <span>Stock To Leave Axial</span>
-                        <DraftLengthInput
-                          value={selectedOperation.stockToLeaveAxial}
-                          units={project.meta.units}
-                          min={0}
-                          onCommit={(value) => updateOperation(selectedOperation.id, { stockToLeaveAxial: value })}
-                        />
-                        <OperationParameterReference kind="stockAxial" />
-                      </label>
-                    </>
-                  ) : null}
-                  {selectedOperation.kind === 'finish_surface' ? (
-                    <>
-                      {selectedOperation.pocketPattern === 'waterline' ? (
-                        <>
-                          <label className="properties-field">
-                            <span>Stock To Leave Radial</span>
-                            <DraftLengthInput
-                              value={selectedOperation.stockToLeaveRadial}
-                              units={project.meta.units}
-                              min={0}
-                              onCommit={(value) => updateOperation(selectedOperation.id, { stockToLeaveRadial: value })}
-                            />
-                            <OperationParameterReference kind="stockRadial" />
-                          </label>
-                          <label
-                            className="properties-check"
-                            title="Adds projected waterline rings on shallow slopes and model tips."
-                          >
-                            <input
-                              type="checkbox"
-                              checked={selectedOperation.waterlineAdaptiveRefinement ?? true}
-                              onChange={(event) => {
-                                const enabled = event.target.checked
-                                const waterlineSpacing = defaultWaterlineAdaptiveSpacing(selectedOperationTool, project.meta.units)
-                                updateOperation(selectedOperation.id, {
-                                  waterlineAdaptiveRefinement: enabled,
-                                  ...(enabled
-                                    && waterlineSpacing > 0
-                                    && !(selectedOperation.waterlineMicroStepover && selectedOperation.waterlineMicroStepover > 0)
-                                    ? { waterlineMicroStepover: waterlineSpacing }
-                                    : {}),
-                                })
-                              }}
-                            />
-                            <span>Adaptive refinement</span>
-                            <OperationParameterReference kind="adaptiveRefinement" />
-                          </label>
-                          {(selectedOperation.waterlineAdaptiveRefinement ?? true) ? (
-                            <>
-                              <label
-                                className="properties-field"
-                                title="Projected ring spacing in project units."
-                              >
-                                <span>Adaptive Spacing</span>
-                                <DraftLengthInput
-                                  value={selectedOperationWaterlineSpacing}
-                                  units={project.meta.units}
-                                  min={0.0001}
-                                  onCommit={(value) => updateOperation(selectedOperation.id, { waterlineMicroStepover: value })}
-                                />
-                                <OperationParameterReference kind="adaptiveSpacing" />
-                              </label>
-                              <label
-                                className="properties-field"
-                                title="Maximum projected rings in one band or tip. Use 0 for the default cap."
-                              >
-                                <span>Max Rings / Band</span>
-                                <DraftNumberInput
-                                  value={selectedOperation.waterlineMaxRingsPerBand ?? 0}
-                                  min={0}
-                                  max={512}
-                                  onCommit={(value) => updateOperation(selectedOperation.id, { waterlineMaxRingsPerBand: Math.floor(value) })}
-                                />
-                                <OperationParameterReference kind="maxRings" />
-                              </label>
-                            </>
-                          ) : null}
-                        </>
-                      ) : null}
-                      <label className="properties-field">
-                        <span>Stock To Leave Axial</span>
-                        <DraftLengthInput
-                          value={selectedOperation.stockToLeaveAxial}
-                          units={project.meta.units}
-                          min={0}
-                          onCommit={(value) => updateOperation(selectedOperation.id, { stockToLeaveAxial: value })}
-                        />
-                        <OperationParameterReference kind="stockAxial" />
-                      </label>
-                    </>
-                  ) : null}
-                  </DisclosureSection>
-                    </div>
+                ))}
+              </DisclosureSection>
+            ) : null}
+          </div>
+        ) : null}
+        {rotaryHint ? <div className="cam-field-note">{rotaryHint}</div> : null}
+        {/* Kept work that can no longer be cut (issue #1112 K): the operation
+            stays listed and editable, and says in the user's terms why the
+            current stock or face leaves it out. */}
+        {uncutWarning ? <UncutWorkNote text={uncutWarning} /> : null}
+        {operation.kind === 'plasma_profile' ? <PlasmaOperationFields operation={operation} project={project} onChange={(patch) => updateOperation(operation.id, patch)} /> : null}
+        <div className="properties-group">
+          {OPERATION_FIELD_GROUPS.map((group) => {
+            const fields = operationFieldsForGroup(group.id, operation, selectedOperationTool)
+            // A group with nothing to show for this operation kind is not an
+            // empty box — it does not render at all.
+            if (fields.length === 0) return null
+            return (
+              <DisclosureSection
+                key={group.id}
+                title={camT(group.titleKey)}
+                storageKey={group.storageKey}
+                defaultOpen={group.defaultOpen}
+              >
+                {fields.map((field) => (
+                  <Fragment key={field.id}>{fieldRenderers[field.id]()}</Fragment>
+                ))}
+              </DisclosureSection>
+            )
+          })}
+        </div>
+        {/* Dev-only. The source-tag markers this draws are a debugging aid for
+            the toolpath generators, not a setting on the operation, so it sits
+            outside the groups and ships in dev builds only. `import.meta.env`
+            is Vite-only: the optional fallback keeps the operation panel
+            renderable in a plain Node render (unit tests), as in Icon.tsx. */}
+        {import.meta.env?.DEV ? (
+          <label className="properties-check cam-operation-dev-toggle">
+            <input
+              type="checkbox"
+              checked={operation.debugToolpath}
+              onChange={(event) => updateOperation(operation.id, { debugToolpath: event.target.checked })}
+            />
+            <span>{camT('cam.operation.debugToolpath')}</span>
+          </label>
+        ) : null}
       </div>
     )
   }
 
   function renderToolProperties() {
     if (!selectedTool) {
-      return <div className="panel-empty">Select a tool to edit its properties.</div>
+      return <div className="panel-empty">{camT('cam.panel.emptyTool')}</div>
     }
     return (
       <div key={selectedTool.id} className="properties-panel cam-tool-properties">
                       <div className="properties-group">
                       <label className="properties-field">
-                        <span>Name</span>
+                        <span>{camT('cam.tool.name')}</span>
                         <DraftTextInput value={selectedTool.name} onCommit={(value) => updateTool(selectedTool.id, { name: value })} />
                       </label>
                       <label className="properties-field">
-                        <span>Type</span>
+                        <span>{camT('cam.tool.type')}</span>
                         <Select
                           value={selectedTool.type}
-                          options={[
-                            { value: 'flat_endmill', label: 'Flat Endmill' },
-                            { value: 'ball_endmill', label: 'Ball Endmill' },
-                            { value: 'v_bit', label: 'V-Bit' },
-                            { value: 'drill', label: 'Drill' },
-                          ]}
+                          options={selectableToolTypes(machine, selectedTool.type).map((type) => ({
+                            value: type,
+                            label: toolTypeLabel(type),
+                          }))}
                           onChange={(nextType) => updateTool(selectedTool.id, {
+                            ...(nextType === 'plasma' ? defaultPlasmaTool(selectedTool.units)
+                              : selectedTool.type === 'plasma' ? defaultTool(selectedTool.units) : {}),
+                            id: selectedTool.id, name: selectedTool.name,
                             type: nextType,
                             vBitAngle: nextType === 'v_bit' ? (selectedTool.vBitAngle ?? 60) : null,
                           })}
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Units</span>
+                        <span>{camT('cam.tool.units')}</span>
                         <Select
                           value={selectedTool.units}
                           options={[
-                            { value: 'mm', label: 'Millimeters' },
-                            { value: 'inch', label: 'Inches' },
+                            { value: 'mm', label: camT('cam.tool.unitsMm') },
+                            { value: 'inch', label: camT('cam.tool.unitsInch') },
                           ]}
                           onChange={(value) => updateTool(selectedTool.id, convertToolUnits(selectedTool, value))}
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Diameter</span>
+                        <span>{camT(selectedTool.type === 'plasma' ? 'cam.tool.kerfWidth' : 'cam.tool.diameter')}</span>
                         <DraftLengthInput
                           value={selectedTool.diameter}
                           units={selectedTool.units}
@@ -1697,9 +2099,52 @@ export function CAMPanel({
                           onCommit={(value) => updateTool(selectedTool.id, { diameter: value })}
                         />
                       </label>
+                      {selectedTool.type === 'plasma' ? (
+                        <>
+                          <label className="properties-field">
+                            <span>{camT('cam.tool.cutFeed')}</span>
+                            <DraftLengthInput value={selectedTool.defaultFeed} units={selectedTool.units} min={0}
+                              onCommit={(value) => updateTool(selectedTool.id, { defaultFeed: value })} />
+                          </label>
+                          <label className="properties-field">
+                            {/* The plunge feed is the plasma drop feed: G-code
+                                piercing drops from pierce height to cut height
+                                at it (#983). 0 stays allowed and means
+                                unconfigured, which blocks the export. */}
+                            <span>{camT('cam.tool.plungeFeed')}</span>
+                            <DraftLengthInput value={selectedTool.defaultPlungeFeed} units={selectedTool.units} min={0}
+                              onCommit={(value) => updateTool(selectedTool.id, { defaultPlungeFeed: value })} />
+                          </label>
+                          <label className="properties-field">
+                            <span>{camT('cam.tool.pierceHeight')}</span>
+                            <DraftLengthInput value={selectedTool.pierceHeight ?? 0} units={selectedTool.units} min={0}
+                              onCommit={(value) => updateTool(selectedTool.id, { pierceHeight: value })} />
+                          </label>
+                          <label className="properties-field">
+                            <span>{camT('cam.tool.cutHeight')}</span>
+                            <DraftLengthInput value={selectedTool.cutHeight ?? 0} units={selectedTool.units} min={0}
+                              onCommit={(value) => updateTool(selectedTool.id, { cutHeight: value })} />
+                          </label>
+                          <label className="properties-field">
+                            <span>{camT('cam.tool.pierceDelay')}</span>
+                            <DraftNumberInput value={selectedTool.pierceDelay ?? 0} min={0}
+                              onCommit={(value) => updateTool(selectedTool.id, { pierceDelay: value })} />
+                          </label>
+                          <label className="properties-field">
+                            <span>{camT('cam.tool.qtplasmacMaterialNumber')}</span>
+                            <input type="number" min={1} max={999999} step={1} value={selectedTool.qtplasmacMaterialNumber ?? ''}
+                              onChange={(event) => {
+                                const value = event.target.value === '' ? undefined : event.target.valueAsNumber
+                                if (value === undefined || isSelectableQtPlasmacMaterialNumber(value)) {
+                                  updateTool(selectedTool.id, { qtplasmacMaterialNumber: value })
+                                }
+                              }} />
+                          </label>
+                        </>
+                      ) : <>
                       {selectedTool.type === 'v_bit' ? (
                         <label className="properties-field">
-                          <span>V Angle</span>
+                          <span>{camT('cam.tool.vAngle')}</span>
                           <DraftNumberInput
                             value={selectedTool.vBitAngle ?? 60}
                             min={1}
@@ -1709,7 +2154,7 @@ export function CAMPanel({
                         </label>
                       ) : null}
                       <label className="properties-field">
-                        <span>Flutes</span>
+                        <span>{camT('cam.tool.flutes')}</span>
                         <DraftNumberInput
                           value={selectedTool.flutes}
                           min={1}
@@ -1718,18 +2163,18 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Material</span>
+                        <span>{camT('cam.tool.material')}</span>
                         <Select
                           value={selectedTool.material}
                           options={[
-                            { value: 'carbide', label: 'Carbide' },
-                            { value: 'hss', label: 'HSS' },
+                            { value: 'carbide', label: camT('cam.tool.materialCarbide') },
+                            { value: 'hss', label: camT('cam.tool.materialHss') },
                           ]}
                           onChange={(value) => updateTool(selectedTool.id, { material: value })}
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Default RPM</span>
+                        <span>{camT('cam.tool.defaultRpm')}</span>
                         <DraftNumberInput
                           value={selectedTool.defaultRpm}
                           min={1}
@@ -1737,7 +2182,7 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Default Feed</span>
+                        <span>{camT('cam.tool.defaultFeed')}</span>
                         <DraftLengthInput
                           value={selectedTool.defaultFeed}
                           units={selectedTool.units}
@@ -1746,7 +2191,7 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Plunge Feed</span>
+                        <span>{camT('cam.tool.plungeFeed')}</span>
                         <DraftLengthInput
                           value={selectedTool.defaultPlungeFeed}
                           units={selectedTool.units}
@@ -1755,7 +2200,7 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Stepdown</span>
+                        <span>{camT('cam.tool.stepdown')}</span>
                         <DraftLengthInput
                           value={selectedTool.defaultStepdown}
                           units={selectedTool.units}
@@ -1764,7 +2209,7 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Max Cut Depth</span>
+                        <span>{camT('cam.tool.maxCutDepth')}</span>
                         <DraftLengthInput
                           value={selectedTool.maxCutDepth}
                           units={selectedTool.units}
@@ -1773,7 +2218,7 @@ export function CAMPanel({
                         />
                       </label>
                       <label className="properties-field">
-                        <span>Stepover Ratio</span>
+                        <span>{camT('cam.tool.stepoverRatio')}</span>
                         <DraftNumberInput
                           value={selectedTool.defaultStepover}
                           min={0.01}
@@ -1781,6 +2226,7 @@ export function CAMPanel({
                           onCommit={(value) => updateTool(selectedTool.id, { defaultStepover: value })}
                         />
                       </label>
+                      </>}
                       </div>
       </div>
     )
@@ -1793,57 +2239,76 @@ export function CAMPanel({
           <PanelSplit className="cam-operations-layout" storageKey="operations" initialRatio={0.54} minFirst={160} minSecond={160}>
             <section className="cam-section cam-section--tree">
               <div className="cam-section-header">
-                <span>Operations</span>
+                <span>{camT('cam.panel.operations')}</span>
                 <span className="feature-count">{project.operations.length}</span>
               </div>
               <div className="cam-section-content cam-section-content--stack">
                 <div className="cam-section-toolbar cam-section-toolbar--end">
-                  <div className="cam-section-header-actions" ref={addOperationMenuRef}>
-                  <button
-                    className="tree-action-btn tree-action-btn--visibility"
-                    type="button"
-                    title="Show all toolpaths"
-                    aria-label="Show all toolpaths"
-                    disabled={project.operations.length === 0}
-                    onClick={() => setAllOperationToolpathVisibility(true)}
-                  >
-                    <Icon id="eye" />
-                  </button>
-                  <button
-                    className="tree-action-btn tree-action-btn--visibility tree-action-btn--muted"
-                    type="button"
-                    title="Hide all toolpaths"
-                    aria-label="Hide all toolpaths"
-                    disabled={project.operations.length === 0}
-                    onClick={() => setAllOperationToolpathVisibility(false)}
-                  >
-                    <Icon id="eye-off" />
-                  </button>
-                  <button
-                    className="cam-header-action"
-                    type="button"
-                    onClick={onExport}
-                  >
-                    Export
-                  </button>
-                  <button
-                    className={`cam-header-action${selection.selectedFeatureIds.length === 0 ? ' cam-header-action--warn' : ''}`}
-                    type="button"
-                    title={selection.selectedFeatureIds.length === 0 ? 'Select geometry first, then choose an operation type' : undefined}
-                    aria-expanded={showAddOperationMenu}
-                    aria-haspopup="dialog"
-                    onClick={() => {
-                      setSelectedNewOperationKind(null)
-                      setShowAddOperationMenu((value) => !value)
-                    }}
-                  >
-                    Add
-                  </button>
+                  <div className="cam-section-header-actions cam-operations-toolbar" ref={addOperationMenuRef}>
+                    {/* The primary action leads the row (issue #1102, proposal
+                        14); it kept its handler, popup wiring and warn state. */}
+                    <button
+                      className={`cam-header-action cam-header-action--primary${selection.selectedFeatureIds.length === 0 ? ' cam-header-action--warn' : ''}`}
+                      type="button"
+                      title={selection.selectedFeatureIds.length === 0 ? camT('cam.panel.addHint') : undefined}
+                      aria-expanded={showAddOperationMenu}
+                      aria-haspopup="dialog"
+                      onClick={() => {
+                        setSelectedNewOperationKind(null)
+                        setShowAddOperationMenu((value) => !value)
+                      }}
+                    >
+                      {setupSections.grouped ? camT('cam.setup.addTo', { name: currentSetup?.name ?? '' }) : camT('cam.panel.add')}
+                    </button>
+                    {showsMillingAuthoring(machine) ? (
+                      <button
+                        ref={camPlanButtonRef}
+                        className="cam-header-action cam-header-action--plan"
+                        type="button"
+                        // Every face plans in its own cutting frame now: Top,
+                        // Bottom (setup turn) and Around (bar/rotary, #1112).
+                        disabled={project.features.length === 0}
+                        onClick={() => void handleOpenCamPlan()}
+                      >
+                        {camT('cam.plan.launch')}
+                      </button>
+                    ) : null}
+                    <button
+                      className="cam-header-action"
+                      type="button"
+                      onClick={() => onExport()}
+                    >
+                      {camT('cam.panel.export')}
+                    </button>
+                    {/* Only grouped setups have a per-card gear, so this stays
+                        the one way into a flat setup's properties. */}
+                    {setupSections.grouped ? null : (
+                      <button type="button" className="cam-header-action" onClick={() => setEditingSetupId(currentSetup?.id ?? null)}>{camT('cam.setup.properties')}</button>
+                    )}
+                    {/* The two icon buttons are one unit so the icons wrap
+                        together when the row is too narrow, never the text
+                        actions (issue #1102, proposal 14). */}
+                    <div className="cam-operations-toolbar__icons">
+                      <button
+                        className={`tree-action-btn tree-action-btn--visibility${toolpathToggle.anyVisible ? '' : ' tree-action-btn--muted'}`}
+                        type="button"
+                        title={camT(toolpathToggle.anyVisible ? 'cam.panel.hideAllToolpaths' : 'cam.panel.showAllToolpaths')}
+                        aria-label={camT(toolpathToggle.anyVisible ? 'cam.panel.hideAllToolpaths' : 'cam.panel.showAllToolpaths')}
+                        aria-pressed={toolpathToggle.anyVisible}
+                        disabled={!allToolpathsToggleEnabled(project.operations)}
+                        onClick={() => setAllOperationToolpathVisibility(toolpathToggle.next)}
+                      >
+                        <Icon id={toolpathToggle.anyVisible ? 'eye' : 'eye-off'} />
+                      </button>
+                      {generationSettings && <GenerationSettingsMenu {...generationSettings} />}
+                    </div>
                     {showAddOperationMenu ? (
                       <OperationAddMenu
+                        setupName={setupSections.grouped ? currentSetup?.name : undefined}
                         operationButtons={operationButtons}
                         selectedNewOperationKind={selectedNewOperationKind}
                         selectedNewOperationHint={selectedNewOperationHint}
+                        emptySelectionHint={emptySelectionHint}
                         operationSupportsPass={operationSupportsPassSelection}
                         onChooseOperation={handleChooseOperationForAdd}
                         onAddOperation={handleAddOperation}
@@ -1854,26 +2319,66 @@ export function CAMPanel({
                   </div>
                 </div>
                 <div className="cam-section-body">
-                {project.operations.length === 0 ? (
+                {uncutOperations > 0 ? (
+                  // #960/#1034: the project type cuts one family only, so the
+                  // program leaves the other family's operations out. The mode
+                  // is the type, not the machine — say so before the list
+                  // rather than only on each row.
+                  <div className="cam-section-note cam-operations-notice" role="note">
+                    {camT(
+                      machine === 'plasma' ? 'cam.operations.leftOutPlasma' : 'cam.operations.leftOutRouter',
+                      { count: uncutOperations },
+                    )}
+                  </div>
+                ) : null}
+                {project.operations.length === 0 && !setupSections.grouped ? (
                   <div className="panel-empty">
-                    Select compatible geometry, then add an operation. Pocket and inside route require subtract features.
-                    Outside route requires add features. Surface clean accepts add features.
+                    {camT('cam.panel.operationsEmpty')}
                   </div>
                 ) : (
                   <div className="feature-tree-panel cam-operation-tree">
-                    <div className="tree-root-label">CAM</div>
                     <div className="tree-list">
-                      {project.operations.map((operation) => (
+                      {setupSections.sections.map((section) => (
+                        <CamSetupSectionView key={section.setup.id} section={section} grouped={setupSections.grouped} projectType={projectType(project)} selectedOperationId={selectedOperationId} openForWarning={section.operations.some((operation) => uncutWarnings.has(operation.id))} generating={section.operations.some((operation) => generatingOperationIds?.has(operation.id))} generationPaused={generationPaused} onExport={onExport} onProperties={() => setEditingSetupId(section.setup.id)} onToggleToolpaths={(visible) => setSetupOperationToolpathVisibility(section.setup.id, visible)}>
+                        {section.operations.map((operation) => {
+                        // An operation of a setup the workspace is not on is a
+                        // ghost row (issue #1102), like a feature from the other
+                        // face in the feature tree: listed, with its eye, and
+                        // selectable — selecting it turns the workspace over to
+                        // its face (`revealOperationFace` in the app's
+                        // `useOperationSelection`, issue #1112 F3), which is what
+                        // keeps the header face control the one setup choice.
+                        // It is never reordered or edited from here.
+                        const ghost = !operationOnActiveSetup(project, operation)
+                        const uncutWarning = uncutWarnings.get(operation.id)
+                        const ghostTitle = ghost
+                          ? camT(section.face === 'bottom'
+                            ? 'cam.treeRow.ghostBottom'
+                            : section.face === 'around' ? 'cam.treeRow.ghostAround' : 'cam.treeRow.ghostTop')
+                          : undefined
+                        return (
                         <div
                           key={operation.id}
                           className={[
                             'tree-row',
                             'tree-row--feature',
-                            operation.id === selectedOperationId ? 'tree-row--selected' : '',
-                            dragOperationId === operation.id ? 'tree-row--dragging' : '',
+                            ghost ? 'tree-row--ghost' : '',
+                            !ghost && operation.id === selectedOperationId ? 'tree-row--selected' : '',
+                            !ghost && dragOperationId === operation.id ? 'tree-row--dragging' : '',
+                            !ghost && warningOperationIds?.has(operation.id) ? 'cam-operation-row--warning' : '',
+                            uncutWarning ? 'cam-operation-row--uncut' : '',
                           ].join(' ')}
+                          data-ghost={ghost ? 'true' : undefined}
+                          title={ghostTitle}
                           onClick={() => handleSelectOperation(operation.id)}
                           onKeyDown={(event) => {
+                            // Only the row's own focus selects it (issue #1112
+                            // F3 review of PR #1126, finding 3): key events
+                            // bubble from the row's buttons, and claiming them
+                            // here would replace the button's activation —
+                            // Space on the eye would flip the workspace to the
+                            // operation's face instead of showing its toolpath.
+                            if (event.target !== event.currentTarget) return
                             if (event.key === 'Enter' || event.key === ' ') {
                               event.preventDefault()
                               handleSelectOperation(operation.id)
@@ -1881,19 +2386,26 @@ export function CAMPanel({
                           }}
                           role="button"
                           tabIndex={0}
-                          draggable
-                          onDragStart={() => handleOperationDragStart(operation.id)}
-                          onDragEnd={() => setDragOperationId(null)}
-                          onDragOver={(event) => handleOperationDragOver(event, operation.id)}
-                          onDrop={handleOperationDrop}
+                          draggable={ghost ? undefined : true}
+                          onDragStart={ghost ? undefined : (event) => handleOperationDragStart(event, operation.id)}
+                          onDragEnd={ghost ? undefined : () => setDragOperationId(null)}
+                          onDragOver={ghost ? undefined : (event) => handleOperationDragOver(event, operation.id)}
+                          onDrop={ghost ? undefined : handleOperationDrop}
                         >
-                          <span className={generatingOperationIds?.has(operation.id) ? 'tree-branch tree-branch--generating' : 'tree-branch'} aria-hidden="true" />
-                          {tabletShell && project.operations.length > 1 ? (
+                          <span
+                            className={
+                              generatingOperationIds?.has(operation.id)
+                                ? `tree-branch ${generationPaused ? 'tree-branch--paused' : 'tree-branch--generating'}`
+                                : 'tree-branch'
+                            }
+                            aria-hidden="true"
+                          />
+                          {!ghost && tabletShell && project.operations.length > 1 ? (
                             <button
                               className="tree-action-btn tree-drag-grip"
                               type="button"
-                              title="Drag to reorder"
-                              aria-label="Drag to reorder"
+                              title={camT('cam.treeRow.dragToReorder')}
+                              aria-label={camT('cam.treeRow.dragToReorder')}
                               onPointerDown={(e) => {
                                 if (e.pointerType !== 'touch') return
                                 e.preventDefault()
@@ -1935,20 +2447,30 @@ export function CAMPanel({
                               </svg>
                             </button>
                           ) : null}
-                          <span className="tree-label">
-                            {operation.name}
+                          <span className="tree-label cam-operation-label">
+                            <span className="cam-operation-name">{operation.name}</span>
+                            {crossFaceTargets(project, operation).length > 0 ? <span className="face-chip face-chip--thru">{camT('cam.setup.crossFace')}</span> : null}
+                            {uncutWarning ? <UncutWorkBadge text={uncutWarning} /> : null}
                           </span>
                           <span className="tree-row-actions">
                             {generatingOperationIds?.has(operation.id) ? (
-                              <span className="cam-operation-badge cam-operation-badge--generating">
-                                <span className="cam-generating-spinner" />
+                              <span
+                                className={`cam-operation-badge ${generationPaused ? 'cam-operation-badge--paused' : 'cam-operation-badge--generating'}`}
+                                title={generationPaused ? camT('cam.treeRow.generationPaused') : camT('cam.treeRow.generating')}
+                              >
+                                {generationPaused
+                                  ? <Icon id="pause" />
+                                  : <span className="cam-generating-spinner" />}
                               </span>
                             ) : null}
                             <button
                               className="tree-action-btn"
                               type="button"
-                              title={operation.showToolpath ? 'Hide toolpath' : 'Show toolpath'}
-                              aria-label={`${operation.showToolpath ? 'Hide' : 'Show'} toolpath for ${operation.name}`}
+                              title={operation.showToolpath ? camT('cam.treeRow.hideToolpath') : camT('cam.treeRow.showToolpath')}
+                              aria-label={camT('cam.treeRow.toolpathFor', {
+                                action: operation.showToolpath ? camT('cam.treeRow.hide') : camT('cam.treeRow.show'),
+                                name: operation.name,
+                              })}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 updateOperation(operation.id, { showToolpath: !operation.showToolpath })
@@ -1956,12 +2478,14 @@ export function CAMPanel({
                             >
                               <Icon id={operation.showToolpath ? 'eye' : 'eye-off'} />
                             </button>
-                            {!operation.enabled ? <span className="cam-operation-badge">Off</span> : null}
+                            {!operation.enabled ? <span className="cam-operation-badge">{camT('cam.treeRow.off')}</span> : null}
+                            {!operationCutOnMachine(machine, operation.kind) ? <span className="cam-operation-badge">{camT('cam.treeRow.notForProjectType')}</span> : null}
+                            {ghost ? null : <>
                             <button
                               className="tree-action-btn"
                               type="button"
-                              title="Duplicate operation"
-                              aria-label="Duplicate operation"
+                              title={camT('cam.treeRow.duplicateOperation')}
+                              aria-label={camT('cam.treeRow.duplicateOperation')}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 handleDuplicateOperation(operation.id)
@@ -1972,8 +2496,8 @@ export function CAMPanel({
                             <button
                               className="tree-action-btn tree-action-btn--delete"
                               type="button"
-                              title="Delete operation"
-                              aria-label="Delete operation"
+                              title={camT('cam.treeRow.deleteOperation')}
+                              aria-label={camT('cam.treeRow.deleteOperation')}
                               onClick={(event) => {
                                 event.stopPropagation()
                                 handleDeleteOperation(operation.id)
@@ -1981,8 +2505,12 @@ export function CAMPanel({
                             >
                               <Icon id="trash" />
                             </button>
+                            </>}
                           </span>
                         </div>
+                        )
+                        })}
+                        </CamSetupSectionView>
                       ))}
                     </div>
                   </div>
@@ -1993,16 +2521,52 @@ export function CAMPanel({
 
             <section className="cam-section cam-section--properties">
               <div className="cam-section-header">
-                <span>Properties</span>
-                <button
-                  className="tree-action-btn"
-                  type="button"
-                  title="Expand operation properties"
-                  aria-label="Expand operation properties"
-                  onClick={() => setExpandedCamSection('operation')}
-                >
-                  <Icon id="expand" />
-                </button>
+                <span>{camT('cam.panel.properties')}</span>
+                <div className="cam-section-header-actions">
+                  <button
+                    className="tree-action-btn"
+                    type="button"
+                    title={camT(exportLabels.exportForOperation)}
+                    aria-label={selectedOperation
+                      ? camT(exportLabels.exportFor, { name: selectedOperation.name })
+                      : camT(exportLabels.exportForSelected)}
+                    disabled={!selectedOperation}
+                    onClick={() => {
+                      if (selectedOperation) {
+                        onExportOperation(selectedOperation.id)
+                      }
+                    }}
+                  >
+                    <Icon id="gcode-export" />
+                  </button>
+                  <button
+                    className="tree-action-btn"
+                    type="button"
+                    title={bookletBusy && bookletExportStage
+                      ? camT(BOOKLET_STAGE_MESSAGE_KEYS[bookletExportStage])
+                      : camT('cam.panel.exportBookletForOperation')}
+                    aria-label={selectedOperation
+                      ? camT('cam.panel.exportBookletFor', { name: selectedOperation.name })
+                      : camT('cam.panel.exportBookletForSelected')}
+                    aria-busy={bookletBusy}
+                    disabled={!selectedOperation || bookletBusy}
+                    onClick={handleExportBooklet}
+                  >
+                    {/* The spinner replaces the icon while exporting (issue
+                        #924): the button is where the user clicked, and the
+                        stage text in the status strip may be scrolled away. */}
+                    {bookletBusy ? <span className="cam-generating-spinner" /> : <Icon id="booklet" />}
+                  </button>
+                  <button
+                    className="tree-action-btn"
+                    type="button"
+                    title={camT('cam.panel.expandOperationProps')}
+                    aria-label={camT('cam.panel.expandOperationProps')}
+                    onClick={() => setExpandedCamSection('operation')}
+                  >
+                    <Icon id="expand" />
+                  </button>
+                </div>
               </div>
               <div className="cam-section-content cam-section-content--stack">
                 <div className="cam-section-body">
@@ -2017,79 +2581,27 @@ export function CAMPanel({
           <PanelSplit className="cam-tools-layout" storageKey="tools" initialRatio={0.42} minFirst={140} minSecond={140}>
             <section className="cam-section">
               <div className="cam-section-header">
-                <span>Tools</span>
+                <span>{camT('cam.panel.tools')}</span>
                 <span className="feature-count">{project.tools.length}</span>
               </div>
               <div className="cam-section-content cam-section-content--stack">
                 <div className="cam-section-toolbar">
                   <button className="cam-header-action" type="button" onClick={handleAddTool}>
-                    Add Tool
+                    {camT('cam.tools.addTool')}
                   </button>
                   <button
-                    className={['cam-header-action', showLibraryBrowser ? 'cam-header-action--active' : ''].join(' ')}
+                    className="cam-header-action"
                     type="button"
-                    onClick={handleOpenLibraryBrowser}
-                    disabled={libraryLoading}
-                    title={libraryLoading ? 'Loading bundled tool library...' : undefined}
+                    onClick={handleOpenLibraryDialog}
+                    ref={importLibraryButtonRef}
                   >
-                    {libraryLoading ? 'Loading...' : 'Import from Library'}
+                    {camT('cam.tools.importFromLibrary')}
                   </button>
                 </div>
-                {showLibraryBrowser ? (
-                  <div className="cam-library-browser">
-                    <div className="cam-library-browser__filters">
-                      <select
-                        value={libraryTypeFilter}
-                        onChange={(event) => setLibraryTypeFilter(event.target.value as ToolType | 'all')}
-                      >
-                        <option value="all">All Types</option>
-                        <option value="flat_endmill">Flat Endmill</option>
-                        <option value="ball_endmill">Ball Endmill</option>
-                        <option value="v_bit">V-Bit</option>
-                        <option value="drill">Drill</option>
-                      </select>
-                      <select
-                        value={libraryUnitsFilter}
-                        onChange={(event) => setLibraryUnitsFilter(event.target.value as Tool['units'] | 'all')}
-                      >
-                        <option value="all">All Units</option>
-                        <option value="mm">mm</option>
-                        <option value="inch">in</option>
-                      </select>
-                    </div>
-                    {libraryError ? (
-                      <div className="cam-section-note">{libraryError}</div>
-                    ) : filteredLibraryTools.length === 0 ? (
-                      <div className="cam-section-note">No tools match the selected filters.</div>
-                    ) : (
-                      <div className="cam-library-browser__list">
-                        {filteredLibraryTools.map((entry) => {
-                          const alreadyImported = project.tools.some((tool) => toolMatchesLibraryEntry(tool, entry))
-                          return (
-                            <div key={entry.key} className={['cam-library-tool', alreadyImported ? 'cam-library-tool--imported' : ''].join(' ')}>
-                              <span className="cam-library-tool__name">{entry.name}</span>
-                              <span className="cam-library-tool__meta">
-                                {toolTypeLabel(entry.type)} · ⌀{formatLength(entry.diameter, entry.units)} {toolUnitsLabel(entry.units)}{entry.maxCutDepth > 0 ? ` · max ${formatLength(entry.maxCutDepth, entry.units)} ${toolUnitsLabel(entry.units)}` : ''}
-                              </span>
-                              <button
-                                className="cam-header-action"
-                                type="button"
-                                disabled={alreadyImported}
-                                onClick={() => handleImportLibraryTool(entry)}
-                              >
-                                {alreadyImported ? 'Imported' : 'Import'}
-                              </button>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
                 <div className="cam-section-body cam-section-body--stack">
                   <div className="feature-tree-panel cam-tool-tree">
                     {project.tools.length === 0 ? (
-                      <div className="panel-empty">No tools yet. Add the first tool to start building the library.</div>
+                      <div className="panel-empty">{camT('cam.tools.empty')}</div>
                     ) : (
                       <div className="tree-list">
                         {project.tools.map((tool) => {
@@ -2116,15 +2628,15 @@ export function CAMPanel({
                               <span className="tree-label cam-tool-label" title={tool.name}>
                                 <span className="cam-tool-label__name">{tool.name}</span>
                                 <span className="cam-tool-label__meta">
-                                  {toolTypeLabel(tool.type)} · ⌀{formatLength(tool.diameter, tool.units)} {toolUnitsLabel(tool.units)}{tool.maxCutDepth > 0 ? ` · max ${formatLength(tool.maxCutDepth, tool.units)} ${toolUnitsLabel(tool.units)}` : ''}
+                                  {toolTypeLabel(tool.type)} · {tool.type === 'plasma' ? camT('cam.tool.kerfWidth') + ' ' : '⌀'}{formatLength(tool.diameter, tool.units)} {toolUnitsLabel(tool.units)}{tool.type !== 'plasma' && tool.maxCutDepth > 0 ? ` · max ${formatLength(tool.maxCutDepth, tool.units)} ${toolUnitsLabel(tool.units)}` : ''}
                                 </span>
                               </span>
                               <div className="tree-row-actions" onClick={(e) => e.stopPropagation()}>
                                 <button
                                   type="button"
                                   className="tree-action-btn"
-                                  title="Duplicate tool"
-                                  aria-label="Duplicate tool"
+                                  title={camT('cam.tools.duplicateTool')}
+                                  aria-label={camT('cam.tools.duplicateTool')}
                                   onClick={() => handleDuplicateToolById(tool.id)}
                                 >
                                   ⧉
@@ -2132,8 +2644,8 @@ export function CAMPanel({
                                 <button
                                   type="button"
                                   className={['tree-action-btn', usedByOperation ? 'tree-action-btn--muted' : 'tree-action-btn--delete'].join(' ')}
-                                  title={usedByOperation ? 'Tool is used by an operation' : 'Delete tool'}
-                                  aria-label={usedByOperation ? 'Tool is used by an operation' : 'Delete tool'}
+                                  title={usedByOperation ? camT('cam.tools.toolUsedByOperation') : camT('cam.tools.deleteTool')}
+                                  aria-label={usedByOperation ? camT('cam.tools.toolUsedByOperation') : camT('cam.tools.deleteTool')}
                                   disabled={usedByOperation}
                                   onClick={() => handleDeleteTool(tool.id)}
                                 >
@@ -2152,12 +2664,12 @@ export function CAMPanel({
 
             <section className="cam-section cam-section--properties">
               <div className="cam-section-header">
-                <span>Properties</span>
+                <span>{camT('cam.panel.properties')}</span>
                 <button
                   className="tree-action-btn"
                   type="button"
-                  title="Expand tool properties"
-                  aria-label="Expand tool properties"
+                  title={camT('cam.panel.expandToolProps')}
+                  aria-label={camT('cam.panel.expandToolProps')}
                   onClick={() => setExpandedCamSection('tool')}
                 >
                   <Icon id="expand" />
@@ -2179,9 +2691,9 @@ export function CAMPanel({
           <div className="dialog dialog--panel-expand" onClick={(event) => event.stopPropagation()}>
             <div className="dialog-header">
               <h2 className="dialog-title">
-                {expandedCamSection === 'operation' ? 'Operation Properties' : 'Tool Properties'}
+                {expandedCamSection === 'operation' ? camT('cam.panel.operationProperties') : camT('cam.panel.toolProperties')}
               </h2>
-              <button className="dialog-close" onClick={() => setExpandedCamSection(null)} aria-label="Close" type="button">
+              <button className="dialog-close" onClick={() => setExpandedCamSection(null)} aria-label={camT('cam.panel.close')} type="button">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M18 6L6 18M6 6l12 12" />
                 </svg>
@@ -2194,6 +2706,40 @@ export function CAMPanel({
         </div>,
         document.body,
       )}
+
+      {editingSetup ? <SetupPropertiesDialog key={editingSetup.id} setup={editingSetup} onClose={closeSetupProperties} /> : null}
+
+      {showLibraryDialog && (
+        <ToolLibraryDialog
+          libraryEntries={libraryTools}
+          mode={machine}
+          loading={libraryLoading}
+          error={libraryError}
+          onRetry={() => {
+            setLibraryError(null)
+            setLibraryTools([])
+            void ensureBundledLibraryLoaded()
+          }}
+          projectTools={project.tools}
+          projectUnits={project.meta.units}
+          onImport={handleLibraryImport}
+          onClose={handleLibraryDialogClose}
+          triggerRef={importLibraryButtonRef}
+        />
+      )}
+
+      {showCamPlan && camPlan ? (
+        <CAMPlanDialog
+          initialPlan={camPlan}
+          onRecalculate={calculateCamPlan}
+          onClose={() => setShowCamPlan(false)}
+          onCreated={(operationIds) => {
+            setShowCamPlan(false)
+            onSelectedOperationIdChange(operationIds.at(-1) ?? null)
+          }}
+          triggerRef={camPlanButtonRef}
+        />
+      ) : null}
 
     </div>
   )

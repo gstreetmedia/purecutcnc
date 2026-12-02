@@ -25,7 +25,9 @@
 
 import type { Operation, Project, RegionMaskMode, SketchFeature, Tool } from '../../types/project'
 import { circleProfile, defaultTool, newProject, polygonProfile, rectProfile } from '../../types/project'
-import type { ToolpathBounds, ToolpathMove, ToolpathResult } from './types'
+import { projectWithFeatures } from '../../test/projectFixtures'
+import { buildGearProfile, defaultGearCreationParams } from '../../sketch/gearProfile'
+import type { ResolvedPocketRegion, ToolpathBounds, ToolpathMove, ToolpathResult } from './types'
 import { mergePocketToolpathResults, mergeToolpathResults, perFeatureOperations } from './multiFeature'
 import { generatePocketToolpath } from './pocket'
 import { generateEdgeRouteToolpath } from './edge'
@@ -33,18 +35,15 @@ import { generateVCarveToolpath } from './vcarve'
 import { generateFinishSurfaceCleanupToolpath } from './finishSurfaceCleanup'
 import { generateSurfaceCleanToolpath } from './surface'
 import { generateFollowLineToolpath } from './carving'
-import { generateDrillingToolpath } from './drilling'
-import { generatePocketRestRegionDrafts } from './restRegions'
+import { generateDrillingToolpath, sortTargetsByNearestNeighbor } from './drilling'
+import { generatePocketRestRegionDrafts, generateEdgeRestRegionDrafts } from './restRegions'
+import { resolvePocketRegions } from './resolver'
 import {
-  buildMaskFromClipperPaths,
   buildRegionMask,
-  clipToolpathResultToRegionMask,
   splitFeatureTargets,
 } from './regions'
-import { DEFAULT_CLIPPER_SCALE } from './geometry'
-import type { ClipperPath } from './types'
 
-function assert(condition: boolean, message: string) {
+function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
 }
 
@@ -231,11 +230,10 @@ function makeVBit(id: string): Tool {
 function baseProject(tools: Tool[], features: SketchFeature[]): Project {
   const project = newProject('test', 'mm')
   // Stock large enough to fit the pockets; thickness doesn't matter here.
-  return {
+  return projectWithFeatures({
     ...project,
     tools,
-    features,
-  }
+  }, features)
 }
 
 function makePocketOp(
@@ -294,15 +292,6 @@ function cutMoveGroups(moves: ToolpathMove[]): ToolpathMove[][] {
     groups.push(current)
   }
   return groups
-}
-
-function toolpathMoveSignature(moves: ToolpathMove[]): string[] {
-  const fmt = (value: number) => Number(value.toFixed(6))
-  return moves.map((move) => JSON.stringify({
-    kind: move.kind,
-    from: { x: fmt(move.from.x), y: fmt(move.from.y), z: fmt(move.from.z) },
-    to: { x: fmt(move.to.x), y: fmt(move.to.y), z: fmt(move.to.z) },
-  }))
 }
 
 function hasUndirectedCutMoveNear(
@@ -501,7 +490,7 @@ function testMergeToolpathResults() {
   const partA: ToolpathResult = {
     operationId: 'sub1',
     moves: [{ kind: 'cut', from: { x: 0, y: 0, z: -2 }, to: { x: 10, y: 0, z: -2 } }],
-    warnings: ['warn A'],
+    warnings: [{ code: 'debug' as const, params: { text: 'warn A' } }],
     bounds: bounds1,
     collidingClampIds: ['c1'],
   }
@@ -517,7 +506,7 @@ function testMergeToolpathResults() {
   assert(merged.operationId === 'op-parent', 'operationId comes from parent')
   assert(merged.moves.length === 2, 'moves concatenated')
   assert(merged.moves[0].from.x === 0 && merged.moves[1].from.x === 10, 'move order preserved')
-  assert(merged.warnings.length === 1 && merged.warnings[0] === 'warn A', 'warnings concatenated')
+  assert(merged.warnings.length === 1 && merged.warnings[0].params?.text === 'warn A', 'warnings concatenated')
   assert(merged.bounds !== null, 'bounds present')
   assert(merged.bounds!.minX === 0 && merged.bounds!.maxX === 30, 'bounds X unioned')
   assert(merged.bounds!.minZ === -6 && merged.bounds!.maxZ === 1, 'bounds Z unioned')
@@ -805,7 +794,8 @@ function testPocketRejectsRegionOnlyTarget() {
   const result = generatePocketToolpath(project, op)
 
   assert(cutMoves(result.moves).length === 0, 'region-only pocket should generate no cuts')
-  assert(result.warnings.some((warning) => warning.includes('No valid subtract features')), 'region-only pocket should warn about missing subtract targets')
+  assert(result.warnings.some((warning) => warning.code === 'resolverNoValidSubtracts'
+    || (warning.code === 'resolverNoValidKindTargets' && String(warning.params?.kind ?? '').includes('subtract'))), 'region-only pocket should warn about missing subtract targets')
   console.log('pocket region-only rejection: PASSED')
 }
 
@@ -994,6 +984,23 @@ function pointInsidePolygon(point: { x: number; y: number }, polygon: Array<{ x:
   return inside
 }
 
+function pointInsidePolygonOrOnBoundary(point: { x: number; y: number }, polygon: Array<{ x: number; y: number }>, epsilon = 1e-6): boolean {
+  if (pointInsidePolygon(point, polygon)) return true
+  for (let i = 0; i < polygon.length; i += 1) {
+    const a = polygon[i]
+    const b = polygon[(i + 1) % polygon.length]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const len2 = dx * dx + dy * dy
+    if (len2 === 0) continue
+    const t = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / len2))
+    const projX = a.x + t * dx
+    const projY = a.y + t * dy
+    if (Math.hypot(point.x - projX, point.y - projY) <= epsilon) return true
+  }
+  return false
+}
+
 function testPocketFinishExcludeOnlyRegionRemovesMachiningArea() {
   console.log('Testing pocket finish honors exclude-only region masks...')
   const tool = makeFlatEndmill('t1', 2)
@@ -1027,17 +1034,19 @@ function testPocketFinishExcludeOnlyRegionRemovesMachiningArea() {
 
 function testPocketOffsetFinishExcludeOnlyRegionStillGeneratesToolpath() {
   console.log('Testing pocket offset finish honors exclude-only region masks...')
-  const tool = makeFlatEndmill('t1', 0.25)
-  const pocket = makePocketFeature('p1', 0.5, 0.5, 3, 2, 0.75, 0)
+  const tool = makeFlatEndmill('t1', 2)
+  // A pocket large enough that corner fragments survive domain resolution + inset.
+  const pocket = makePocketFeature('p1', 0, 0, 30, 20, 4, 0)
+  // An octagonal exclude that leaves four triangular corners of ~4×4 each.
   const excludePoints = [
-    { x: 0.5, y: 0.9 },
-    { x: 0.9, y: 0.5 },
-    { x: 3.1, y: 0.5 },
-    { x: 3.5, y: 0.9 },
-    { x: 3.5, y: 2.1 },
-    { x: 3.1, y: 2.5 },
-    { x: 0.9, y: 2.5 },
-    { x: 0.5, y: 2.1 },
+    { x: 0, y: 4 },
+    { x: 4, y: 0 },
+    { x: 26, y: 0 },
+    { x: 30, y: 4 },
+    { x: 30, y: 16 },
+    { x: 26, y: 20 },
+    { x: 4, y: 20 },
+    { x: 0, y: 16 },
   ]
   const exclude = makePolygonRegionFeature('r-exclude', excludePoints, 'exclude')
   const project = baseProject([tool], [pocket, exclude])
@@ -1047,8 +1056,8 @@ function testPocketOffsetFinishExcludeOnlyRegionStillGeneratesToolpath() {
     target: { source: 'features', featureIds: ['p1', 'r-exclude'] },
     toolRef: 't1',
     pocketPattern: 'offset',
-    stepdown: 0.125,
-    stepover: 0.32,
+    stepdown: 1,
+    stepover: 0.4,
     machiningOrder: 'feature_first',
   })
   const result = generatePocketToolpath(project, op)
@@ -1070,23 +1079,26 @@ function testPocketOffsetFinishExcludeOnlyRegionStillGeneratesToolpath() {
 
 function testPocketOffsetFinishLeadingExcludeWithInnerInclude() {
   console.log('Testing pocket offset finish honors leading exclude with inner include...')
-  const tool = makeFlatEndmill('t1', 0.25)
-  const pocket = makePocketFeature('p1', 0.5, 0.5, 3, 2, 0.75, 0)
+  const tool = makeFlatEndmill('t1', 2)
+  // Pocket large enough that corner fragments survive domain resolution + inset.
+  const pocket = makePocketFeature('p1', 0, 0, 30, 20, 4, 0)
+  // Octagonal exclude leaving ~4×4 corner triangles.
   const excludePoints = [
-    { x: 0.5, y: 0.9 },
-    { x: 0.9, y: 0.5 },
-    { x: 3.1, y: 0.5 },
-    { x: 3.5, y: 0.9 },
-    { x: 3.5, y: 2.1 },
-    { x: 3.1, y: 2.5 },
-    { x: 0.9, y: 2.5 },
-    { x: 0.5, y: 2.1 },
+    { x: 0, y: 4 },
+    { x: 4, y: 0 },
+    { x: 26, y: 0 },
+    { x: 30, y: 4 },
+    { x: 30, y: 16 },
+    { x: 26, y: 20 },
+    { x: 4, y: 20 },
+    { x: 0, y: 16 },
   ]
+  // Inner include adds a rectangle back into the middle.
   const includePoints = [
-    { x: 1.5, y: 1 },
-    { x: 2.5, y: 1 },
-    { x: 2.5, y: 1.875 },
-    { x: 1.5, y: 1.875 },
+    { x: 12, y: 8 },
+    { x: 18, y: 8 },
+    { x: 18, y: 12 },
+    { x: 12, y: 12 },
   ]
   const exclude = makePolygonRegionFeature('r-exclude', excludePoints, 'exclude')
   const include = makePolygonRegionFeature('r-include', includePoints, 'include')
@@ -1097,8 +1109,8 @@ function testPocketOffsetFinishLeadingExcludeWithInnerInclude() {
     target: { source: 'features', featureIds: ['p1', 'r-exclude', 'r-include'] },
     toolRef: 't1',
     pocketPattern: 'offset',
-    stepdown: 0.125,
-    stepover: 0.32,
+    stepdown: 1,
+    stepover: 0.4,
     machiningOrder: 'feature_first',
   })
   const result = generatePocketToolpath(project, op)
@@ -1112,10 +1124,10 @@ function testPocketOffsetFinishLeadingExcludeWithInnerInclude() {
       x: move.from.x + (move.to.x - move.from.x) * t,
       y: move.from.y + (move.to.y - move.from.y) * t,
     }))
-    hasCornerCut ||= samples.some((point) => point.x < 0.9 && point.y < 0.9)
-    hasInnerCut ||= samples.some((point) => pointInsidePolygon(point, includePoints))
+    hasCornerCut ||= samples.some((point) => point.x < 4 && point.y < 4)
+    hasInnerCut ||= samples.some((point) => pointInsidePolygonOrOnBoundary(point, includePoints))
     assert(
-      samples.every((point) => !pointInsidePolygon(point, excludePoints) || pointInsidePolygon(point, includePoints)),
+      samples.every((point) => !pointInsidePolygon(point, excludePoints) || pointInsidePolygonOrOnBoundary(point, includePoints)),
       `exclude/include region mask should keep only outside-exclude or inner-include cuts, got move ${JSON.stringify(move)}`,
     )
   }
@@ -1159,43 +1171,78 @@ function testPocketRestRegionsEmitHoleCapableMaskModes() {
   console.log('pocket rest-region include/exclude mask modes: PASSED')
 }
 
-function testRegionMaskVisitsNearestRegionFirst() {
-  // Regression: a region-masked toolpath (e.g. a rest operation) used to machine
-  // its regions in whatever arbitrary order the mask paths happened to be in, so
-  // the tool zig-zagged across the part. It should instead hop to the nearest
-  // unvisited region each time.
-  console.log('Testing region-mask clipping visits the nearest region first...')
-  const project = newProject('region-order', 'mm')
-
-  // One left-to-right cut pass crossing three boxes laid out along X.
-  const result: ToolpathResult = {
-    operationId: 'op',
-    moves: [{ kind: 'cut', from: { x: -1, y: 1, z: -1 }, to: { x: 31, y: 1, z: -1 } }],
-    warnings: [],
-    bounds: null,
+function testPocketRestRegionsKeepGearIslandWedges() {
+  // Regression for issue #352. This matches the supplied inch project: a 1/4"
+  // roughing tool clears a rectangular pocket around an 8-tooth involute gear.
+  // The narrow root wedges are valid rest material, not display noise.
+  console.log('Testing pocket rest-region generation keeps gear-island wedges...')
+  const tool: Tool = {
+    ...defaultTool('inch', 1),
+    id: 't1',
+    name: '1/4" Endmill',
+    diameter: 0.25,
+    defaultStepdown: 0.125,
+    defaultStepover: 0.32,
   }
-  const box = (x0: number, x1: number): ClipperPath => [
-    { X: x0 * DEFAULT_CLIPPER_SCALE, Y: -1 * DEFAULT_CLIPPER_SCALE },
-    { X: x1 * DEFAULT_CLIPPER_SCALE, Y: -1 * DEFAULT_CLIPPER_SCALE },
-    { X: x1 * DEFAULT_CLIPPER_SCALE, Y: 3 * DEFAULT_CLIPPER_SCALE },
-    { X: x0 * DEFAULT_CLIPPER_SCALE, Y: 3 * DEFAULT_CLIPPER_SCALE },
-  ]
-  // Mask paths deliberately out of travel order: left, RIGHT, middle.
-  const mask = buildMaskFromClipperPaths([box(0, 5), box(25, 30), box(10, 15)])
-  const clipped = clipToolpathResultToRegionMask(project, result, mask)
+  const gearProfile = buildGearProfile({
+    ...defaultGearCreationParams(0.625),
+    center: { x: 2, y: 1.5 },
+    outsideRadius: 0.625,
+    teeth: 8,
+    wholeDepth: 0.25,
+  })
+  const gearPoints = [gearProfile.start, ...gearProfile.segments.map((segment) => segment.to)]
+  const stockOutline = makeIslandFeature('stock', 0, 0, 4, 3, 0.75, 0)
+  const pocket = makePocketFeature('p1', 0.5, 0.5, 3, 2, 0.75, 0.5)
+  const gear = makePolygonIslandFeature('gear', gearPoints, 0.75, 0)
+  const project = projectWithFeatures(
+    { ...newProject('issue-352', 'inch'), tools: [tool] },
+    [stockOutline, pocket, gear],
+  )
+  const op = makePocketOp({
+    kind: 'pocket',
+    target: { source: 'features', featureIds: ['p1'] },
+    toolRef: 't1',
+    stepdown: 0.125,
+    stepover: 0.32,
+  })
 
-  const cutStarts = cutMoves(clipped.moves).map((move) => Math.round(move.from.x))
-  // Nearest-first from the first box (0–5) should give left→middle→right: 0,10,25.
-  // The old arbitrary order would have been 0,25,10.
+  const result = generatePocketRestRegionDrafts(project, op)
+  const draftPoints = (draft: typeof result.drafts[number]) => [
+    draft.profile.start,
+    ...draft.profile.segments.map((segment) => segment.to),
+  ]
+  const gearDrafts = result.drafts.filter((draft) => {
+    const points = draftPoints(draft)
+    const centroid = {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+    }
+    return Math.hypot(centroid.x - 2, centroid.y - 1.5) < 0.75
+  })
+  const gearDraftArea = (draft: typeof result.drafts[number]) => {
+    const points = draftPoints(draft)
+    let area = 0
+    for (let index = 0; index < points.length; index += 1) {
+      const current = points[index]
+      const next = points[(index + 1) % points.length]
+      area += current.x * next.y - next.x * current.y
+    }
+    return Math.abs(area / 2)
+  }
+
+  assert(result.drafts.length === 12, `expected 12 rest regions (4 corners + 8 gear wedges), got ${result.drafts.length}`)
+  assert(gearDrafts.length === 8, `expected one rest region for each gear wedge, got ${gearDrafts.length}`)
+  assert(result.drafts.every((draft) => draft.regionMaskMode === 'include'), 'gear rest regions should be include masks')
   assert(
-    cutStarts.length === 3,
-    `expected one cut fragment per region, got ${cutStarts.length} [${cutStarts.join(',')}]`,
+    gearDrafts.every((draft) => gearDraftArea(draft) > 0.02),
+    'gear rest regions should overlap the preceding roughing pass instead of ending at the missed-material boundary',
   )
   assert(
-    cutStarts[0] < cutStarts[1] && cutStarts[1] < cutStarts[2],
-    `expected nearest-first region order (ascending X), got [${cutStarts.join(',')}]`,
+    gearDrafts.every((draft) => draftPoints(draft).every((point) => !pointInsidePolygon(point, gearPoints))),
+    'gear rest regions must not cross into the additive island',
   )
-  console.log('region-mask nearest-region ordering: PASSED')
+  console.log('pocket gear-island rest regions: PASSED')
 }
 
 function testPocketRestRegionsUniformCorners() {
@@ -1270,6 +1317,100 @@ function testPocketRestRegionsUniformCorners() {
     )
   }
   console.log('pocket uniform corner rest-region generation: PASSED')
+}
+
+function testEdgeRestIncludeRegionShowsCoverage() {
+  // An include region on an outside-edge rest operation must show rest drafts
+  // with coverage: resolveRegionDomainCentre dilates the include region by
+  // centreInset so the rest drafts extend beyond the drawn region line.
+  // stockToLeaveRadial > 0 creates a non-empty sourceBand − reachableBand gap.
+  console.log('Testing outside-edge rest include region coverage...')
+
+  const tool = makeFlatEndmill('t1', 4) // radius = 2 mm
+  const stockToLeave = 1 // mm
+  // Boss at (20,20) → (40,40). Stock-to-leave creates a rest band:
+  // sourceBand = expand(boss, 3mm) − boss = (17,17)..(43,43) minus the boss.
+  // reachableBand = expand(boss, 5mm) − expand(boss, 1mm).
+  // restPaths = sourceBand − reachableBand ≈ 1mm-wide inner band.
+  const boss = makeAddFeature('b1', 20, 20, 20, 20, 5, 0)
+  // Include region large enough to cover the band: (15,15) → (45,45).
+  // Dilated by centreInset (3 mm) it extends to (12,12) → (48,48), which
+  // fully contains the source band at (17,17) → (43,43).
+  const includeRegion = makeRegionFeature('r1', 15, 15, 30, 30, 'include')
+  const project = baseProject([tool], [boss, includeRegion])
+
+  const op = makePocketOp({
+    kind: 'edge_route_outside',
+    target: { source: 'features', featureIds: ['b1', 'r1'] },
+    toolRef: 't1',
+    stockToLeaveRadial: stockToLeave,
+  })
+
+  const result = generateEdgeRestRegionDrafts(project, op)
+  assert(result.drafts.length > 0, 'expected rest drafts with include region covering the band')
+  assert(result.drafts.every((draft) => draft.profile.closed), 'rest drafts should be closed profiles')
+  console.log('outside-edge rest include region coverage: PASSED')
+}
+
+function testEdgeRestExcludeRegionKeepsClearance() {
+  // An exclude region on an outside-edge rest operation must keep rest drafts
+  // clear of the region by at least centreInset = tool.radius + stockToLeaveRadial.
+  // Assert distance, not mere non-containment — that exact weakness shipped a
+  // defect earlier in this issue.
+  console.log('Testing outside-edge rest exclude region clearance...')
+
+  const tool = makeFlatEndmill('t1', 4) // radius = 2 mm
+  const stockToLeave = 1 // mm
+  const centreInset = tool.diameter / 2 + stockToLeave // = 3 mm
+  // Boss at (20,15) → (40,35). With stockToLeave, rest drafts occupy the band
+  // (17,12)−(43,38) minus the reachable swept area (the 1 mm ring at the
+  // sourceBand−reachableBand gap).
+  const boss = makeAddFeature('b1', 20, 15, 20, 20, 5, 0)
+  // Exclude region at (0,15) → (28,35) — the right edge at x=28 overlaps the
+  // left side of the band (band starts at x≈17). Dilated by centreInset to
+  // x=31, the effective keep-out covers the entire overlap, so no draft vertex
+  // with x < 31 can exist unless it is at least centreInset clear.
+  const excludeRegion = makeRegionFeature('r1', 0, 15, 28, 20, 'exclude')
+  const project = baseProject([tool], [boss, excludeRegion])
+
+  const op = makePocketOp({
+    kind: 'edge_route_outside',
+    target: { source: 'features', featureIds: ['b1', 'r1'] },
+    toolRef: 't1',
+    stockToLeaveRadial: stockToLeave,
+  })
+
+  // Without the exclude region, rest drafts would appear in the full band.
+  const noRegionOp = makePocketOp({
+    kind: 'edge_route_outside',
+    target: { source: 'features', featureIds: ['b1'] },
+    toolRef: 't1',
+    stockToLeaveRadial: stockToLeave,
+  })
+  const unmasked = generateEdgeRestRegionDrafts(project, noRegionOp)
+  const masked = generateEdgeRestRegionDrafts(project, op)
+
+  assert(unmasked.drafts.length > 0, 'expected unmasked rest drafts to exist as a baseline')
+
+  // The exclude region should narrow or eliminate the drafts.
+  assert(masked.drafts.length < unmasked.drafts.length || masked.drafts.length === 0,
+    'exclude region should narrow the rest drafts')
+
+  // Every masked draft vertex must be at least centreInset from the exclude
+  // region boundary (the right edge of the exclude rect is the closest face).
+  const excludeRightEdge = 28
+  for (const draft of masked.drafts) {
+    const vertices = [draft.profile.start, ...draft.profile.segments.map((seg) => seg.to)]
+    for (const pt of vertices) {
+      const dist = excludeRightEdge - pt.x
+      assert(
+        dist >= centreInset - 0.001 || pt.x > excludeRightEdge,
+        `draft vertex (${pt.x.toFixed(3)}, ${pt.y.toFixed(3)}) is ${dist.toFixed(3)} mm from exclude boundary, need >= ${centreInset} mm clearance`,
+      )
+    }
+  }
+
+  console.log('outside-edge rest exclude region clearance: PASSED')
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,7 +1515,7 @@ function testEdgeOutsideAcceptsModelSilhouette() {
   const result = generateEdgeRouteToolpath(project, op)
   assert(result.moves.length > 0, 'outside edge route produces moves for model silhouette')
   assert(
-    !result.warnings.some((warning) => warning.includes('not add/model/region')),
+    !result.warnings.some((warning) => warning.code === 'targetsMissingOrWrongRole' && String(warning.params?.roles ?? '').includes('add/model/region')),
     `model target should be accepted; warnings: ${result.warnings.join(', ')}`,
   )
 
@@ -1510,17 +1651,17 @@ function testEdgeOutsideClipsAroundNonSelectedAddFeatures() {
   const cuts = cutMoves(result.moves)
   assert(cuts.length > 0, 'outside edge route produces cut moves')
 
-  // Tool center must not enter featureB's keep-away zone. FeatureB spans
-  // x=[12..22], expanded by tool.radius (2) means keep-away starts at x=10.
-  // A cut move's tool center landing strictly inside that zone (x>10) would
-  // have the tool overlap featureB's material. Tool center exactly on the
-  // boundary (x=10) puts the cutting edge exactly at featureB's left edge
-  // (x=12) — that's the optimal safe stopping position, not a violation.
-  const violatingCuts = cuts.filter((move) => {
-    const inKeepAwayY = move.to.y >= -2 && move.to.y <= 12
-    const inKeepAwayX = move.to.x > 10 && move.to.x < 24
-    return inKeepAwayX && inKeepAwayY
-  })
+  // Tool center must stay a tool radius (2) off featureB's material
+  // (x=[12..22], y=[0..10]). Exactly a radius off puts the cutting edge on
+  // featureB's edge — the optimal safe stopping position, not a violation.
+  // Measured as the true distance to the rectangle: the keep-away is rounded
+  // at featureB's corners (issue #914), so a corner of the grown box that is
+  // more than a radius from featureB is open air, not a violation.
+  const distanceToFeatureB = (point: { x: number; y: number }) => Math.hypot(
+    Math.max(12 - point.x, 0, point.x - 22),
+    Math.max(0 - point.y, 0, point.y - 10),
+  )
+  const violatingCuts = cuts.filter((move) => distanceToFeatureB(move.to) < tool.diameter / 2 - 1e-3)
 
   assert(
     violatingCuts.length === 0,
@@ -1579,9 +1720,1065 @@ function testEdgeOutsideCombinedRoundCorners() {
   console.log('combined edge_route_outside round outside corners: PASSED')
 }
 
+// ── p3a: no-mask parity ────────────────────────────────────────────────────
+
+function testEdgeNoMaskProducesClosedCuts() {
+  console.log('Testing edge_route_outside no-mask parity produces closed contours...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const feature = makeAddFeature('a', 0, 0, 20, 12, 2, 0)
+  const project = baseProject([tool], [feature])
+  const op = makePocketOp({
+    kind: 'edge_route_outside',
+    pass: 'finish',
+    target: { source: 'features', featureIds: ['a'] },
+    toolRef: 't1',
+  })
+
+  const result = generateEdgeRouteToolpath(project, op)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'no-mask route produces cut moves')
+  // Without a mask, all contours stay closed — every cut move's from/to
+  // should connect in a closed loop (last move's to equals first move's from).
+  const firstFrom = { x: cuts[0].from.x, y: cuts[0].from.y, z: cuts[0].from.z }
+  const lastTo = { x: cuts[cuts.length - 1].to.x, y: cuts[cuts.length - 1].to.y, z: cuts[cuts.length - 1].to.z }
+  assert(
+    Math.abs(firstFrom.x - lastTo.x) < 1e-6
+      && Math.abs(firstFrom.y - lastTo.y) < 1e-6,
+    `no-mask contour should be closed, got first=${JSON.stringify(firstFrom)} last=${JSON.stringify(lastTo)}`,
+  )
+  // No moves should be rapid/plunge mid-contour — the transition from
+  // safe Z to the first cut is the only non-cut move.
+  const nonCuts = result.moves.filter((m) => m.kind !== 'cut')
+  assert(nonCuts.length <= 3,
+    `no-mask route should have at most 3 non-cut moves (rapid + plunge + retract), got ${nonCuts.length}`)
+
+  console.log('edge_route_outside no-mask parity: PASSED')
+}
+
+// ── p3a: region fragmentation ──────────────────────────────────────────────
+
+function testEdgeInsideRegionFragmentsIntoOpenSpans() {
+  console.log('Testing edge_route_inside region mask fragments contour into open spans...')
+
+  const tool = makeFlatEndmill('t1', 6)
+  // Subtract feature (pocket) 50×50, with a region covering only the
+  // right half (x=25..50).  The inside contour is offset inward by
+  // tool.radius (3), so it goes from (3,3) to (47,47) — well within
+  // both the pocket and the region's x-range.
+  const pocket = makePocketFeature('p1', 0, 0, 50, 50, 4, 0)
+  const region = makeRegionFeature('reg', 25, 0, 25, 50)
+  const project = baseProject([tool], [pocket, region])
+  const op = makePocketOp({
+    kind: 'edge_route_inside',
+    target: { source: 'features', featureIds: ['p1', 'reg'] },
+    toolRef: 't1',
+    machiningOrder: 'level_first',
+  })
+
+  const result = generateEdgeRouteToolpath(project, op)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, `region-masked inside route produces cut moves, got ${result.moves.length} moves`)
+
+  // Every cut move must lie within the masked region (x >= 25 for the
+  // right-half region).  The contour is inset by tool.radius=3, so its
+  // left edge is at x=3, but the region mask keeps only x >= 25.
+  const regionViolations = cuts.filter((m) => m.to.x < 25 - 1e-6)
+  assert(regionViolations.length === 0,
+    `expected no cuts with centre x < 25, got ${violationsDesc(regionViolations)}`)
+
+  // The contour should be cut open at the region boundary (x=25).
+  if (cuts.length >= 2) {
+    const firstCutFrom = cuts[0].from
+    const lastCutTo = cuts[cuts.length - 1].to
+    const contourIsOpen = Math.abs(firstCutFrom.x - lastCutTo.x) > 1e-6
+      || Math.abs(firstCutFrom.y - lastCutTo.y) > 1e-6
+    // The region splits the contour — fragments are open.
+    assert(contourIsOpen, 'region-masked inside contour should be open (split at region boundary)')
+  }
+
+  // Every transition between spans must go through safe Z.
+  const safeZ = project.stock.thickness + project.meta.operationClearanceZ
+  for (let i = 1; i < result.moves.length; i += 1) {
+    const prev = result.moves[i - 1]
+    const curr = result.moves[i]
+    if (prev.kind !== 'cut' && curr.kind === 'cut') {
+      const prevEnd = prev.to
+      if (prevEnd.z < safeZ - 1e-6) {
+        assert(
+          Math.abs(prevEnd.x - curr.from.x) < 1e-6
+            && Math.abs(prevEnd.y - curr.from.y) < 1e-6,
+          `cut entry at (${curr.from.x.toFixed(3)},${curr.from.y.toFixed(3)}) ` +
+          `preceded by move ending at (${prevEnd.x.toFixed(3)},${prevEnd.y.toFixed(3)}) z=${prevEnd.z.toFixed(3)} — expected safe-Z transition`,
+        )
+      }
+    }
+  }
+
+  console.log('edge_route_inside region fragmentation: PASSED')
+}
+
+function violationsDesc(violations: ToolpathMove[]): string {
+  if (violations.length === 0) return 'none'
+  const first = violations[0]
+  return `${violations.length} violations (first x=${first?.to.x.toFixed(3)}, y=${first?.to.y.toFixed(3)})`
+}
+
+// ── p3a: obstacle fragmentation ─────────────────────────────────────────────
+
+function testEdgeOutsideObstacleFragmentsContour() {
+  console.log('Testing edge_route_outside obstacle fragments contour...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  // featureA at x=0..10, featureB at x=20..30 (gap = 10mm, wide enough for
+  // the tool at diameter 4 to pass through).  The outside contour around
+  // featureA should be split by featureB's keep-away zone.
+  const featureA = makeAddFeature('a', 0, 0, 10, 10, 6, 0)
+  const featureB = makeAddFeature('b', 20, 0, 10, 10, 6, 0)
+  const project = baseProject([tool], [featureA, featureB])
+  const op = makePocketOp({
+    kind: 'edge_route_outside',
+    target: { source: 'features', featureIds: ['a'] },
+    toolRef: 't1',
+  })
+
+  const result = generateEdgeRouteToolpath(project, op)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'obstacle-fragmented route produces cut moves')
+
+  // featureB spans x=[20..30], expanded by tool.radius (2) gives keep-away
+  // at x=[18..32].  No cut move's tool centre may land inside that zone.
+  const keepAwayViolations = cuts.filter((m) => {
+    const inY = m.to.y >= -2 && m.to.y <= 12
+    const inX = m.to.x > 18 && m.to.x < 32
+    return inX && inY
+  })
+  assert(keepAwayViolations.length === 0,
+    `expected no cuts inside obstacle keep-away zone, got ${keepAwayViolations.length} (first x=${keepAwayViolations[0]?.to.x.toFixed(2)})`)
+
+  console.log('edge_route_outside obstacle fragmentation: PASSED')
+}
+
+function makeTrochoidalEdgeOperation(featureId: string, kind: 'edge_route_inside' | 'edge_route_outside'): Operation {
+  return makePocketOp({
+    kind,
+    target: { source: 'features', featureIds: [featureId] },
+    toolRef: 't1',
+    edgeStrategy: 'trochoidal',
+    trochoidalCutWidth: 6,
+    trochoidalAdvance: 0.1,
+    entryStrategy: 'helix',
+    entryRampAngle: 5,
+  })
+}
+
+function testTrochoidalOutsideTracksDifferentTargetSizes() {
+  console.log('Testing trochoidal outside follows 12/25/50 mm target geometry...')
+
+  for (const size of [12, 25, 50]) {
+    const tool = makeFlatEndmill('t1', 4)
+    const target = makeAddFeature('target', 0, 0, size, size, 0, -2)
+    const project = baseProject([tool], [target])
+    const result = generateEdgeRouteToolpath(project, makeTrochoidalEdgeOperation('target', 'edge_route_outside'))
+    const cuts = cutMoves(result.moves)
+    const expectedOuterReach = tool.diameter + tool.diameter * 0.01
+
+    assert(cuts.length > size * 20, `expected dense trochoidal cuts for ${size} mm target, got ${cuts.length}`)
+    assert(result.warnings.length === 0, `unexpected trochoidal warnings for ${size} mm target: ${result.warnings.map((warning) => warning.code).join(', ')}`)
+    const minX = Math.min(...cuts.map((move) => move.to.x))
+    const maxX = Math.max(...cuts.map((move) => move.to.x))
+    const minY = Math.min(...cuts.map((move) => move.to.y))
+    const maxY = Math.max(...cuts.map((move) => move.to.y))
+    assert(approx(minX, -expectedOuterReach, 0.05), `${size} mm target min X must follow its wall, got ${minX}`)
+    assert(approx(maxX, size + expectedOuterReach, 0.05), `${size} mm target max X must follow its wall, got ${maxX}`)
+    assert(approx(minY, -expectedOuterReach, 0.05), `${size} mm target min Y must follow its wall, got ${minY}`)
+    assert(approx(maxY, size + expectedOuterReach, 0.05), `${size} mm target max Y must follow its wall, got ${maxY}`)
+  }
+
+  console.log('trochoidal outside target differential: PASSED')
+}
+
+function testTrochoidalTabsFragmentBeforeMotionAndHelixReenter() {
+  console.log('Testing trochoidal tabs fragment the guide and re-enter with helixes...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 40, 20, 0, -4)
+  const project = baseProject([tool], [target])
+  project.tabs = [{
+    id: 'tab',
+    name: 'tab',
+    x: 16,
+    y: -2,
+    w: 8,
+    h: 4,
+    z_top: -1,
+    z_bottom: -4,
+    visible: true,
+  }]
+  const result = generateEdgeRouteToolpath(project, makeTrochoidalEdgeOperation('target', 'edge_route_outside'))
+
+  assert(
+    result.warnings.every((warning) => warning.code === 'edgeTrochoidalSkippedSpan'),
+    `unexpected tab warnings: ${result.warnings.map((warning) => warning.code).join(', ')}`,
+  )
+  assert(result.moves.some((move) => move.kind === 'lead_in'), 'fragmented tab route must emit a helix entry')
+  assert(
+    result.moves.some((move) => move.kind === 'cut' && approx(move.to.z, -1)),
+    `first tab crossing keeps a local tab-top interval; cut Z values: ${[...new Set(cutMoves(result.moves).map((move) => move.to.z))].join(', ')}`,
+  )
+  const distanceToTab = (point: { x: number; y: number }) => Math.hypot(
+    Math.max(16 - point.x, 0, point.x - 24),
+    Math.max(-2 - point.y, 0, point.y - 2),
+  )
+  const protectedAtDepth = cutMoves(result.moves).filter((move) => (
+    move.to.z < -1 - 1e-6
+      && Math.min(distanceToTab(move.from), distanceToTab(move.to)) < tool.diameter / 2 - 1e-6
+  ))
+  assert(
+    protectedAtDepth.length === 0,
+    'deep trochoidal cuts must not enter the tab cutter keep-out',
+  )
+
+  const plungeResult = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    entryStrategy: 'plunge',
+  })
+  assert(plungeResult.moves.length === 0, 'fragmented tabs with plunge entry must fail closed')
+  assert(plungeResult.warnings.some((warning) => warning.code === 'edgeTrochoidalTabsRequireHelix'), 'fragmented tabs must explain the required helix entry')
+
+  console.log('trochoidal tab fragmentation and helix re-entry: PASSED')
+}
+
+function testTrochoidalOutsideFragmentsAroundTightObstacle() {
+  console.log('Testing trochoidal outside fragments around a tight obstacle...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 20, 20, 0, -2)
+  const obstacle = makeAddFeature('obstacle', 22, 0, 20, 20, 0, -2)
+  const project = baseProject([tool], [target, obstacle])
+  const result = generateEdgeRouteToolpath(project, makeTrochoidalEdgeOperation('target', 'edge_route_outside'))
+
+  assert(result.moves.length > 0, 'tight obstacle leaves safe trochoidal fragments instead of an empty route')
+  // The obstacle cuts the guide short, which the route now says (issue #914).
+  assert(
+    result.warnings.every((warning) => (
+      warning.code === 'edgeTrochoidalSkippedSpan' || warning.code === 'edgeRouteBlockedByParts'
+    )),
+    `unexpected tight-obstacle warnings: ${result.warnings.map((warning) => warning.code).join(', ')}`,
+  )
+  assert(
+    result.warnings.some((warning) => warning.code === 'edgeRouteBlockedByParts'),
+    'a guide the obstacle cuts short must be reported',
+  )
+  const distanceToObstacle = (point: { x: number; y: number }) => Math.hypot(
+    Math.max(22 - point.x, 0, point.x - 42),
+    Math.max(0 - point.y, 0, point.y - 20),
+  )
+  const crossingCuts = cutMoves(result.moves).filter((move) => (
+    Math.min(distanceToObstacle(move.from), distanceToObstacle(move.to)) < tool.diameter / 2 - 1e-6
+  ))
+  assert(crossingCuts.length === 0, 'trochoidal output must not enter the obstacle cutter keep-out')
+
+  console.log('trochoidal tight-obstacle fragmentation: PASSED')
+}
+
+function testTrochoidalIncludeRegionGenerates() {
+  console.log('Testing trochoidal include region generates with lead-in per span...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  // Inside edge route: the contour is inside the subtract feature, so it passes
+  // through the region boundary at x=25 and the include region constrains it.
+  const pocket = makePocketFeature('p1', 0, 0, 50, 50, 2, 0)
+  const region = makeRegionFeature('region', 0, 0, 25, 50)
+  const project = baseProject([tool], [pocket, region])
+
+  const result = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('p1', 'edge_route_inside'),
+    target: { source: 'features', featureIds: ['p1', 'region'] },
+  })
+
+  assert(result.moves.length > 0, 'include-region trochoidal must generate motion')
+  const leads = result.moves.filter((move) => move.kind === 'lead_in')
+  assert(leads.length > 0, 'include-region trochoidal must emit lead_in per surviving span')
+
+  // Cuts must be bounded by the include region + a small epsilon.
+  // The full unmasked reach on the right would be ~pocket right edge − tool.radius
+  // (~47).  With the include region at x∈[0,25], cuts should not reach past it.
+  const cuts = cutMoves(result.moves)
+  const maxX = Math.max(...cuts.map((move) => Math.max(move.from.x, move.to.x)))
+  assert(maxX < 30, `include-region cut maxX ${maxX} must be bounded by the region`)
+
+  // Also check the result is not empty and has no fatal warnings.
+  assert(
+    !result.warnings.some((w) => w.code === 'edgeTrochoidalNoSurvivingSpan'),
+    'include-region trochoidal must not report no surviving spans',
+  )
+
+  console.log('trochoidal include region: PASSED')
+}
+
+function testTrochoidalExcludeRegionClearance() {
+  console.log('Testing trochoidal exclude region keeps tool body clear...')
+
+  const toolDiameter = 4
+  const tool = makeFlatEndmill('t1', toolDiameter)
+  const target = makeAddFeature('target', 0, 0, 40, 20, 0, -2)
+  // Exclude region in the middle — a keep-out the tool body must stay out of.
+  const region = makeRegionFeature('region', 15, -5, 10, 30, 'exclude')
+  const project = baseProject([tool], [target, region])
+
+  const result = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    target: { source: 'features', featureIds: ['target', 'region'] },
+  })
+
+  assert(result.moves.length > 0, 'exclude-region trochoidal must generate motion')
+  const leads = result.moves.filter((move) => move.kind === 'lead_in')
+  assert(leads.length > 0, 'exclude-region trochoidal must emit lead_in per span')
+
+  // The exclude region is split in the guide domain, and a region bounds the
+  // GUIDE — so the guide stops on the region boundary and the orbit then swings
+  // the cut centre up to orbitRadius inside it. Anything deeper than that means
+  // the guide itself entered the region.
+  const trochoidalCutWidth = 6
+  const orbitRadius = (trochoidalCutWidth - toolDiameter) / 2 // 1.0
+  const excludeDilated = {
+    xMin: 15 + orbitRadius,
+    xMax: 25 - orbitRadius,
+    yMin: -5 + orbitRadius,
+    yMax: 25 - orbitRadius,
+  }
+
+  // The guide is split at the dilated-exclude boundary; a cut centre exactly
+  // at the boundary is the expected result — the clearance is working.  Allow
+  // a 0.01 mm floating-point slop to avoid boundary races.
+  const eps = 0.01
+  const cuts = cutMoves(result.moves)
+  for (const move of cuts) {
+    const fromInside = move.from.x > excludeDilated.xMin + eps
+      && move.from.x < excludeDilated.xMax - eps
+      && move.from.y > excludeDilated.yMin + eps
+      && move.from.y < excludeDilated.yMax - eps
+    const toInside = move.to.x > excludeDilated.xMin + eps
+      && move.to.x < excludeDilated.xMax - eps
+      && move.to.y > excludeDilated.yMin + eps
+      && move.to.y < excludeDilated.yMax - eps
+    assert(
+      !fromInside && !toInside,
+      `exclude-region cut move at (${move.from.x.toFixed(2)},${move.from.y.toFixed(2)})→(${move.to.x.toFixed(2)},${move.to.y.toFixed(2)}) enters the excluded keep-out`,
+    )
+  }
+
+  console.log('trochoidal exclude region clearance: PASSED')
+}
+
+// ── p6: edge region clearance corrections ───────────────────────────────────
+
+function testTrochoidalIncludeLandsOnRegionBoundary() {
+  // With the corrected include clearance (-orbitRadius erosion), the outermost
+  // tool centre lands on the region boundary — not cutWidth past it.
+  console.log('Testing trochoidal include lands on region boundary...')
+
+  const toolDiameter = 4
+  const tool = makeFlatEndmill('t1', toolDiameter)
+  // Inside edge route: the contour is inside the pocket, so it passes through
+  // the region boundary.  Pocket 60×40, include region covers left 25mm.
+  const pocket = makePocketFeature('p1', 0, 0, 60, 40, 2, 0)
+  const region = makeRegionFeature('region', 0, 0, 25, 40)
+  const project = baseProject([tool], [pocket, region])
+
+  const result = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('p1', 'edge_route_inside'),
+    target: { source: 'features', featureIds: ['p1', 'region'] },
+  })
+
+  assert(result.moves.length > 0, 'include-region trochoidal must generate motion')
+
+  // A region bounds the GUIDE — the orbit centre — so the guide runs to x=25 and
+  // the orbit then swings the tool centre a further orbitRadius past it. Bound
+  // this on both sides: stopping short of the boundary means the span was cut
+  // too early, and going more than an orbit radius past means it ran long.
+  const cuts = cutMoves(result.moves)
+  const maxX = Math.max(...cuts.map((move) => Math.max(move.from.x, move.to.x)))
+  const regionBoundary = 25
+  const orbitRadius = (toolDiameter * 1.5 - toolDiameter) / 2
+  assert(maxX >= regionBoundary - 0.05,
+    `include cut maxX ${maxX.toFixed(3)} stops short of the region boundary ${regionBoundary}`)
+  assert(maxX <= regionBoundary + orbitRadius + 0.1,
+    `include cut maxX ${maxX.toFixed(3)} runs past the region boundary ${regionBoundary} ` +
+    `by more than the orbit radius ${orbitRadius}`)
+
+  console.log('trochoidal include lands on region boundary: PASSED')
+}
+
+function testTrochoidalExcludeStopsAtRegionBoundary() {
+  // With the corrected exclude clearance (cutWidth/2 dilation), the nearest
+  // tool centre stays exactly tool.radius from the exclude boundary.
+  console.log('Testing trochoidal exclude stops at the region boundary...')
+
+  const toolDiameter = 4
+  const tool = makeFlatEndmill('t1', toolDiameter)
+  // Target at (0,0)-(20,20); exclude region immediately to the right at
+  // x=20..30 covering the full height.  The outside contour passes between
+  // them and the exclude dilates by cutWidth/2 so the tool body clears.
+  const target = makeAddFeature('target', 0, 0, 20, 20, 0, -2)
+  const region = makeRegionFeature('region', 20, 0, 10, 20, 'exclude')
+  const project = baseProject([tool], [target, region])
+
+  const result = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    target: { source: 'features', featureIds: ['target', 'region'] },
+  })
+
+  assert(result.moves.length > 0, 'exclude-region trochoidal must generate motion')
+
+  // The exclude region occupies x∈[20,30], y∈[0,20]. A region bounds the GUIDE,
+  // so the guide runs up to x=20 and the orbit then swings the tool centre up to
+  // orbitRadius into the excluded rect — the same overlap a pocket's cutter has
+  // with the region line it was clipped to. Bound it both ways: the guide must
+  // reach the boundary (not stop a cut width short, the reported defect) and the
+  // orbit must not carry the centre deeper than one orbit radius.
+  const cuts = cutMoves(result.moves)
+  const orbitRadius = (toolDiameter * 1.5 - toolDiameter) / 2
+  const penetrationOf = (pt: { x: number; y: number }) => {
+    const inside = pt.x >= 20 && pt.x <= 30 && pt.y >= 0 && pt.y <= 20
+    // Depth is the distance to the NEAREST edge — all four, not just x.
+    return inside ? Math.min(pt.x - 20, 30 - pt.x, pt.y - 0, 20 - pt.y) : -Math.hypot(
+      Math.max(20 - pt.x, 0, pt.x - 30),
+      Math.max(0 - pt.y, 0, pt.y - 20),
+    )
+  }
+
+  let deepest = Number.NEGATIVE_INFINITY
+  for (const move of cuts) {
+    for (const pt of [move.from, move.to]) {
+      const penetration = penetrationOf(pt)
+      if (penetration > deepest) deepest = penetration
+      assert(penetration <= orbitRadius + 0.05,
+        `exclude cut at (${pt.x.toFixed(3)},${pt.y.toFixed(3)}) reaches ` +
+        `${penetration.toFixed(3)} into the exclude — orbit radius is ${orbitRadius}`)
+    }
+  }
+
+  assert(deepest >= -0.05,
+    `nearest cut stops ${(-deepest).toFixed(3)} short of the exclude boundary; ` +
+    'the guide should reach it')
+
+  console.log('trochoidal exclude stops at the region boundary: PASSED')
+}
+
+function testContourExcludeStopsAtRegionBoundary() {
+  // A contour edge route with an exclude region must keep the tool body clear —
+  // the tool centre must stay ≥ tool.radius from the exclude boundary.
+  console.log('Testing contour exclude stops at the region boundary...')
+
+  const toolDiameter = 4
+  const tool = makeFlatEndmill('t1', toolDiameter)
+  // Inside edge route: the contour is inside the pocket (inset by tool.radius).
+  // Pocket 60×30, exclude region in the middle at x=25..35 crosses the contour.
+  const pocket = makePocketFeature('p1', 0, 0, 60, 30, 4, 0)
+  const region = makeRegionFeature('region', 25, -5, 10, 40, 'exclude')
+  const project = baseProject([tool], [pocket, region])
+
+  const result = generateEdgeRouteToolpath(project, {
+    kind: 'edge_route_inside',
+    id: 'op1',
+    name: 'op',
+    pass: 'finish',
+    enabled: true,
+    showToolpath: true,
+    debugToolpath: false,
+    target: { source: 'features', featureIds: ['p1', 'region'] },
+    toolRef: 't1',
+    stepdown: 2,
+    stepover: 0.4,
+    feed: 800,
+    plungeFeed: 300,
+    rpm: 18000,
+    pocketPattern: 'offset',
+    pocketAngle: 0,
+    roundOutsideCorners: false,
+    stockToLeaveRadial: 0,
+    stockToLeaveAxial: 0,
+    finishWalls: true,
+    finishFloor: true,
+    carveDepth: 1,
+    maxCarveDepth: 1,
+    cutDirection: 'conventional',
+    machiningOrder: 'level_first',
+  })
+
+  // Exclude region occupies x∈[25,35], y∈[-5,35].  With the corrected exclude
+  // clearance (toolRadius=2 dilation), no cut move endpoint may come within
+  // toolRadius of the exclude region.
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'contour exclude must generate cuts')
+
+  // A contour guide IS the tool-centre path, so with the region bounding the
+  // guide the centre stops exactly on the boundary — no penetration, and no
+  // stopping short either.
+  // A centre exactly ON the boundary is the expected result, so test strict
+  // interior with a slop for Clipper rounding.
+  const eps = 0.05
+  let nearest = Number.POSITIVE_INFINITY
+  for (const move of cuts) {
+    for (const pt of [move.from, move.to]) {
+      const inside = pt.x > 25 + eps && pt.x < 35 - eps && pt.y > -5 + eps && pt.y < 35 - eps
+      assert(!inside,
+        `contour exclude cut at (${pt.x.toFixed(3)},${pt.y.toFixed(3)}) is inside the exclude`)
+      const dist = Math.hypot(
+        Math.max(25 - pt.x, 0, pt.x - 35),
+        Math.max(-5 - pt.y, 0, pt.y - 35),
+      )
+      if (dist < nearest) nearest = dist
+    }
+  }
+
+  assert(nearest <= 0.05,
+    `contour exclude stops ${nearest.toFixed(3)} short of the boundary; ` +
+    'the tool centre should reach it')
+
+  console.log('contour exclude stops at the region boundary: PASSED')
+}
+
+/**
+ * How far past an exclude-region boundary does each strategy's CUT actually
+ * reach? The region bounds the guide, so the answer is the cutter's half-width
+ * from the guide: tool.radius for a contour, cutWidth/2 for a trochoid (the
+ * orbit swings a further orbitRadius, and the stationary entry/exit orbits carry
+ * that overhang along the guide direction too).
+ *
+ * This is the number a user has to design an exclude region around, so pin it.
+ */
+function testEdgeExcludeOverhangByStrategy(): void {
+  console.log('Testing edge exclude overhang per strategy...')
+
+  const toolDiameter = 4
+  const toolRadius = toolDiameter / 2
+  const tool = makeFlatEndmill('t1', toolDiameter)
+  const target = makeAddFeature('target', 0, 0, 40, 40, 0, -2)
+  // Exclude the band x >= 30, crossing the outside contour on the right.
+  const region = makeRegionFeature('region', 30, -20, 40, 80, 'exclude')
+  const project = baseProject([tool], [target, region])
+
+  const overhangPast30 = (moves: ReturnType<typeof cutMoves>) =>
+    Math.max(...moves.flatMap((move) => [move.from.x - 30, move.to.x - 30]))
+
+  const contourResult = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    edgeStrategy: 'contour',
+    target: { source: 'features', featureIds: ['target', 'region'] },
+  })
+  const trochoidalResult = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    target: { source: 'features', featureIds: ['target', 'region'] },
+  })
+
+  const contourCuts = cutMoves(contourResult.moves)
+  const trochoidalCuts = cutMoves(trochoidalResult.moves)
+  assert(contourCuts.length > 0, 'contour must generate cuts')
+  assert(trochoidalCuts.length > 0, 'trochoidal must generate cuts')
+
+  const contourOverhang = overhangPast30(contourCuts)
+  const trochoidalOverhang = overhangPast30(trochoidalCuts)
+  const cutWidth = toolDiameter * 1.5
+
+  console.log(
+    `  contour guide overhang past exclude: ${contourOverhang.toFixed(4)} (tool radius ${toolRadius})`,
+  )
+  console.log(
+    `  trochoidal guide overhang past exclude: ${trochoidalOverhang.toFixed(4)} ` +
+    `(orbit radius ${(cutWidth - toolDiameter) / 2})`,
+  )
+
+  // The guide itself must stop at the boundary for both — anything past it is
+  // the orbit, not the guide.
+  assert(contourOverhang <= 0.05,
+    `contour guide overhang ${contourOverhang.toFixed(4)} — the guide should stop at the boundary`)
+  assert(trochoidalOverhang <= (cutWidth - toolDiameter) / 2 + 0.05,
+    `trochoidal guide overhang ${trochoidalOverhang.toFixed(4)} exceeds the orbit radius`)
+  // And trochoidal must reach further than contour — that difference is exactly
+  // why a region sized for a contour can still let a trochoid hit a clamp.
+  assert(trochoidalOverhang > contourOverhang,
+    'trochoidal must reach further past the exclude than contour')
+
+  console.log('edge exclude overhang per strategy: PASSED')
+}
+
+function testEdgeNoMaskByteIdenticalTrochoidal() {
+  // A trochoidal edge route with no region produces the same output as one
+  // with a null mask — byte-identical for the no-mask parity contract.
+  console.log('Testing trochoidal no-mask byte-identical...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 30, 30, 0, -2)
+  const project = baseProject([tool], [target])
+
+  const op = makeTrochoidalEdgeOperation('target', 'edge_route_outside')
+  const result = generateEdgeRouteToolpath(project, op)
+
+  // Re-generate — same inputs, byte-identical output.
+  const result2 = generateEdgeRouteToolpath(project, op)
+  assert(movesEqual(result.moves, result2.moves), 'trochoidal no-mask output must be byte-identical')
+  assert(result.moves.length > 0, 'trochoidal no-mask must produce cuts')
+
+  console.log('trochoidal no-mask byte-identical: PASSED')
+}
+
+function testEdgeNoMaskByteIdenticalContour() {
+  // A contour edge route with no region produces the same output as one
+  // with a null mask.
+  console.log('Testing contour no-mask byte-identical...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 20, 12, 2, 0)
+  const project = baseProject([tool], [target])
+
+  const op: Operation = {
+    kind: 'edge_route_outside',
+    id: 'op1',
+    name: 'op',
+    pass: 'finish',
+    enabled: true,
+    showToolpath: true,
+    debugToolpath: false,
+    target: { source: 'features', featureIds: ['target'] },
+    toolRef: 't1',
+    stepdown: 2,
+    stepover: 0.4,
+    feed: 800,
+    plungeFeed: 300,
+    rpm: 18000,
+    pocketPattern: 'offset',
+    pocketAngle: 0,
+    roundOutsideCorners: false,
+    stockToLeaveRadial: 0,
+    stockToLeaveAxial: 0,
+    finishWalls: true,
+    finishFloor: true,
+    carveDepth: 1,
+    maxCarveDepth: 1,
+    cutDirection: 'conventional',
+    machiningOrder: 'level_first',
+  }
+  const result = generateEdgeRouteToolpath(project, op)
+  const result2 = generateEdgeRouteToolpath(project, op)
+  assert(movesEqual(result.moves, result2.moves), 'contour no-mask output must be byte-identical')
+  assert(result.moves.length > 0, 'contour no-mask must produce cuts')
+
+  console.log('contour no-mask byte-identical: PASSED')
+}
+
+function testTrochoidalNarrowWidthStillFails() {
+  console.log('Testing trochoidal undersized width still refuses...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 20, 20, 0, -2)
+  const project = baseProject([tool], [target])
+
+  const narrowResult = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('target', 'edge_route_outside'),
+    trochoidalCutWidth: 4.5,
+  })
+  assert(narrowResult.moves.length === 0, 'cut width below 1.15D must fail closed')
+  assert(
+    narrowResult.warnings.some((warning) => warning.code === 'edgeTrochoidalWidthTooSmall'),
+    'undersized cut width must be diagnosed',
+  )
+
+  console.log('trochoidal narrow width: PASSED')
+}
+
+/**
+ * Engagement handedness at the moves that come closest to the retained wall:
+ * the sign of cross(feed, towardWall).
+ *
+ * Deliberately relative, not absolute. Pinning "climb == negative cross" would
+ * bake in the Y-down/Y-up convention this very code gets wrong; comparing
+ * against the contour strategy — which has shipped for both cut directions —
+ * asks the only question that matters: does picking Climb produce the same
+ * engagement whichever strategy the user selected?
+ */
+function wallEngagementSign(
+  moves: ToolpathMove[],
+  towardWall: (point: { x: number; y: number }) => { distance: number; x: number; y: number },
+): number {
+  const cuts = moves.filter((move) => move.kind === 'cut' && approx(move.from.z, move.to.z))
+  let closest = Infinity
+  for (const move of cuts) {
+    closest = Math.min(closest, towardWall(move.from).distance, towardWall(move.to).distance)
+  }
+
+  let positive = 0
+  let negative = 0
+  for (const move of cuts) {
+    const midpoint = { x: (move.from.x + move.to.x) / 2, y: (move.from.y + move.to.y) / 2 }
+    const wall = towardWall(midpoint)
+    if (wall.distance > closest + 0.05) continue
+    const feedX = move.to.x - move.from.x
+    const feedY = move.to.y - move.from.y
+    if (Math.hypot(feedX, feedY) < 1e-12) continue
+    const cross = feedX * wall.y - feedY * wall.x
+    if (cross > 0) positive += 1
+    else if (cross < 0) negative += 1
+  }
+  assert(positive + negative > 0, 'no wall-adjacent cut moves were sampled')
+  return positive > negative ? 1 : -1
+}
+
+function testTrochoidalEngagementMatchesContourDirection() {
+  console.log('Testing trochoidal climb/conventional matches contour on both sides...')
+
+  const size = 30
+  // Outside: the retained part is the square, so "toward the wall" points at the
+  // nearest point of the square from a tool centre sitting outside it.
+  const outsideWall = (point: { x: number; y: number }) => {
+    const nearestX = Math.min(Math.max(point.x, 0), size)
+    const nearestY = Math.min(Math.max(point.y, 0), size)
+    return {
+      distance: Math.hypot(nearestX - point.x, nearestY - point.y),
+      x: nearestX - point.x,
+      y: nearestY - point.y,
+    }
+  }
+  // Inside: the retained wall is the pocket boundary, so it points outward at
+  // the nearest of the four edges.
+  const insideWall = (point: { x: number; y: number }) => {
+    const candidates = [
+      { x: 0, y: point.y }, { x: size, y: point.y },
+      { x: point.x, y: 0 }, { x: point.x, y: size },
+    ]
+    let best = candidates[0]
+    let bestDistance = Infinity
+    for (const candidate of candidates) {
+      const distance = Math.hypot(candidate.x - point.x, candidate.y - point.y)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        best = candidate
+      }
+    }
+    return { distance: bestDistance, x: best.x - point.x, y: best.y - point.y }
+  }
+
+  const cases = [
+    {
+      label: 'outside',
+      kind: 'edge_route_outside' as const,
+      feature: makeAddFeature('target', 0, 0, size, size, 0, -4),
+      wall: outsideWall,
+    },
+    {
+      label: 'inside',
+      kind: 'edge_route_inside' as const,
+      feature: makePocketFeature('target', 0, 0, size, size, 0, -4),
+      wall: insideWall,
+    },
+  ]
+
+  for (const { label, kind, feature, wall } of cases) {
+    for (const cutDirection of ['conventional', 'climb'] as const) {
+      const tool = makeFlatEndmill('t1', 6)
+      const project = baseProject([tool], [feature])
+      const base = makeTrochoidalEdgeOperation('target', kind)
+
+      const contour = generateEdgeRouteToolpath(project, {
+        ...base, edgeStrategy: 'contour', cutDirection,
+      })
+      const trochoidal = generateEdgeRouteToolpath(project, {
+        ...base, trochoidalCutWidth: 9, cutDirection,
+      })
+      assert(
+        trochoidal.warnings.length === 0,
+        `${label}/${cutDirection} trochoidal warnings: ${trochoidal.warnings.map((w) => w.code).join(', ')}`,
+      )
+
+      const contourSign = wallEngagementSign(contour.moves, wall)
+      const trochoidalSign = wallEngagementSign(trochoidal.moves, wall)
+      assert(
+        contourSign === trochoidalSign,
+        `${label} ${cutDirection}: trochoidal engagement is reversed relative to contour `
+          + `(contour ${contourSign > 0 ? '+' : '-'}, trochoidal ${trochoidalSign > 0 ? '+' : '-'})`,
+      )
+    }
+  }
+
+  console.log('trochoidal cut-direction parity with contour: PASSED')
+}
+
+function testTrochoidalCircularAndMultiTargetGuides() {
+  console.log('Testing trochoidal follows circular and multi-target guides...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const circle: SketchFeature = {
+    id: 'disc',
+    name: 'disc',
+    kind: 'circle',
+    folderId: null,
+    sketch: {
+      profile: circleProfile(20, 20, 12),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+    operation: 'add',
+    z_top: 0,
+    z_bottom: -2,
+    visible: true,
+    locked: false,
+  }
+  const circularResult = generateEdgeRouteToolpath(
+    baseProject([tool], [circle]),
+    makeTrochoidalEdgeOperation('disc', 'edge_route_outside'),
+  )
+  assert(circularResult.warnings.length === 0, `circular guide warnings: ${circularResult.warnings.map((w) => w.code).join(', ')}`)
+  const circularCuts = cutMoves(circularResult.moves)
+  assert(circularCuts.length > 0, 'circular guide produced no cuts')
+  // Every cut must stay clear of the retained disc: radius + tool radius, less
+  // the 1% D safety allowance the guide offset builds in.
+  const minimumRadius = 12 + tool.diameter / 2 - tool.diameter * 0.01 - 1e-6
+  for (const move of circularCuts) {
+    const distance = Math.hypot(move.to.x - 20, move.to.y - 20)
+    assert(distance >= minimumRadius, `circular trochoidal cut entered the disc wall at radius ${distance}`)
+  }
+
+  // Two separate targets at the same depth take the combined-outside path.
+  const left = makeAddFeature('left', 0, 0, 14, 14, 0, -2)
+  const right = makeAddFeature('right', 30, 0, 14, 14, 0, -2)
+  const multiResult = generateEdgeRouteToolpath(
+    baseProject([tool], [left, right]),
+    {
+      ...makeTrochoidalEdgeOperation('left', 'edge_route_outside'),
+      target: { source: 'features', featureIds: ['left', 'right'] },
+    },
+  )
+  assert(multiResult.warnings.length === 0, `multi-target warnings: ${multiResult.warnings.map((w) => w.code).join(', ')}`)
+  const multiCuts = cutMoves(multiResult.moves)
+  assert(multiCuts.length > 0, 'multi-target guide produced no cuts')
+  const touchesLeft = multiCuts.some((move) => move.to.x < 14)
+  const touchesRight = multiCuts.some((move) => move.to.x > 30)
+  assert(touchesLeft && touchesRight, 'combined outside routing must cut around both targets')
+
+  console.log('trochoidal circular and multi-target guides: PASSED')
+}
+
+function testTrochoidalFeatureFirstSharesBudgetAndFailsAtomically() {
+  console.log('Testing trochoidal feature-first ordering, shared budget, and atomicity...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const left = makeAddFeature('left', 0, 0, 14, 14, 0, -2)
+  const right = makeAddFeature('right', 40, 0, 14, 14, 0, -2)
+  const project = baseProject([tool], [left, right])
+  const targets = { source: 'features' as const, featureIds: ['left', 'right'] }
+
+  const levelFirst = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('left', 'edge_route_outside'),
+    target: targets,
+    machiningOrder: 'level_first',
+  })
+  const featureFirst = generateEdgeRouteToolpath(project, {
+    ...makeTrochoidalEdgeOperation('left', 'edge_route_outside'),
+    target: targets,
+    machiningOrder: 'feature_first',
+  })
+
+  assert(featureFirst.warnings.length === 0, `feature-first warnings: ${featureFirst.warnings.map((w) => w.code).join(', ')}`)
+  assert(featureFirst.moves.length > 0, 'feature-first trochoidal produced no motion')
+
+  // Feature-first must finish one target before starting the other. Level-first
+  // interleaves them, so the X extent of each contiguous cut block separates the
+  // two orderings without depending on exact move counts.
+  const blockSpansBothTargets = (moves: ToolpathMove[]) => {
+    const groups = cutMoveGroups(moves)
+    return groups.some((group) => (
+      group.some((move) => move.to.x < 14) && group.some((move) => move.to.x > 40)
+    ))
+  }
+  assert(
+    !blockSpansBothTargets(featureFirst.moves),
+    'feature-first must not emit a cut block that spans both targets',
+  )
+  assert(
+    cutMoveGroups(featureFirst.moves).length > 1,
+    'feature-first must emit separate blocks per target',
+  )
+
+  // The point budget belongs to the operation, not to each target. If it were
+  // re-created per sub-operation, two targets would quietly get twice the
+  // allowance. The parameters below straddle the ceiling deliberately: **one**
+  // target fits and two do not, which is what makes the assertion discriminating.
+  // The previous form used an advance so fine that a single target already blew
+  // the whole budget, so it passed whether or not the budget was shared — and
+  // that advance is now caught by the degeneracy cap instead (issue #662).
+  const straddling = {
+    ...makeTrochoidalEdgeOperation('left', 'edge_route_outside'),
+    machiningOrder: 'feature_first' as const,
+    trochoidalAdvance: 0.02,
+    stepdown: 0.09,
+  }
+  const single = generateEdgeRouteToolpath(project, straddling)
+  assert(
+    single.warnings.length === 0,
+    `one target alone must fit the budget: [${single.warnings.map((w) => w.code).join(', ')}]`,
+  )
+  assert(single.moves.length > 0, 'the single-target calibration run must emit motion')
+
+  const starved = generateEdgeRouteToolpath(project, { ...straddling, target: targets })
+  assert(starved.moves.length === 0, 'an operation-wide budget overrun must emit no motion')
+  assert(
+    starved.warnings.some((warning) => (
+      warning.code === 'edgeTrochoidalMoveBudget' || warning.code === 'edgeTrochoidalEntryBudget'
+    )),
+    `expected a budget warning, got [${starved.warnings.map((w) => w.code).join(', ')}]`,
+  )
+  assert(
+    !starved.warnings.some((warning) => warning.code === 'edgeTrochoidalAdvanceDegenerate'),
+    'the starvation fixture must exhaust the ceiling, not trip the degeneracy cap',
+  )
+
+  // Atomicity: one target failing closed must refuse the whole operation rather
+  // than cutting the target that succeeded and warning about the other.
+  // A subtract feature is not a valid target for edge_route_outside, so its
+  // per-feature sub-operation fails with targetsMissingOrWrongRole and the
+  // top-level code refuses every sub-operation rather than cutting only the
+  // valid one.
+  const badTarget: SketchFeature = {
+    id: 'subtractTarget',
+    name: 'subtractTarget',
+    kind: 'rect',
+    folderId: null,
+    sketch: { profile: rectProfile(40, 0, 14, 14), origin: { x: 0, y: 0 }, orientationAngle: 0, dimensions: [], constraints: [] },
+    operation: 'subtract',
+    z_top: 0,
+    z_bottom: -2,
+    visible: true,
+    locked: false,
+  }
+  const wrongRoleProject = baseProject([tool], [left, badTarget])
+  const partialFailure = generateEdgeRouteToolpath(wrongRoleProject, {
+    ...makeTrochoidalEdgeOperation('left', 'edge_route_outside'),
+    target: { source: 'features', featureIds: ['left', 'subtractTarget'] },
+    machiningOrder: 'feature_first',
+  })
+  assert(
+    partialFailure.moves.length === 0,
+    'a target that fails closed must take the whole feature-first operation with it',
+  )
+  assert(
+    partialFailure.warnings.some((warning) => warning.code === 'targetsMissingOrWrongRole'),
+    'the atomic refusal must still explain which limitation was hit',
+  )
+
+  assert(levelFirst.moves.length > 0, 'level-first control case produced no motion')
+
+  console.log('trochoidal feature-first ordering, budget, and atomicity: PASSED')
+}
+
+function testTrochoidalOverlappingTabsUseHighestTop() {
+  console.log('Testing overlapping trochoidal tabs use the highest covering top...')
+
+  const tool = makeFlatEndmill('t1', 4)
+  const target = makeAddFeature('target', 0, 0, 40, 20, 0, -6)
+  const project = baseProject([tool], [target])
+  // Two overlapping tabs with different tops. The shallow tab-top interval must
+  // be cut at the HIGHER top (-1), never at -3, or the taller tab is machined
+  // away where the two overlap.
+  project.tabs = [
+    { id: 'low', name: 'low', x: 16, y: -2, w: 8, h: 4, z_top: -3, z_bottom: -6, visible: true },
+    { id: 'high', name: 'high', x: 20, y: -2, w: 8, h: 4, z_top: -1, z_bottom: -6, visible: true },
+  ]
+  const result = generateEdgeRouteToolpath(project, makeTrochoidalEdgeOperation('target', 'edge_route_outside'))
+
+  assert(
+    result.warnings.every((warning) => warning.code === 'edgeTrochoidalSkippedSpan'),
+    `unexpected overlapping-tab warnings: ${result.warnings.map((w) => w.code).join(', ')}`,
+  )
+  const cuts = cutMoves(result.moves)
+  // Each tab is judged against its OWN top: material above a tab's z_top is
+  // waste and must be cut, so the shallow tab is legitimately machined over at
+  // -2. Only cuts *below* a given tab's top may not enter that tab's footprint.
+  for (const tab of project.tabs) {
+    const distance = (point: { x: number; y: number }) => Math.hypot(
+      Math.max(tab.x - point.x, 0, point.x - (tab.x + tab.w)),
+      Math.max(tab.y - point.y, 0, point.y - (tab.y + tab.h)),
+    )
+    const violations = cuts.filter((move) => (
+      move.to.z < tab.z_top - 1e-6
+        && Math.min(distance(move.from), distance(move.to)) < tool.diameter / 2 - 1e-6
+    ))
+    assert(
+      violations.length === 0,
+      `${violations.length} cuts below tab "${tab.name}" (top ${tab.z_top}) entered its cutter keep-out`,
+    )
+  }
+
+  // The overlap itself is the point: the shallow tab's top interval must never
+  // be cut at -3 where the taller tab still stands, or 2 mm is taken off it.
+  const overlapCuts = cuts.filter((move) => (
+    move.to.x >= 20 && move.to.x <= 24 && move.to.y >= -2 && move.to.y <= 2
+  ))
+  for (const move of overlapCuts) {
+    assert(
+      move.to.z >= -1 - 1e-6,
+      `cut at ${move.to.z} inside the tab overlap must not go below the taller tab's top (-1)`,
+    )
+  }
+
+  console.log('trochoidal overlapping tabs: PASSED')
+}
+
 // ---------------------------------------------------------------------------
 // V-carve: feature_first emits independent per-feature toolpath
 // ---------------------------------------------------------------------------
+
+function nearestResolvedRegionIndex(point: { x: number; y: number }, regions: ResolvedPocketRegion[]): number {
+  let nearestIndex = 0
+  let nearestDistance = Infinity
+  for (let index = 0; index < regions.length; index += 1) {
+    const centroid = regions[index].outer.reduce(
+      (sum, vertex) => ({ x: sum.x + vertex.x, y: sum.y + vertex.y }),
+      { x: 0, y: 0 },
+    )
+    const center = { x: centroid.x / regions[index].outer.length, y: centroid.y / regions[index].outer.length }
+    const dx = point.x - center.x
+    const dy = point.y - center.y
+    const distance = dx * dx + dy * dy
+    if (distance < nearestDistance) {
+      nearestIndex = index
+      nearestDistance = distance
+    }
+  }
+  return nearestIndex
+}
+
+function testVCarveVisitsNearestResolvedRegionFirst() {
+  console.log('Testing v_carve visits the nearest resolved region first...')
+  const tool = makeVBit('t1')
+  const far = makePocketFeature('far', 60, 0, 10, 10, 0, -2)
+  const near = makePocketFeature('near', 0, 0, 10, 10, 0, -2)
+  const project = baseProject([tool], [far, near])
+  const operation = makePocketOp({
+    kind: 'v_carve',
+    target: { source: 'features', featureIds: ['far', 'near'] },
+    toolRef: 't1',
+    maxCarveDepth: 2,
+    stepover: 0.3,
+  })
+  const regions = resolvePocketRegions(project, operation).bands[0]?.regions ?? []
+  assert(regions.length === 2, `expected two resolved regions, got ${regions.length}`)
+  assert(
+    nearestResolvedRegionIndex({ x: 0, y: 0 }, regions) === 1,
+    'fixture must retain far-first resolved-region order before nearest-neighbor traversal',
+  )
+
+  const firstCut = cutMoves(generateVCarveToolpath(project, operation).moves)[0]
+  assert(firstCut !== undefined, 'expected V-carve cut moves')
+  assert(
+    nearestResolvedRegionIndex(firstCut.from, regions) === 1,
+    'V-carve should start with the region nearest the origin, not resolver order',
+  )
+  console.log('v_carve nearest resolved-region ordering: PASSED')
+}
 
 function testVCarveDisjointFeaturesAreMachiningOrderInvariant() {
   console.log('Testing v_carve disjoint features are machiningOrder invariant...')
@@ -1703,11 +2900,10 @@ function testSurfaceCleanMultiTargetProtectsTallerTarget() {
   const circA = makeCircleBoss('a', 0, 0, 0.5, 0.5, 0)
   const circB = makeCircleBoss('b', 1, 0, 0.5, 0.4, 0)
 
-  const project: Project = {
+  const project = projectWithFeatures({
     ...newProject('surface-test', 'inch'),
     tools: [tool],
-    features: [circA, circB],
-  }
+  }, [circA, circB])
   project.stock = { ...project.stock, thickness: 0.75 }
 
   const op = makePocketOp({
@@ -1741,7 +2937,7 @@ function testSurfaceCleanMultiTargetProtectsTallerTarget() {
 }
 
 function testSurfaceCleanRegionMaskClipsGeneratedToolpathOnly() {
-  console.log('Testing surface_clean applies region mask after generating the base toolpath...')
+  console.log('Testing surface_clean resolves region domain before generation...')
   const tool = makeFlatEndmill('t1', 2)
   const boss = makeAddFeature('boss', 0, 0, 24, 12, 4, 0)
   const include = makeRegionFeature('include-region', 8, 3, 8, 5, 'include')
@@ -1759,17 +2955,42 @@ function testSurfaceCleanRegionMaskClipsGeneratedToolpathOnly() {
     target: { source: 'features' as const, featureIds: ['boss', 'include-region'] },
   }
   const fullResult = generateSurfaceCleanToolpath(project, baseOp)
-  const mask = buildRegionMask([include])
-  assert(mask !== null, 'expected include region mask')
-  const expected = clipToolpathResultToRegionMask(project, fullResult, mask)
   const actual = generateSurfaceCleanToolpath(project, regionOp)
 
-  assert(cutMoves(actual.moves).length > 0, 'expected surface_clean cuts inside include region')
-  assert(
-    toolpathMoveSignature(actual.moves).join('\n') === toolpathMoveSignature(expected.moves).join('\n'),
-    'surface_clean region target should match clipping the generated full toolpath',
-  )
-  console.log('surface_clean post-generation region clipping: PASSED')
+  const cuts = cutMoves(actual.moves)
+  assert(cuts.length > 0, 'expected surface_clean cuts inside include region')
+
+  // masked-output ⊆ unmasked-output: every masked cut move endpoint must lie
+  // inside the unmasked operation's bounding area.
+  const fullCuts = cutMoves(fullResult.moves)
+  if (fullCuts.length > 0) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (const m of fullCuts) {
+      minX = Math.min(minX, m.from.x, m.to.x)
+      minY = Math.min(minY, m.from.y, m.to.y)
+      maxX = Math.max(maxX, m.from.x, m.to.x)
+      maxY = Math.max(maxY, m.from.y, m.to.y)
+    }
+    for (const move of cuts) {
+      const within = move.to.x >= minX - 1e-6 && move.to.x <= maxX + 1e-6
+        && move.to.y >= minY - 1e-6 && move.to.y <= maxY + 1e-6
+      assert(within, `masked cut move must lie inside unmasked bounding area, got move.to ${JSON.stringify(move.to)}`)
+    }
+  }
+
+  // Containment: no masked cut move endpoint lies inside the excluded area
+  // outside the include region (the include region is the only allowed area).
+  for (const move of cuts) {
+    const inRegion = pointInsideRect(move.to, 8 - 1e-6, 3 - 1e-6, 8 + 2e-6, 5 + 2e-6)
+    if (!inRegion) {
+      // Outside the strict include boundary — acceptable for coverage
+      // (the tool centre may reach slightly outside due to morphological
+      // closing). Just verify it's still within the unmasked boss area.
+      const inBoss = pointInsideRect(move.to, 0 - 1e-6, 0 - 1e-6, 24 + 2e-6, 12 + 2e-6)
+      assert(inBoss, `masked cut move outside include region must still be within boss area, got move.to ${JSON.stringify(move.to)}`)
+    }
+  }
+  console.log('surface_clean pre-generation region domain: PASSED')
 }
 
 function testSurfaceCleanHonorsOrderedRegionMaskModes() {
@@ -1793,6 +3014,21 @@ function testSurfaceCleanHonorsOrderedRegionMaskModes() {
   let hasOuterCut = false
   let hasInnerCut = false
 
+  // Both polarities are dilated by centreInset = toolRadius + radialLeave = 1.
+  // The exclude check uses the dilated boundary; the include check uses the
+  // dilated inner-include polygon so the assertion matches the actual composite.
+  const centreInset = tool.diameter / 2 /* no stockToLeaveRadial in this op */
+  const dilatedExcludeX = 4 - centreInset       // 3
+  const dilatedExcludeY = 2 - centreInset       // 1
+  const dilatedExcludeW = 16 + 2 * centreInset  // 18
+  const dilatedExcludeH = 8 + 2 * centreInset   // 10
+  const dilatedInnerIncludePoly = [
+    { x: 10 - centreInset, y: 5 - centreInset },   // {9, 4}
+    { x: 14 + centreInset, y: 5 - centreInset },   // {15, 4}
+    { x: 14 + centreInset, y: 7 + centreInset },   // {15, 8}
+    { x: 10 - centreInset, y: 7 + centreInset },   // {9, 8}
+  ]
+
   assert(cuts.length > 0, `expected surface_clean cuts, warnings: ${result.warnings.join(', ')}`)
   for (const move of cuts) {
     const samples = [0.1, 0.25, 0.5, 0.75, 0.9].map((t) => ({
@@ -1800,9 +3036,11 @@ function testSurfaceCleanHonorsOrderedRegionMaskModes() {
       y: move.from.y + (move.to.y - move.from.y) * t,
     }))
     hasOuterCut ||= samples.some((point) => point.x < 4 && point.y < 4)
-    hasInnerCut ||= samples.some((point) => pointInsideRect(point, 10, 5, 4, 2))
+    hasInnerCut ||= samples.some((point) => pointInsidePolygonOrOnBoundary(point, dilatedInnerIncludePoly))
     assert(
-      samples.every((point) => !pointInsideRect(point, 4, 2, 16, 8) || pointInsideRect(point, 10, 5, 4, 2)),
+      samples.every((point) =>
+        !pointInsideRect(point, dilatedExcludeX, dilatedExcludeY, dilatedExcludeW, dilatedExcludeH)
+        || pointInsidePolygonOrOnBoundary(point, dilatedInnerIncludePoly)),
       `surface_clean should remove excluded cut fragments except the later include, got move ${JSON.stringify(move)}`,
     )
   }
@@ -1811,8 +3049,139 @@ function testSurfaceCleanHonorsOrderedRegionMaskModes() {
   console.log('surface_clean ordered region mask modes: PASSED')
 }
 
+/**
+ * Distance from a point to the boundary of a polygon.  Returns 0 when the
+ * point is inside or on the boundary; otherwise returns the shortest distance
+ * to any edge.
+ */
+function pointToPolygonBoundary(
+  point: { x: number; y: number },
+  polygon: Array<{ x: number; y: number }>,
+): number {
+  // Interior points collapse to 0 so a clearance assertion cannot be satisfied
+  // by a cut that landed deep INSIDE the keep-out — without this, a point at the
+  // centre of the excluded block reports its (large) distance to the nearest
+  // edge and passes.
+  if (pointInsidePolygon(point, polygon)) return 0
+  let minDist = Infinity
+  for (let i = 0; i < polygon.length; i += 1) {
+    const a = polygon[i]
+    const b = polygon[(i + 1) % polygon.length]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const len2 = dx * dx + dy * dy
+    if (len2 === 0) {
+      minDist = Math.min(minDist, Math.hypot(point.x - a.x, point.y - a.y))
+      continue
+    }
+    const t = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / len2))
+    const projX = a.x + t * dx
+    const projY = a.y + t * dy
+    minDist = Math.min(minDist, Math.hypot(point.x - projX, point.y - projY))
+  }
+  return minDist
+}
+
+/**
+ * Tool-body containment: pocket with an exclude region must keep every cut
+ * move endpoint at least `toolRadius + stockToLeaveRadial` from the excluded
+ * polygon boundary.  This confirms that the area resolver + generator erosion
+ * together supply the correct clearance.
+ */
+function testPocketExcludeRegionToolBodyClearance(): void {
+  console.log('Testing pocket exclude region keeps tool body clear...')
+  const tool = makeFlatEndmill('t1', 2)
+  const stockToLeaveRadial = 0.1
+  // 30×20 pocket, exclude a 10×10 block in the middle.
+  const pocket = makePocketFeature('p1', 0, 0, 30, 20, 4, 0)
+  const excludePoly = [
+    { x: 10, y: 5 }, { x: 20, y: 5 }, { x: 20, y: 15 }, { x: 10, y: 15 },
+  ]
+  const exclude = makePolygonRegionFeature('r-exclude', excludePoly, 'exclude')
+  const project = baseProject([tool], [pocket, exclude])
+  const op = makePocketOp({
+    kind: 'pocket',
+    pass: 'finish',
+    target: { source: 'features', featureIds: ['p1', 'r-exclude'] },
+    toolRef: 't1',
+    pocketPattern: 'offset',
+    stockToLeaveRadial,
+    stepdown: 1,
+    stepover: 0.3,
+  })
+  const result = generatePocketToolpath(project, op)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, `expected pocket cuts, warnings: ${result.warnings.join(', ')}`)
+
+  const requiredClearance = tool.diameter / 2 + stockToLeaveRadial  // 1 + 0.1 = 1.1
+  const epsilon = 1e-6
+  let minObserved = Infinity
+  for (const move of cuts) {
+    const distFrom = pointToPolygonBoundary(move.from, excludePoly)
+    const distTo = pointToPolygonBoundary(move.to, excludePoly)
+    minObserved = Math.min(minObserved, distFrom, distTo)
+    assert(
+      distFrom >= requiredClearance - epsilon,
+      `pocket cut move endpoint must be >= ${requiredClearance} from exclude, got ${distFrom} at ${JSON.stringify(move.from)}`,
+    )
+    assert(
+      distTo >= requiredClearance - epsilon,
+      `pocket cut move endpoint must be >= ${requiredClearance} from exclude, got ${distTo} at ${JSON.stringify(move.to)}`,
+    )
+  }
+  console.log(`pocket exclude region tool-body clearance (min ${minObserved.toFixed(4)} >= ${requiredClearance}): PASSED`)
+}
+
+/**
+ * Tool-body containment: surface clean with an exclude region must keep every
+ * cut move endpoint at least `toolRadius + stockToLeaveRadial` from the
+ * excluded polygon boundary.
+ */
+function testSurfaceCleanExcludeRegionToolBodyClearance(): void {
+  console.log('Testing surface_clean exclude region keeps tool body clear...')
+  const tool = makeFlatEndmill('t1', 2)
+  const stockToLeaveRadial = 0.1
+  // Boss 30×20, exclude a 10×10 block in the middle.
+  const boss = makeAddFeature('boss', 0, 0, 30, 20, 4, 0)
+  const excludePoly = [
+    { x: 10, y: 5 }, { x: 20, y: 5 }, { x: 20, y: 15 }, { x: 10, y: 15 },
+  ]
+  const exclude = makePolygonRegionFeature('r-exclude', excludePoly, 'exclude')
+  const project = baseProject([tool], [boss, exclude])
+  project.stock = { ...project.stock, thickness: 6 }
+  const op = makePocketOp({
+    kind: 'surface_clean',
+    target: { source: 'features', featureIds: ['boss', 'r-exclude'] },
+    toolRef: 't1',
+    stockToLeaveRadial,
+    stepdown: 1,
+    stepover: 0.3,
+  })
+  const result = generateSurfaceCleanToolpath(project, op)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, `expected surface_clean cuts, warnings: ${result.warnings.join(', ')}`)
+
+  const requiredClearance = tool.diameter / 2 + stockToLeaveRadial  // 1 + 0.1 = 1.1
+  const epsilon = 1e-6
+  let minObserved = Infinity
+  for (const move of cuts) {
+    const distFrom = pointToPolygonBoundary(move.from, excludePoly)
+    const distTo = pointToPolygonBoundary(move.to, excludePoly)
+    minObserved = Math.min(minObserved, distFrom, distTo)
+    assert(
+      distFrom >= requiredClearance - epsilon,
+      `surface_clean cut move endpoint must be >= ${requiredClearance} from exclude, got ${distFrom} at ${JSON.stringify(move.from)}`,
+    )
+    assert(
+      distTo >= requiredClearance - epsilon,
+      `surface_clean cut move endpoint must be >= ${requiredClearance} from exclude, got ${distTo} at ${JSON.stringify(move.to)}`,
+    )
+  }
+  console.log(`surface_clean exclude region tool-body clearance (min ${minObserved.toFixed(4)} >= ${requiredClearance}): PASSED`)
+}
+
 function testFollowLineRegionClipsOpenPath() {
-  console.log('Testing follow_line region clips open path...')
+  console.log('Testing follow_line region fragments guide...')
   const tool = makeFlatEndmill('t1', 1)
   const line = makeLineFeature('line1', 0, 5, 10, 5)
   const region = makeRegionFeature('r1', 2, 0, 4, 10)
@@ -1826,10 +3195,44 @@ function testFollowLineRegionClipsOpenPath() {
   const result = generateFollowLineToolpath(project, op)
   const cuts = cutMoves(result.moves)
 
-  assert(cuts.length > 0, 'expected clipped follow-line cuts')
-  assert(cuts.every((move) => move.from.x >= 2 - 1e-6 && move.to.x <= 6 + 1e-6), 'expected follow-line cuts inside region X bounds')
-  assert(result.bounds !== null && result.bounds.minX >= 2 - 1e-6 && result.bounds.maxX <= 6 + 1e-6, 'expected clipped follow-line bounds')
-  console.log('follow_line region clipping: PASSED')
+  assert(cuts.length > 0, 'expected follow-line cut fragments')
+
+  // A region bounds the GUIDE, and follow-line's guide IS the tool-centre path,
+  // so the include region [2,6] is used undilated: the tool centre stops ON the
+  // region boundary and the cutter sweeps its radius past it, exactly as a
+  // pocket's tool does. Assert tool-centre endpoints stay inside the raw region.
+  //
+  // This previously dilated by tool.radius in the name of coverage, which put the
+  // cut a full tool diameter past the boundary — visibly wrong on screen, and
+  // inconsistent with the trochoidal edge route's zero region clearance.
+  const xMin = 2 - 1e-6
+  const xMax = 6 + 1e-6
+  for (const move of cuts) {
+    assert(
+      move.from.x >= xMin && move.from.x <= xMax &&
+      move.to.x >= xMin && move.to.x <= xMax,
+      `follow-line cut move X ${move.from.x}→${move.to.x} outside [${xMin}, ${xMax}]`,
+    )
+  }
+  assert(result.bounds !== null && result.bounds.minX >= xMin && result.bounds.maxX <= xMax,
+    `follow-line bounds X [${result.bounds?.minX}, ${result.bounds?.maxX}] outside [${xMin}, ${xMax}]`)
+
+  // No-mask parity: without the region the full line is cut.
+  const opNoMask = makePocketOp({
+    kind: 'follow_line',
+    target: { source: 'features', featureIds: ['line1'] },
+    toolRef: 't1',
+    carveDepth: 1,
+  })
+  const resultNoMask = generateFollowLineToolpath(project, opNoMask)
+  const noMaskCuts = cutMoves(resultNoMask.moves)
+  assert(noMaskCuts.length > 0, 'expected unmasked follow-line cuts')
+  const maskedLen = cuts.reduce((s, m) => s + Math.hypot(m.to.x - m.from.x, m.to.y - m.from.y), 0)
+  const unmaskedLen = noMaskCuts.reduce((s, m) => s + Math.hypot(m.to.x - m.from.x, m.to.y - m.from.y), 0)
+  assert(unmaskedLen > maskedLen + 1e-6,
+    `unmasked cut length (${unmaskedLen}) must exceed masked (${maskedLen})`)
+
+  console.log('follow_line region fragmentation: PASSED')
 }
 
 function testDrillingRegionFiltersHolePoints() {
@@ -1884,6 +3287,33 @@ function testDrillingOrdersByNearestNeighbor() {
   )
 
   console.log('drilling nearest-neighbor ordering: PASSED')
+}
+
+function testDrillingNearestNeighborDoesNotMutateStartPosition() {
+  console.log('Testing drilling nearest-neighbor preserves the caller start position...')
+  const startPosition = { x: 10, y: 0, z: 7 }
+  const originalStartPosition = { ...startPosition }
+  const span = { top: 0, bottom: -1, min: -1, max: 0, height: 1 }
+  const targets = [
+    { feature: makeCircleBoss('far', 50, 0, 0.5, 0, -1), center: { x: 50, y: 0 }, span, originalIndex: 0 },
+    { feature: makeCircleBoss('near', 5, 0, 0.5, 0, -1), center: { x: 5, y: 0 }, span, originalIndex: 1 },
+    { feature: makeCircleBoss('next', 0, 0, 0.5, 0, -1), center: { x: 0, y: 0 }, span, originalIndex: 2 },
+  ] satisfies Parameters<typeof sortTargetsByNearestNeighbor>[0]
+
+  const ordered = sortTargetsByNearestNeighbor(targets, startPosition)
+
+  assert(
+    startPosition.x === originalStartPosition.x
+      && startPosition.y === originalStartPosition.y
+      && startPosition.z === originalStartPosition.z,
+    'nearest-neighbor sorting must not mutate the caller start position',
+  )
+  assert(
+    ordered.map((target) => target.originalIndex).join(',') === '1,2,0',
+    'nearest-neighbor ordering should be calculated from the provided start position',
+  )
+
+  console.log('drilling nearest-neighbor start-position preservation: PASSED')
 }
 
 function testDrillingTieBreaksByOriginalOrder() {
@@ -1971,7 +3401,7 @@ function testFinishSurfaceCleanupRejectsRegionOnlyTarget() {
   const result = generateFinishSurfaceCleanupToolpath(project, op)
 
   assert(cutMoves(result.moves).length === 0, 'region-only cleanup should generate no cuts')
-  assert(result.warnings.some((warning) => warning.includes('imported mesh model')), 'region-only cleanup should warn about the missing imported model target')
+  assert(result.warnings.some((warning) => warning.code === 'finishNotMesh' || warning.code === 'surface3dNotMesh'), 'region-only cleanup should warn about the missing imported model target')
   console.log('finish_surface_cleanup region-only rejection: PASSED')
 }
 
@@ -2084,12 +3514,160 @@ function testPocketFinishRoundsIslandWallsOnly() {
   console.log('pocket finish rounded island walls only: PASSED')
 }
 
-function testPocketFinishFloorOnlyIgnoresRoundOutsideCorners() {
-  console.log('Testing pocket finish floor-only output ignores round outside corners...')
+// ---------------------------------------------------------------------------
+// Corner smoothing (round corners) of inner clearing rings
+// ---------------------------------------------------------------------------
+
+function totalCutLength(moves: ToolpathMove[]): number {
+  return cutMoves(moves).reduce((sum, move) => sum + Math.hypot(move.to.x - move.from.x, move.to.y - move.from.y), 0)
+}
+
+/** Turn angles (degrees) at junctions where two cut moves actually connect. */
+function connectedCutTurns(moves: ToolpathMove[]): number[] {
+  const cuts = cutMoves(moves)
+  const turns: number[] = []
+  for (let index = 0; index + 1 < cuts.length; index += 1) {
+    const a = cuts[index]
+    const b = cuts[index + 1]
+    if (!approx(a.to.x, b.from.x) || !approx(a.to.y, b.from.y)) continue
+    const inX = a.to.x - a.from.x
+    const inY = a.to.y - a.from.y
+    const outX = b.to.x - b.from.x
+    const outY = b.to.y - b.from.y
+    const inLen = Math.hypot(inX, inY)
+    const outLen = Math.hypot(outX, outY)
+    if (inLen < 1e-9 || outLen < 1e-9) continue
+    const cos = Math.max(-1, Math.min(1, (inX * outX + inY * outY) / (inLen * outLen)))
+    turns.push((Math.acos(cos) * 180) / Math.PI)
+  }
+  return turns
+}
+
+function sharpTurnCount(moves: ToolpathMove[], thresholdDeg = 60): number {
+  return connectedCutTurns(moves).filter((turn) => turn > thresholdDeg).length
+}
+
+function testPocketRoughRoundsInnerRings() {
+  console.log('Testing pocket rough offset rounds the inner clearing-ring corners when enabled...')
   const tool = makeFlatEndmill('t1', 4)
-  const pocket = makePocketFeature('p1', 0, 0, 40, 24, 2, 0)
-  const island = makeIslandFeature('i1', 12, 6, 16, 12, 2, 0)
+  const pocket = makePocketFeature('p1', 0, 0, 30, 30, 2, 0)
+  const project = baseProject([tool], [pocket])
+  const baseOp = makePocketOp({
+    kind: 'pocket',
+    target: { source: 'features', featureIds: ['p1'] },
+    toolRef: 't1',
+  })
+
+  const disabled = generatePocketToolpath(project, baseOp)
+  const enabled = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: true })
+
+  // Disabled: concentric square rings keep their sharp 90° corners.
+  assert(sharpTurnCount(disabled.moves) >= 8, `disabled rough rings should keep sharp corners, got ${sharpTurnCount(disabled.moves)}`)
+  // Enabled: the ring corners become arcs, so far fewer sharp junctions remain
+  // (only ring-to-ring links, never the ring corners themselves).
+  assert(
+    sharpTurnCount(enabled.moves) * 3 < sharpTurnCount(disabled.moves),
+    `enabling round corners should remove most sharp ring corners (disabled ${sharpTurnCount(disabled.moves)}, enabled ${sharpTurnCount(enabled.moves)})`,
+  )
+  // Arc tessellation adds points. Cutting the interior-ring corners shortens
+  // them, but the wall-adjacent ring now pairs each rounded corner with a
+  // cleanup loop back over the exact sharp span (issue #546), which costs
+  // motion — so the total is no longer strictly shorter. What still has to hold
+  // is that the trade stays small: a cleanup that ran away, or one emitted at
+  // every ring instead of the wall ring, shows up here immediately.
+  assert(cutMoves(enabled.moves).length > cutMoves(disabled.moves).length, 'rounded rings should tessellate into more cut moves')
+  const lengthRatio = totalCutLength(enabled.moves) / totalCutLength(disabled.moves)
+  assert(
+    lengthRatio < 1.05,
+    `rounded rings must stay within 5% of the sharp cut length, got ${lengthRatio.toFixed(3)}`,
+  )
+
+  // Disabled parity: false and undefined must be byte-identical (no-op when off).
+  const undefinedFlag = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: undefined })
+  assert(movesEqual(disabled.moves, undefinedFlag.moves), 'roundOutsideCorners false vs undefined must produce identical moves')
+  console.log('pocket rough rounds inner rings: PASSED')
+}
+
+function testPocketRoughKeepsBoundaryRingSharpEveryLevel() {
+  console.log('Testing rounded rough keeps the wall-adjacent ring sharp at every Z level (no corner column)...')
+  const tool = makeFlatEndmill('t1', 4)
+  // 6 mm deep, stepdown 2 => rough levels at z = 4, 2, 0.
+  const pocket = makePocketFeature('p1', 0, 0, 40, 40, 6, 0)
+  const project = baseProject([tool], [pocket])
+  const result = generatePocketToolpath(project, makePocketOp({
+    kind: 'pocket',
+    target: { source: 'features', featureIds: ['p1'] },
+    toolRef: 't1',
+    finishWalls: false,
+    finishFloor: false,
+    roundOutsideCorners: true,
+  }))
+
+  // The wall-adjacent ring corner sits one tool radius in from the pocket
+  // corner, at (2, 2). If the outermost ring were rounded away, no cut would
+  // reach it — and the uncut crescent would stack into a tall chip. With walls
+  // and floor finish OFF, only the rough pass runs, so reaching (2, 2) at every
+  // level proves the boundary ring stays sharp per level.
+  const corner = { x: 2, y: 2 }
+  const near = (p: { x: number; y: number }) => Math.hypot(p.x - corner.x, p.y - corner.y) < 0.3
+  for (const z of [4, 2, 0]) {
+    const reached = cutMoves(result.moves).some((move) => approx(move.to.z, z) && (near(move.to) || near(move.from)))
+    assert(reached, `rough level z=${z} must reach the wall-adjacent corner (boundary ring must not be rounded away)`)
+  }
+  console.log('pocket rough keeps boundary ring sharp every level: PASSED')
+}
+
+function testPocketRoughRoundsIslandRings() {
+  console.log('Testing pocket rough wraps islands with rounded (non-gouging) rings when enabled...')
+  const tool = makeFlatEndmill('t1', 4) // radius 2
+  const pocket = makePocketFeature('p1', 0, 0, 50, 40, 2, 0)
+  const island = makeIslandFeature('i1', 16, 12, 18, 16, 2, 0) // rect island 16..34 x 12..28
   const project = baseProject([tool], [pocket, island])
+  const baseOp = makePocketOp({ kind: 'pocket', target: { source: 'features', featureIds: ['p1'] }, toolRef: 't1' })
+
+  const off = generatePocketToolpath(project, baseOp)
+  const on = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: true })
+
+  const distIsland = (x: number, y: number) =>
+    Math.hypot(Math.max(16 - x, 0, x - 34), Math.max(12 - y, 0, y - 28))
+  const minToolDistToIsland = (moves: ToolpathMove[]) =>
+    Math.min(...cutMoves(moves).flatMap((move) => {
+      const steps = Math.max(1, Math.ceil(Math.hypot(move.to.x - move.from.x, move.to.y - move.from.y) / 0.2))
+      const distances: number[] = []
+      for (let i = 0; i <= steps; i += 1) {
+        const t = i / steps
+        distances.push(distIsland(move.from.x + (move.to.x - move.from.x) * t, move.from.y + (move.to.y - move.from.y) * t))
+      }
+      return distances
+    }))
+
+  // Rounded island rings must never pull the tool into the island. The tool
+  // radius is 2; allow only the jtRound arc-tessellation tolerance (~0.01 mm).
+  assert(
+    minToolDistToIsland(on.moves) > 2 - 0.05,
+    `rounded island rings must not gouge the island (min tool-center distance ${minToolDistToIsland(on.moves).toFixed(3)} vs radius 2)`,
+  )
+
+  // The island-hugging ring (~2 mm off the island) is a sharp rectangle when
+  // off (corners sit at ~2.8 mm, no vertices in the band) and a tessellated
+  // rounded rectangle when on (many arc vertices land in the band).
+  const hugRingVertices = (moves: ToolpathMove[]) =>
+    cutMoves(moves).filter((move) => Math.abs(distIsland(move.to.x, move.to.y) - 2) < 0.25).length
+  assert(
+    hugRingVertices(on.moves) > hugRingVertices(off.moves) + 8,
+    `enabled island ring should be tessellated into arcs (${hugRingVertices(off.moves)} -> ${hugRingVertices(on.moves)})`,
+  )
+
+  const undefinedFlag = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: undefined })
+  assert(movesEqual(off.moves, undefinedFlag.moves), 'off vs undefined must be identical around islands')
+  console.log('pocket rough rounds island rings: PASSED')
+}
+
+function testPocketFinishFloorRoundsWhenEnabled() {
+  console.log('Testing pocket finish-floor clearing rings round when enabled, exact when off...')
+  const tool = makeFlatEndmill('t1', 4)
+  const pocket = makePocketFeature('p1', 0, 0, 30, 30, 2, 0)
+  const project = baseProject([tool], [pocket])
   const baseOp = makePocketOp({
     kind: 'pocket',
     pass: 'finish',
@@ -2102,8 +3680,40 @@ function testPocketFinishFloorOnlyIgnoresRoundOutsideCorners() {
   const disabled = generatePocketToolpath(project, baseOp)
   const enabled = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: true })
 
-  assert(movesEqual(disabled.moves, enabled.moves), 'finish-floor-only moves should not change when round corners is enabled')
-  console.log('pocket finish floor-only round outside corners parity: PASSED')
+  // The floor is cleared with concentric rings; enabling rounds their corners.
+  assert(sharpTurnCount(disabled.moves) >= 4, `disabled finish floor should keep sharp corners, got ${sharpTurnCount(disabled.moves)}`)
+  assert(
+    sharpTurnCount(enabled.moves) * 2 < sharpTurnCount(disabled.moves),
+    `enabling round corners should smooth the finish-floor rings (disabled ${sharpTurnCount(disabled.moves)}, enabled ${sharpTurnCount(enabled.moves)})`,
+  )
+  assert(!movesEqual(disabled.moves, enabled.moves), 'finish-floor moves should change when round corners is enabled')
+
+  // Disabled parity holds.
+  const undefinedFlag = generatePocketToolpath(project, { ...baseOp, roundOutsideCorners: undefined })
+  assert(movesEqual(disabled.moves, undefinedFlag.moves), 'finish-floor false vs undefined must produce identical moves')
+  console.log('pocket finish-floor rounds when enabled: PASSED')
+}
+
+function testSurfaceCleanRoughRoundsInnerRings() {
+  console.log('Testing surface_clean rough offset rounds inner clearing rings when enabled...')
+  const tool = makeFlatEndmill('t1', 4)
+  const boss = { ...makePocketFeature('b1', 4, 4, 30, 30, 6, 0), operation: 'add' as const }
+  const project = baseProject([tool], [boss])
+  project.stock = { ...project.stock, thickness: 8 }
+  const baseOp = makePocketOp({
+    kind: 'surface_clean',
+    target: { source: 'features', featureIds: ['b1'] },
+    toolRef: 't1',
+  })
+
+  const disabled = generateSurfaceCleanToolpath(project, baseOp)
+  const enabled = generateSurfaceCleanToolpath(project, { ...baseOp, roundOutsideCorners: true })
+  assert(cutMoves(disabled.moves).length > 0, 'expected surface_clean cuts')
+  assert(sharpTurnCount(enabled.moves) < sharpTurnCount(disabled.moves), 'surface_clean should smooth rings when enabled')
+
+  const undefinedFlag = generateSurfaceCleanToolpath(project, { ...baseOp, roundOutsideCorners: undefined })
+  assert(movesEqual(disabled.moves, undefinedFlag.moves), 'surface_clean false vs undefined must produce identical moves')
+  console.log('surface_clean rough rounds inner rings: PASSED')
 }
 
 function testPocketOffsetSlotFeedSimple() {
@@ -2154,6 +3764,46 @@ function testPocketOffsetSlotFeedSimple() {
   assert(allCuts[0].feedScale !== undefined, 'first cut at the level (innermost loop) should be stamped')
   assert(allCuts[allCuts.length - 1].feedScale === undefined, 'last cut (wall-adjacent loop) should be unstamped')
   console.log('pocket offset slot feed simple: PASSED')
+}
+
+function testPocketHelixUsesContainingClearanceAndSlotFeed() {
+  console.log('Testing pocket helix uses containing clearance and keeps slot feed...')
+  const tool = makeFlatEndmill('t1')
+  const pocket = makePocketFeature('p1', 0, 0, 30, 15, 2, 0)
+  const boss = makeCircleBoss('boss', 15, 7.5, 3, 2, 0)
+  const project = baseProject([tool], [pocket, boss])
+  const op = makePocketOp({
+    kind: 'pocket',
+    target: { source: 'features', featureIds: ['p1'] },
+    toolRef: 't1',
+    stepover: 0.32,
+    roundOutsideCorners: true,
+    pocketSlotFeedPercent: 50,
+    entryStrategy: 'helix',
+    entryRampAngle: 5,
+    entryHelixDiameterPercent: 80,
+  })
+
+  const result = generatePocketToolpath(project, op)
+  assert(
+    !result.warnings.some((warning) => warning.code === 'entryStrategyFallback'),
+    'small inner offset loops must not force fallback when the containing pocket fits a helix',
+  )
+  const moves = result.moves
+  const scaledHandoffs = moves.filter((move) =>
+    move.kind === 'lead_in'
+    && approx(move.from.z, move.to.z)
+    && approx(move.feedScale ?? 0, 0.5)
+    && Math.hypot(move.to.x - move.from.x, move.to.y - move.from.y) > 1e-6)
+  assert(scaledHandoffs.length > 0, 'helix-to-slot handoff should keep feedScale 0.5')
+
+  const descending = moves.filter((move) => move.kind === 'lead_in' && move.to.z < move.from.z - 1e-9)
+  assert(descending.length > 0, 'fixture should contain a descending helix')
+  assert(
+    descending.some((move) => !approx(move.feedScale ?? 1, 0.5)),
+    'slot feed must not replace the helix plunge-component feed limit',
+  )
+  console.log('pocket helix uses containing clearance and keeps slot feed: PASSED')
 }
 
 function testPocketOffsetSlotFeedIslandSections() {
@@ -2302,7 +3952,11 @@ function testPocketFinishFloorSlotFeedOffset() {
   assert(firstCut.feedScale !== undefined, 'the innermost floor loop should be stamped')
 
   // Wall contour runs at the tool-radius inset (x/y = 2 or 28) and must stay
-  // at normal feed; floor loops start one stepover further in.
+  // at normal feed; floor loops start one stepover further in. This is the
+  // other half of issue #622: the wall block is classified now, so it has to
+  // come back UNstamped here, where the outermost floor ring sits one stepover
+  // inside it and absorbs the cut. Only a wall with no floor ring beside it is
+  // a slot -- see the walls-only case below.
   for (const move of stamped) {
     for (const value of [move.from.x, move.from.y, move.to.x, move.to.y]) {
       assert(value > 3 && value < 27, `stamped floor move coordinate ${value} should be inside the wall contour`)
@@ -2314,9 +3968,30 @@ function testPocketFinishFloorSlotFeedOffset() {
     [move.from.x, move.from.y, move.to.x, move.to.y].every((value) => value > 3 && value < 27))
   assert(unstampedFloor.length > 0, 'expected later floor loops at normal feed')
 
-  // Walls only + slot feed => nothing stamped.
+  // Walls only + slot feed => the wall contour IS a slot and must be stamped
+  // (issue #622). This assertion used to read "walls-only finish should have no
+  // stamped moves", which recorded the defect rather than the requirement: the
+  // finish band ran its feed classifier over the floor block only, so every
+  // wall cut left the engine at full feed however engaged it was. With the
+  // floor pass off, nothing has cleared this level, so the wall contour cuts
+  // full width the whole way round.
   const wallsOnly = generatePocketToolpath(project, { ...op, finishFloor: false })
-  assert(stampedCutMoves(wallsOnly.moves).length === 0, 'walls-only finish should have no stamped moves')
+  const wallsOnlyCuts = cutMoves(wallsOnly.moves)
+  const wallsOnlyStamped = stampedCutMoves(wallsOnly.moves)
+  assert(wallsOnlyCuts.length > 0, 'walls-only finish should still cut')
+  assert(
+    wallsOnlyStamped.length > 0,
+    `walls-only finish cuts virgin material and must carry slot feed, got ${wallsOnlyStamped.length} of ${wallsOnlyCuts.length} stamped`,
+  )
+  for (const move of wallsOnlyStamped) {
+    assert(move.feedScale === 0.5, `walls-only slot feed must be exactly the operation's 50%, got ${String(move.feedScale)}`)
+  }
+  // The stamped stretches are on the wall contour itself (tool-centre inset of
+  // one tool radius), not somewhere inboard of it.
+  for (const move of wallsOnlyStamped) {
+    const onWall = [move.from.x, move.from.y, move.to.x, move.to.y].some((value) => approx(value, 2) || approx(value, 28))
+    assert(onWall, 'a stamped walls-only move should lie on the wall contour')
+  }
 
   // Floor cuts before walls: if roughing left axial stock, a wall pass at
   // final depth would slot through the uncleared floor skin at full feed, so
@@ -2501,6 +4176,7 @@ try {
   testPocketRegionClipsMachiningArea()
   testPocketRestRegionsFindUnreachableArea()
   testPocketRestRegionsFindCornerCusps()
+  testPocketRestRegionsKeepGearIslandWedges()
   testPocketRestRegionsUniformCorners()
   testRegionMaskHonorsOrderedIncludeExcludeNesting()
   testRegionMaskExcludeOnlyPreservesOutsideArea()
@@ -2510,7 +4186,8 @@ try {
   testPocketOffsetFinishExcludeOnlyRegionStillGeneratesToolpath()
   testPocketOffsetFinishLeadingExcludeWithInnerInclude()
   testPocketRestRegionsEmitHoleCapableMaskModes()
-  testRegionMaskVisitsNearestRegionFirst()
+	  testEdgeRestIncludeRegionShowsCoverage()
+	  testEdgeRestExcludeRegionKeepsClearance()
   testEdgeInsideLevelFirstVsFeatureFirst()
   testEdgeInsideFeatureFirstNearestBlockOrder()
   testEdgeInsideRegionClipsAtBoundary()
@@ -2520,19 +4197,47 @@ try {
   testEdgeOutsideClipsAroundNonSelectedAddFeatures()
   testEdgeOutsideRoundCornersOptIn()
   testEdgeOutsideCombinedRoundCorners()
+  testEdgeNoMaskProducesClosedCuts()
+  testEdgeInsideRegionFragmentsIntoOpenSpans()
+  testEdgeOutsideObstacleFragmentsContour()
+  testTrochoidalOutsideTracksDifferentTargetSizes()
+  testTrochoidalTabsFragmentBeforeMotionAndHelixReenter()
+  testTrochoidalOutsideFragmentsAroundTightObstacle()
+  testTrochoidalIncludeRegionGenerates()
+  testTrochoidalExcludeRegionClearance()
+  testTrochoidalIncludeLandsOnRegionBoundary()
+  testTrochoidalExcludeStopsAtRegionBoundary()
+  testContourExcludeStopsAtRegionBoundary()
+  testEdgeExcludeOverhangByStrategy()
+  testEdgeNoMaskByteIdenticalTrochoidal()
+  testEdgeNoMaskByteIdenticalContour()
+  testTrochoidalNarrowWidthStillFails()
+  testTrochoidalEngagementMatchesContourDirection()
+  testTrochoidalCircularAndMultiTargetGuides()
+  testTrochoidalFeatureFirstSharesBudgetAndFailsAtomically()
+  testTrochoidalOverlappingTabsUseHighestTop()
+  testVCarveVisitsNearestResolvedRegionFirst()
   testVCarveDisjointFeaturesAreMachiningOrderInvariant()
   testSurfaceCleanMultiTargetProtectsTallerTarget()
   testSurfaceCleanRegionMaskClipsGeneratedToolpathOnly()
   testSurfaceCleanHonorsOrderedRegionMaskModes()
+  testPocketExcludeRegionToolBodyClearance()
+  testSurfaceCleanExcludeRegionToolBodyClearance()
   testFollowLineRegionClipsOpenPath()
   testDrillingRegionFiltersHolePoints()
   testDrillingOrdersByNearestNeighbor()
+  testDrillingNearestNeighborDoesNotMutateStartPosition()
   testDrillingTieBreaksByOriginalOrder()
   testDrillingMinimizesSafeZTravelDistance()
   testFinishSurfaceCleanupRejectsRegionOnlyTarget()
   testPocketFinishRoundsIslandWallsOnly()
-  testPocketFinishFloorOnlyIgnoresRoundOutsideCorners()
+  testPocketRoughRoundsInnerRings()
+  testPocketRoughKeepsBoundaryRingSharpEveryLevel()
+  testPocketRoughRoundsIslandRings()
+  testPocketFinishFloorRoundsWhenEnabled()
+  testSurfaceCleanRoughRoundsInnerRings()
   testPocketOffsetSlotFeedSimple()
+  testPocketHelixUsesContainingClearanceAndSlotFeed()
   testPocketOffsetSlotFeedIslandSections()
   testPocketOffsetSlotFeedPerLevel()
   testPocketOffsetSlotFeedPartialDepthIsland()

@@ -20,8 +20,10 @@
  * Run with: npx tsx src/engine/designPrint/designPrint.test.ts
  */
 
-import { newProject, rectProfile, circleProfile } from '../../types/project'
+import { newProject, rectProfile, circleProfile, roundStock } from '../../types/project'
 import type { DimensionAnnotation, Project, SketchFeature } from '../../types/project'
+import { resetI18nStoreForTests, setActiveLocale, translate } from '../../i18n/store'
+import { replaceProjectFeatures } from '../../test/projectFixtures'
 import {
   FOOTER_HEIGHT_MM,
   computeDesignPrintLayout,
@@ -73,6 +75,10 @@ function makeFeature(id: string, overrides: Partial<SketchFeature> = {}): Sketch
     locked: false,
     ...overrides,
   }
+}
+
+function appendFeature(project: Project, feature: SketchFeature): void {
+  replaceProjectFeatures(project, [...project.features, feature])
 }
 
 type TestOptionOverrides = Omit<Partial<DesignPrintOptions>, 'content'> & {
@@ -267,7 +273,7 @@ function makeOptions(project: Project, overrides: TestOptionOverrides = {}): Des
 
 {
   const project = newProject('Bounds', 'mm')
-  project.features.push(makeFeature('f1', {
+  appendFeature(project, makeFeature('f1', {
     sketch: {
       profile: rectProfile(-20, -10, 30, 20),
       origin: { x: 0, y: 0 },
@@ -332,8 +338,8 @@ function makeOptions(project: Project, overrides: TestOptionOverrides = {}): Des
 
 function buildTestSvg(mutate?: (project: Project) => void, optionOverrides: TestOptionOverrides = {}) {
   const project = newProject('SvgTest', 'mm')
-  project.features.push(makeFeature('visible-rect'))
-  project.features.push(makeFeature('hidden-circle', {
+  appendFeature(project, makeFeature('visible-rect'))
+  appendFeature(project, makeFeature('hidden-circle', {
     kind: 'circle',
     visible: false,
     sketch: {
@@ -419,7 +425,7 @@ function buildTestSvg(mutate?: (project: Project) => void, optionOverrides: Test
 {
   // Construction geometry prints as dashed, unfilled reference marks.
   const { svg } = buildTestSvg((project) => {
-    project.features.push(makeFeature('construction-line', {
+    appendFeature(project, makeFeature('construction-line', {
       operation: 'construction',
       sketch: {
         profile: { start: { x: 0, y: 40 }, segments: [{ type: 'line', to: { x: 100, y: 40 } }], closed: false },
@@ -438,7 +444,7 @@ function buildTestSvg(mutate?: (project: Project) => void, optionOverrides: Test
 
   // Hidden construction geometry stays out of the printout.
   const hidden = buildTestSvg((project) => {
-    project.features.push(makeFeature('construction-hidden', { operation: 'construction', visible: false }))
+    appendFeature(project, makeFeature('construction-hidden', { operation: 'construction', visible: false }))
   })
   assert(count(hidden.svg, 'data-op="construction"') === 0, 'hidden construction geometry is omitted')
 }
@@ -468,6 +474,21 @@ function buildTestSvg(mutate?: (project: Project) => void, optionOverrides: Test
   assert(!svg.includes('A <b>'), 'raw markup never lands in the svg')
 }
 
+{
+  // The print footer is a generated document surface, so its labels use the
+  // active non-React i18n catalog while the unit symbol remains stable.
+  setActiveLocale('zh-CN')
+  try {
+    const { svg, layout, options } = buildTestSvg()
+    assert(svg.includes(translate('print.footer.units', { units: 'mm' })), 'footer localizes its units label')
+    assert(svg.includes(translate('print.footer.scale', { scale: translate('print.scale.fit', { ratio: formatScaleRatio(layout.scaleRatio) }) })), 'footer localizes its scale label')
+    const orientationKey = options.orientation === 'landscape' ? 'print.orientation.landscape' : 'print.orientation.portrait'
+    assert(svg.includes(translate(orientationKey)), 'footer localizes its orientation')
+  } finally {
+    resetI18nStoreForTests()
+  }
+}
+
 // ── Geometry-only SVG export (issue #257) ────────────────────
 
 // Mirrors buildDesignPrintSvg's fmt() so expected attribute strings match.
@@ -486,8 +507,8 @@ function buildTestExportSvg(
   overrides: ExportOptionOverrides = {},
 ) {
   const project = newProject('SvgExportTest', units)
-  project.features.push(makeFeature('visible-rect'))
-  project.features.push(makeFeature('hidden-circle', {
+  appendFeature(project, makeFeature('visible-rect'))
+  appendFeature(project, makeFeature('hidden-circle', {
     kind: 'circle',
     visible: false,
     sketch: {
@@ -561,7 +582,7 @@ function buildTestExportSvg(
 {
   // Construction geometry: dashed, unfilled; hidden construction omitted.
   const { svg } = buildTestExportSvg('mm', (project) => {
-    project.features.push(makeFeature('construction-line', {
+    appendFeature(project, makeFeature('construction-line', {
       operation: 'construction',
       sketch: {
         profile: { start: { x: 0, y: 40 }, segments: [{ type: 'line', to: { x: 100, y: 40 } }], closed: false },
@@ -571,7 +592,7 @@ function buildTestExportSvg(
         constraints: [],
       },
     }))
-    project.features.push(makeFeature('construction-hidden', { operation: 'construction', visible: false }))
+    appendFeature(project, makeFeature('construction-hidden', { operation: 'construction', visible: false }))
   })
   assert(count(svg, 'data-op="construction"') === 1, 'hidden construction geometry is omitted')
   const constructionLine = svg.split('\n').find((line) => line.includes('data-op="construction"'))
@@ -669,6 +690,48 @@ function buildTestExportSvg(
   // The print SVG keeps crisp native <text>; only the geometry export skeletonizes.
   const print = buildTestSvg()
   assert(print.svg.includes('<text'), 'print SVG still uses native <text>')
+}
+
+// ── Around features are left out of the flat outputs (#395) ──
+
+{
+  // A round bar with one Top feature and one Around feature: Print and the
+  // design SVG export draw the Top one only. An Around feature's coordinates
+  // are the unrolled sheet's — here far outside the bar — so they must not
+  // reach the drawing or widen the bounds the page is scaled to.
+  const aroundFeature = makeFeature('around-rect', {
+    authoringFace: 'around',
+    sketch: {
+      profile: rectProfile(200, 5, 20, 8),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+  })
+  const flatProfile = rectProfile(10, 10, 30, 20)
+  const onBar = (project: Project) => {
+    project.stock = roundStock(40, 120, 'x')
+    project.origin.visible = false
+    appendFeature(project, aroundFeature)
+  }
+
+  const print = buildTestSvg(onBar)
+  assert(count(print.svg, 'class="pc-feature"') === 1, 'Print draws the flat feature only')
+  assert(print.svg.includes(profileToPathD(flatProfile)), 'the Top feature prints')
+  assert(!print.svg.includes(profileToPathD(aroundFeature.sketch.profile)), 'the Around feature does not print')
+  assertClose(print.layout.bounds.maxX, 120, 'the printed bounds stop at the bar, not the sheet')
+
+  const design = buildTestExportSvg('mm', onBar)
+  assert(count(design.svg, 'class="pc-feature"') === 1, 'the design export draws the flat feature only')
+  assert(design.svg.includes('<g id="feature-visible-rect"'), 'the flat feature keeps its exported group')
+  assert(!design.svg.includes('feature-around-rect'), 'the Around feature is left out of the export')
+  assertClose(design.bounds.maxX, 120, 'the exported bounds stop at the bar too')
+
+  // Feature labels follow the same list.
+  const labelled = buildTestExportSvg('mm', onBar, { content: { featureLabels: true } })
+  assert(labelled.svg.includes('class="pc-feature-labels"'), 'flat feature labels still export')
+  assert(!labelled.svg.includes('around-rect'), 'the Around feature is named nowhere in the export')
 }
 
 // ── Path data ────────────────────────────────────────────────

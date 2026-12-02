@@ -14,14 +14,29 @@
  * limitations under the License.
  */
 
-import { useRef, useState } from 'react'
-import type { DragEvent, MouseEvent as ReactMouseEvent } from 'react'
-import type { FeatureOperation, RegionMaskMode } from '../../types/project'
+import { ChuckRangeWarning } from './ChuckProperties'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { DragEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
+import type { CannedShapeData, FeatureOperation, RegionMaskMode, SetupFace } from '../../types/project'
 import { useProjectStore } from '../../store/projectStore'
 import { getDefinitionId, getInstanceIdsForDefinition } from '../../store/helpers/featureDefinitions'
-import { isConstruction, isMachinable, isRegion, sectionForOperation } from '../../store/helpers/featureRoles'
+import { canChooseSubtract, isConstruction, isMachinable, isRegion, isSolid, sectionForOperation } from '../../store/helpers/featureRoles'
+import { barSeedsModel } from '../../store/helpers/projectType'
 import { Icon } from '../Icon'
 import { isTabletMode, useShellMode } from '../layout/useShellMode'
+import { resolveFeatureInstance, resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
+import { useI18n } from '../../i18n/i18nContext'
+import { activeFace, aroundUnavailableReason, isBarModelFeature, isFaceEditInProgress, isGhostFeature, isModelFeature, isThroughFeature, projectUsesBothFaces } from '../../store/helpers/activeFace'
+import { switchWorkspaceFace } from '../../store/workspaceFace'
+import { FaceChip } from './FaceChip'
+import { referencePickIntent } from '../canvas/referencePickIntent'
+import { featureUncutWarnings } from '../cam/uncutWork'
+import { rotaryPatternSurfaceWarnings } from '../../store/helpers/rotarySurface'
+import { aroundSurfaceStarts } from '../../store/helpers/turnedSheet'
+import { aroundSurfaceStartText } from './aroundSurfaceStartText'
+import { UncutWorkBadge } from '../common/UncutWorkBadge'
+import { NoEffectBadge } from '../common/NoEffectBadge'
+import { useFeatureEffectWarnings } from '../../app/featureEffect/useFeatureEffectWarnings'
 
 interface FeatureTreeProps {
   onFeatureContextMenu?: (featureId: string, x: number, y: number) => void
@@ -72,9 +87,42 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
     selectFeature,
     selectTab,
     selectClamp,
+    selectAllTabs,
+    selectAllClamps,
     selectStock,
     hoverFeature,
   } = useProjectStore()
+  const features = useMemo(() => resolvedProjectFeatures(project), [project])
+  // Kept work the current stock (or an operation that reaches the centreline)
+  // cannot cut, derived once per project rather than per row (issue #1112 K).
+  const uncutWarnings = useMemo(() => featureUncutWarnings(project, features), [project, features])
+  // Features erased by later opposite features (issue #1112 N). Analysed off
+  // the main thread after edits settle; this is the latest snapshot, never a
+  // stale answer for an earlier edit.
+  const noEffectWarnings = useFeatureEffectWarnings(project, features)
+  // A Thread/Flutes band over a model or across a diameter change warns on its
+  // own row (issue #1112 H, decision 10); the dialog shows the same rule.
+  const rotaryWarnings = useMemo(
+    () => rotaryPatternSurfaceWarnings(project, features.map((feature) => feature.id)),
+    [project, features],
+  )
+  // An Around shape that starts above the Turn it sits on, or across a Turn's
+  // diameter change (#1131); the marker is a status, like the no-effect one.
+  const surfaceStarts = useMemo(() => aroundSurfaceStarts(project), [project])
+  const { t } = useI18n()
+  // A canned Turn or Polygon belongs to the bar, not to a face (issue #1112
+  // rt3-a, item 27). Its row lives in the Around section only, so that section
+  // has to exist wherever the model does — its own presence is enough, even on
+  // Top with no other Around work and no Around setup of its own yet.
+  const barModels = features.filter((feature) => isMachinable(feature) && isBarModelFeature(project, feature))
+  // Face layers, ghost rows and face chips exist only once the project uses
+  // both faces; a Top-only project renders the tree it always did (#945). A bar
+  // model is one more reason to show them: its row is in the Around layer.
+  const bothFaces = projectUsesBothFaces(project) || barModels.length > 0
+  const workspaceFace = activeFace(project)
+  // A face section heading switches face exactly as the header control does,
+  // and refuses the same way: an edit in progress belongs to its own face.
+  const faceEditInProgress = useProjectStore(isFaceEditInProgress)
 
   const shellMode = useShellMode()
   const tabletShell = isTabletMode(shellMode)
@@ -86,17 +134,81 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
   const [tabsCollapsed, setTabsCollapsed] = useState(false)
   const [clampsCollapsed, setClampsCollapsed] = useState(false)
   const dragOverTarget = useRef<{ kind: 'features' | 'folder' | 'feature'; id?: string } | null>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const pendingScrollFeatureId = useRef<string | null>(null)
 
-  function handleFeatureDragStart(id: string) {
+  // #276: selection can originate outside the tree (sketch canvas click, sketch-edit
+  // entry) — bring the primary selected row into view. Keyed on selectedNode's object
+  // identity, not the feature id: every selection action builds a fresh selectedNode
+  // (hover does not), so re-selecting the same feature — or another member of a
+  // grouped folder, which keeps the same primary id — still scrolls. block:'nearest'
+  // keeps clicks on an already-visible row from scrolling. If the row is hidden
+  // inside a collapsed folder or section, expand it (revealFeatureFolder skips undo
+  // history) and let the follow-up effect below scroll once the row is rendered.
+  const selectedNode = selection.selectedNode
+  useEffect(() => {
+    pendingScrollFeatureId.current = null
+    if (selectedNode?.type !== 'feature') return
+    const row = panelRef.current?.querySelector(`[data-feature-id="${CSS.escape(selectedNode.featureId)}"]`)
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      return
+    }
+    const { project: currentProject, revealFeatureFolder } = useProjectStore.getState()
+    const feature = resolveFeatureInstance(currentProject, selectedNode.featureId)
+    if (!feature) return
+    pendingScrollFeatureId.current = feature.id
+    const section = sectionForOperation(feature.operation)
+    // Intentional setState-in-effect: the effect reacts to an external event
+    // (store selection change) and must expand the hidden row's section before
+    // the deferred scroll below can find it. Fires only on the collapsed path.
+    if (section === 'regions') {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setRegionsCollapsed(false)
+    } else if (section === 'construction') {
+      setConstructionCollapsed(false)
+    } else {
+      setFeaturesCollapsed(false)
+    }
+    if (feature.folderId) {
+      revealFeatureFolder(feature.folderId)
+    }
+  }, [selectedNode])
+
+  // Deferred half of the reveal-then-scroll: runs after every commit and scrolls
+  // once the newly expanded row is actually in the DOM.
+  useEffect(() => {
+    const id = pendingScrollFeatureId.current
+    if (!id) return
+    const row = panelRef.current?.querySelector(`[data-feature-id="${CSS.escape(id)}"]`)
+    if (!row) return
+    pendingScrollFeatureId.current = null
+    row.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+
+  // WebKitGTK (the Linux desktop webview) will not complete an HTML5 drag whose
+  // data store is empty: `dragstart` and `dragover` fire, but `drop` never
+  // does, so tree rows dragged in the desktop build reordered nothing (#1178).
+  // Storing the row id keeps the drag non-empty; the local drag state below
+  // still decides what the drop means.
+  function beginReorderDrag(event: DragEvent, id: string) {
+    event.dataTransfer.setData('text/plain', id)
+    event.dataTransfer.effectAllowed = 'move'
+  }
+
+  function handleFeatureDragStart(event: DragEvent, id: string) {
+    beginReorderDrag(event, id)
     setDragItem({ kind: 'feature', id })
   }
 
-  function handleFolderDragStart(id: string) {
+  function handleFolderDragStart(event: DragEvent, id: string) {
+    beginReorderDrag(event, id)
     setDragItem({ kind: 'folder', id })
   }
 
   function handleDragOver(event: DragEvent, target: { kind: 'features' | 'folder' | 'feature'; id?: string }) {
     event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
     dragOverTarget.current = target
   }
 
@@ -112,7 +224,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
     // P2-1: skip move when dragging a feature out of its grouped folder (store would reject it).
     // Reordering within the same grouped folder stays allowed.
     if (dragItem.kind === 'feature') {
-      const sourceFeature = project.features.find((f) => f.id === dragItem.id)
+      const sourceFeature = features.find((f) => f.id === dragItem.id)
       const sourceFolder = sourceFeature?.folderId
         ? project.featureFolders.find((f) => f.id === sourceFeature.folderId)
         : null
@@ -123,7 +235,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
         } else if (target.kind === 'folder') {
           targetFolder = target.id ?? null
         } else if (target.kind === 'feature' && target.id) {
-          const targetFeature = project.features.find((f) => f.id === target.id)
+          const targetFeature = features.find((f) => f.id === target.id)
           targetFolder = targetFeature?.folderId ?? null
         }
         if (targetFolder !== sourceFeature.folderId) {
@@ -140,7 +252,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       } else if (target.kind === 'folder' && target.id) {
         moveFeatureTreeFeature(dragItem.id, target.id)
       } else if (target.kind === 'feature' && target.id && target.id !== dragItem.id) {
-        const targetFeature = project.features.find((feature) => feature.id === target.id)
+        const targetFeature = features.find((feature) => feature.id === target.id)
         if (targetFeature) {
           moveFeatureTreeFeature(dragItem.id, targetFeature.folderId ?? null, targetFeature.id)
         }
@@ -149,7 +261,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       const draggedEntry: { type: 'folder'; folderId: string } = { type: 'folder', folderId: dragItem.id }
       const rootEntries = project.featureTree.filter((entry) => (
         entry.type === 'folder' ||
-        (entry.type === 'feature' && project.features.some((feature) => feature.id === entry.featureId && feature.folderId === null))
+        (entry.type === 'feature' && features.some((feature) => feature.id === entry.featureId && feature.folderId === null))
       ))
       const filteredEntries = rootEntries.filter((entry) => !(entry.type === 'folder' && entry.folderId === dragItem.id))
       let insertIndex = filteredEntries.length
@@ -157,7 +269,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       if (target.kind === 'folder' && target.id && target.id !== dragItem.id) {
         insertIndex = filteredEntries.findIndex((entry) => entry.type === 'folder' && entry.folderId === target.id)
       } else if (target.kind === 'feature' && target.id) {
-        const targetFeature = project.features.find((feature) => feature.id === target.id)
+        const targetFeature = features.find((feature) => feature.id === target.id)
         if (targetFeature?.folderId === null) {
           insertIndex = filteredEntries.findIndex((entry) => entry.type === 'feature' && entry.featureId === target.id)
         }
@@ -177,7 +289,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
   }
 
   function handleMoveFeature(featureId: string, direction: -1 | 1) {
-    const feature = project.features.find((f) => f.id === featureId)
+    const feature = features.find((f) => f.id === featureId)
     if (!feature) return
 
     if (feature.folderId === null) {
@@ -187,7 +299,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           const folder = project.featureFolders.find((f) => f.id === entry.folderId)
           return (folder?.section ?? 'features') === featureSection
         }
-        const f = project.features.find((item) => item.id === entry.featureId)
+        const f = features.find((item) => item.id === entry.featureId)
         return sectionForOperation(f?.operation) === featureSection
       })
       const entryIndex = sectionEntries.findIndex((e) => e.type === 'feature' && e.featureId === featureId)
@@ -201,7 +313,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       ;[fullTree[aIdx], fullTree[bIdx]] = [fullTree[bIdx], fullTree[aIdx]]
       reorderFeatureTreeEntries(fullTree)
     } else {
-      const siblings = project.features.filter((f) =>
+      const siblings = features.filter((f) =>
         f.folderId === feature.folderId && sectionForOperation(f.operation) === sectionForOperation(feature.operation)
       )
       const sibIndex = siblings.findIndex((f) => f.id === featureId)
@@ -229,7 +341,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
         const f = project.featureFolders.find((item) => item.id === entry.folderId)
         return (f?.section ?? 'features') === section
       }
-      const f = project.features.find((item) => item.id === entry.featureId)
+      const f = features.find((item) => item.id === entry.featureId)
       return sectionForOperation(f?.operation) === section
     })
     const entryIndex = sectionEntries.findIndex((e) => e.type === 'folder' && e.folderId === folderId)
@@ -244,26 +356,41 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
     reorderFeatureTreeEntries(fullTree)
   }
 
-  // Warn if first 2.5D feature is not 'add' — imported STL models may be first.
-  // since the store enforces it, but a loaded file could be malformed.
-  const machiningFeatures = project.features.filter(isMachinable)
-  const regionFeatures = project.features.filter(isRegion)
-  const constructionFeatures = project.features.filter(isConstruction)
+  // Warn if first solid feature is not 'add' — imported STL models may be first.
+  // Line features are path geometry and never the base solid, so a Lines-only
+  // project is valid with no warning. The store enforces this, but a loaded file
+  // could be malformed.
+  const machiningFeatures = features.filter(isMachinable)
+  // Around's layer appears when the project has Around content — a bar model
+  // counts — or the workspace is on it. A flat-only project keeps exactly the
+  // two layers it has today (issue #395).
+  const faceLayers: readonly SetupFace[] = workspaceFace === 'around'
+    || barModels.length > 0
+    || machiningFeatures.some((feature) => feature.authoringFace === 'around')
+    ? ['top', 'bottom', 'around']
+    : ['top', 'bottom']
+  const solidFeatures = features.filter(isSolid)
+  const regionFeatures = features.filter(isRegion)
+  const constructionFeatures = features.filter(isConstruction)
   const featureFolders = project.featureFolders.filter((folder) => (folder.section ?? 'features') === 'features')
   const regionFolders = project.featureFolders.filter((folder) => (folder.section ?? 'features') === 'regions')
   const constructionFolders = project.featureFolders.filter((folder) => (folder.section ?? 'features') === 'construction')
-  const firstMachiningFeature = machiningFeatures[0] ?? null
+  const firstSolidFeature = solidFeatures[0] ?? null
+  // A rotary project's bar is already the material (#1054), so a leading
+  // Subtract is valid there; a block project keeps the base-add rule.
+  const barIsMaterial = barSeedsModel(project)
   const firstFeatureInvalid =
-    !!firstMachiningFeature
-    && firstMachiningFeature.operation !== 'add'
-    && !(firstMachiningFeature.kind === 'stl' && firstMachiningFeature.operation === 'model')
+    !!firstSolidFeature
+    && !barIsMaterial
+    && firstSolidFeature.operation !== 'add'
+    && !(firstSolidFeature.kind === 'stl' && firstSolidFeature.operation === 'model')
 
   const rootEntries = project.featureTree.filter((entry) => {
     if (entry.type === 'folder') {
       const folder = project.featureFolders.find((item) => item.id === entry.folderId)
       return (folder?.section ?? 'features') === 'features'
     }
-    const feature = project.features.find((item) => item.id === entry.featureId)
+    const feature = features.find((item) => item.id === entry.featureId)
     return feature !== undefined && isMachinable(feature)
   })
 
@@ -272,7 +399,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       const folder = project.featureFolders.find((item) => item.id === entry.folderId)
       return (folder?.section ?? 'features') === 'regions'
     }
-    const feature = project.features.find((item) => item.id === entry.featureId)
+    const feature = features.find((item) => item.id === entry.featureId)
     return feature?.operation === 'region' && feature.folderId === null
   })
 
@@ -281,14 +408,74 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
       const folder = project.featureFolders.find((item) => item.id === entry.folderId)
       return (folder?.section ?? 'features') === 'construction'
     }
-    const feature = project.features.find((item) => item.id === entry.featureId)
+    const feature = features.find((item) => item.id === entry.featureId)
     return feature !== undefined && isConstruction(feature) && feature.folderId === null
   })
 
-  function renderFeatureRow(featureId: string, depth: number, siblingIndex?: number, siblingCount?: number) {
-    const feature = project.features.find((entry) => entry.id === featureId)
+  function renderFeatureRow(featureId: string, depth: number, siblingIndex?: number, siblingCount?: number, layered = false) {
+    const feature = features.find((entry) => entry.id === featureId)
     if (!feature) {
       return null
+    }
+
+    const through = bothFaces && isThroughFeature(project, feature)
+    const throughChip = through
+      ? <span className="face-chip face-chip--thru" title={t('featureTree.face.throughTooltip')}>{t('featureTree.face.chipThrough')}</span>
+      : null
+    // Kept work that the current stock can no longer cut (issue #1112 K). The
+    // reason is the engine's own rule, worded in `uncutWork.ts`; the row keeps
+    // every action it had — nothing is hidden or removed.
+    const uncutWarning = uncutWarnings.get(feature.id)
+    // Later features erase this row's contribution to the final shape
+    // (issue #1112 N). Status only: every action on the row stays as it was.
+    const noEffectWarning = noEffectWarnings.has(feature.id)
+      ? t('featureTree.treeRow.warning.noEffect')
+      : undefined
+    const surfaceStart = surfaceStarts.get(feature.id)
+    const surfaceStartWarning = surfaceStart ? aroundSurfaceStartText(t, surfaceStart, project.meta.units) : undefined
+    const rotaryWarning = rotaryWarnings.get(feature.id)
+    const rowWarning = uncutWarning
+      ?? (rotaryWarning ? t(rotaryWarning.key, rotaryWarning.values) : undefined)
+    if (isGhostFeature(project, feature)) {
+      // A ghost: listed for reference, with the way to its own face on the
+      // row menu. It cannot be selected, dragged or edited from here. A model
+      // is never a ghost; a through-feature is not one on either flat face.
+      const openGhostMenu = onFeatureContextMenu
+        ? (x: number, y: number) => onFeatureContextMenu(feature.id, x, y)
+        : undefined
+      return (
+        <TreeRow
+          key={feature.id}
+          label={feature.name}
+          kind="feature"
+          depth={depth}
+          ghost
+          title={t(feature.authoringFace === 'bottom' ? 'featureTree.face.ghostRowBottom' : feature.authoringFace === 'around' ? 'featureTree.face.ghostRowAround' : 'featureTree.face.ghostRowTop')}
+          warning={rowWarning}
+          effectWarning={noEffectWarning}
+          surfaceStartWarning={surfaceStartWarning}
+          chips={<>{layered ? null : <FaceChip face={feature.authoringFace} />}{throughChip}</>}
+          isSelected={false}
+          isDragging={false}
+          dataFeatureId={feature.id}
+          visible={feature.visible}
+          operation={feature.operation}
+          profileClosed={feature.sketch.profile.closed}
+          regionMaskMode={feature.regionMaskMode ?? 'include'}
+          onClick={() => {
+            if (!feature.visible || !isConstruction(feature)) return
+            const state = useProjectStore.getState()
+            const intent = referencePickIntent(state)
+            if (intent === 'distribution-guide') state.setFeatureDistributionGuide(feature.id)
+            if (intent === 'text-guide') state.setTextLayoutGuide(feature.id)
+          }}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onToggleVisible={() => updateFeature(feature.id, { visible: !feature.visible })}
+          onContextMenu={(event) => openGhostMenu?.(event.clientX, event.clientY)}
+          onMoreMenu={openGhostMenu}
+        />
+      )
     }
 
     const defId = getDefinitionId(feature)
@@ -308,12 +495,18 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           selection.selectedFeatureIds.includes(feature.id)
         }
         isDragging={dragItem?.kind === 'feature' && dragItem.id === feature.id}
+        dataFeatureId={feature.id}
         visible={feature.visible}
         operation={feature.operation}
         profileClosed={feature.sketch.profile.closed}
         regionMaskMode={feature.regionMaskMode ?? 'include'}
-        isFirstFeature={feature.id === firstMachiningFeature?.id}
+        isFirstFeature={feature.id === firstSolidFeature?.id && !barIsMaterial}
+        subtractDisabled={feature.operation !== 'subtract' && !canChooseSubtract(features, feature.id, project)}
         linkedCount={linkedCount}
+        warning={rowWarning}
+        effectWarning={noEffectWarning}
+        surfaceStartWarning={surfaceStartWarning}
+        chips={throughChip}
         onClick={(event) => selectFeature(feature.id, event.metaKey || event.ctrlKey || event.shiftKey, false)}
         onMouseEnter={() => hoverFeature(feature.id)}
         onMouseLeave={() => hoverFeature(null)}
@@ -339,7 +532,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
         onMoveUp={canMoveUp ? () => handleMoveFeature(feature.id, -1) : undefined}
         onMoveDown={canMoveDown ? () => handleMoveFeature(feature.id, 1) : undefined}
         draggable
-        onDragStart={() => handleFeatureDragStart(feature.id)}
+        onDragStart={(event) => handleFeatureDragStart(event, feature.id)}
         onDragEnd={() => setDragItem(null)}
         onDragOver={(event) => handleDragOver(event, { kind: 'feature', id: feature.id })}
         onDrop={handleDrop}
@@ -347,100 +540,36 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
     )
   }
 
-  return (
-    <div className="feature-tree-panel">
-      <div className="tree-list">
-        <TreeRow
-          label="Project"
-          kind="project"
-          isSelected={selection.selectedNode?.type === 'project'}
-          isDragging={false}
-          onClick={selectProject}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-        />
-        <TreeRow
-          label="Grid"
-          kind="grid"
-          isSelected={selection.selectedNode?.type === 'grid'}
-          isDragging={false}
-          visible={project.grid.visible}
-          onClick={selectGrid}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-          onToggleVisible={() =>
-            setGrid({
-              ...project.grid,
-              visible: !project.grid.visible,
-            })
-          }
-        />
-        <TreeRow
-          label="Stock"
-          kind="stock"
-          isSelected={selection.selectedNode?.type === 'stock'}
-          isDragging={false}
-          visible={project.stock.visible}
-          onClick={selectStock}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-          onToggleVisible={() =>
-            setStock({
-              ...project.stock,
-              visible: !project.stock.visible,
-            })
-          }
-        />
-        <TreeRow
-          label="Origin"
-          kind="origin"
-          isSelected={selection.selectedNode?.type === 'origin'}
-          isDragging={false}
-          visible={project.origin.visible}
-          onClick={selectOrigin}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-          onToggleVisible={() => setOrigin({ ...project.origin, visible: !project.origin.visible })}
-        />
-        <TreeRow
-          label={project.backdrop?.name ?? 'Backdrop'}
-          kind="backdrop"
-          isSelected={selection.selectedNode?.type === 'backdrop'}
-          isDragging={false}
-          visible={project.backdrop?.visible}
-          onClick={selectBackdrop}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-          onToggleVisible={project.backdrop ? () => updateBackdrop({ visible: !project.backdrop!.visible }) : undefined}
-        />
-        <TreeRow
-          label="Features"
-          kind="features"
-          depth={0}
-          isSelected={selection.selectedNode?.type === 'features_root'}
-          isDragging={false}
+  // Which face layer a feature row belongs to.
+  //
+  // A canned Turn or Polygon is a solid about the bar, not a shape on a face
+  // (issue #1112 rt3-a, item 27): it is listed once, in the Around section,
+  // whichever face it was created from and whichever face is being worked on.
+  // Storage authors it on Top for the persisted-model loader, so its authoring
+  // face cannot be the rule.
+  //
+  // Any other model — an imported mesh — is not tied to a face either
+  // (issue #1112 I), so it is listed once, in the layer being worked on; every
+  // other feature belongs to the face it was drawn on. Listing a model under
+  // its authoring face *and* the current one would duplicate one row.
+  function inFaceLayer(feature: { authoringFace?: SetupFace; definitionId?: string; kind?: string; canned?: CannedShapeData | null }, face: SetupFace): boolean {
+    if (isBarModelFeature(project, feature)) return face === 'around'
+    return isModelFeature(project, feature) ? face === workspaceFace : feature.authoringFace === face
+  }
 
-          onClick={() => { selectFeaturesRoot(); setFeaturesCollapsed((value) => !value) }}
-          onMouseEnter={() => hoverFeature(null)}
-          onMouseLeave={() => hoverFeature(null)}
-          onAddFolder={() => addFeatureFolder('features')}
-          onShowAll={() => setAllFeaturesVisible(true)}
-          onHideAll={() => setAllFeaturesVisible(false)}
-          onDragOver={(event) => handleDragOver(event, { kind: 'features' })}
-          onDrop={handleDrop}
-        />
-        {featuresCollapsed ? null : machiningFeatures.length === 0 && featureFolders.length === 0 ? (
-          <div className="feature-tree-empty">No feature nodes yet.</div>
-        ) : (
-          <div className="tree-children">
-            {firstFeatureInvalid && (
-              <div className="feature-tree-warning" role="alert">
-                ⚠ First 2.5D feature must be <strong>Add</strong>. The 3D model will not build until this is fixed.
-              </div>
-            )}
-            {rootEntries.map((entry, rootIdx) => {
+  /**
+   * The machining features and folders under "Features". `face` null lists
+   * them all (a Top-only project); a face lists only that face's, under its
+   * layer row. Rows keep the section's own depth either way: the layer row is
+   * a heading, not another level of indent the narrow panel cannot spare.
+   */
+  function renderMachiningEntries(face: SetupFace | null) {
+    const baseDepth = 1
+    return rootEntries.map((entry, rootIdx) => {
               if (entry.type === 'feature') {
-                return renderFeatureRow(entry.featureId, 1, rootIdx, rootEntries.length)
+                const entryFeature = features.find((item) => item.id === entry.featureId)
+                if (face !== null && (!entryFeature || !inFaceLayer(entryFeature, face))) return null
+                return renderFeatureRow(entry.featureId, baseDepth, rootIdx, rootEntries.length, face !== null)
               }
 
               const folder = project.featureFolders.find((item) => item.id === entry.folderId)
@@ -448,7 +577,39 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                 return null
               }
 
-              const folderFeatures = project.features.filter((feature) => feature.folderId === folder.id && isMachinable(feature))
+              const allFolderFeatures = features.filter((feature) => feature.folderId === folder.id && isMachinable(feature))
+              // A folder shows in each layer it has features on; an empty one
+              // belongs to the layer being worked on.
+              const folderFeatures = face === null
+                ? allFolderFeatures
+                : allFolderFeatures.filter((feature) => inFaceLayer(feature, face))
+              if (face !== null && folderFeatures.length === 0 && (allFolderFeatures.length > 0 || face !== workspaceFace)) {
+                return null
+              }
+              if (face !== null && face !== workspaceFace) {
+                return (
+                  <div key={folder.id}>
+                    <TreeRow
+                      label={folder.name}
+                      kind="folder"
+                      depth={baseDepth}
+                      ghost
+                      isSelected={false}
+                      isDragging={false}
+                      onClick={() => {}}
+                      collapsed={folder.collapsed}
+                      onToggleCollapsed={() => updateFeatureFolder(folder.id, { collapsed: !folder.collapsed })}
+                      onMouseEnter={() => hoverFeature(null)}
+                      onMouseLeave={() => hoverFeature(null)}
+                    />
+                    {!folder.collapsed ? (
+                      <div className="tree-children">
+                        {folderFeatures.map((feature, fIdx) => renderFeatureRow(feature.id, baseDepth + 1, fIdx, folderFeatures.length, true))}
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              }
               const folderVisible = folderFeatures.some((f) => f.visible)
               const canMoveFolderUp = tabletShell && rootIdx > 0
               const canMoveFolderDown = tabletShell && rootIdx < rootEntries.length - 1
@@ -457,7 +618,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                   <TreeRow
                     label={folder.name}
                     kind="folder"
-                    depth={1}
+                    depth={baseDepth}
                     isSelected={selection.selectedNode?.type === 'folder' && selection.selectedNode.folderId === folder.id}
                     isDragging={dragItem?.kind === 'folder' && dragItem.id === folder.id}
 
@@ -474,7 +635,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                     onMoveUp={canMoveFolderUp ? () => handleMoveFolder(folder.id, -1) : undefined}
                     onMoveDown={canMoveFolderDown ? () => handleMoveFolder(folder.id, 1) : undefined}
                     draggable
-                    onDragStart={() => handleFolderDragStart(folder.id)}
+                    onDragStart={(event) => handleFolderDragStart(event, folder.id)}
                     onDragEnd={() => setDragItem(null)}
                     onDragOver={(event) => handleDragOver(event, { kind: 'folder', id: folder.id })}
                     onDrop={handleDrop}
@@ -497,19 +658,173 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                   {!folder.collapsed ? (
                     <div className="tree-children">
                       {folderFeatures.length === 0 ? (
-                        <div className="feature-tree-empty">Empty folder.</div>
+                        <div className="feature-tree-empty">{t('featureTree.tree.empty.folder')}</div>
                       ) : (
-                        folderFeatures.map((feature, fIdx) => renderFeatureRow(feature.id, 2, fIdx, folderFeatures.length))
+                        folderFeatures.map((feature, fIdx) => renderFeatureRow(feature.id, baseDepth + 1, fIdx, folderFeatures.length))
                       )}
                     </div>
                   ) : null}
                 </div>
               )
-            })}
+            })
+  }
+
+  return (
+    <div className="feature-tree-panel" ref={panelRef}>
+      <div className="tree-list">
+        <TreeRow
+          label={t('featureTree.tree.project')}
+          kind="project"
+          isSelected={selection.selectedNode?.type === 'project'}
+          isDragging={false}
+          onClick={selectProject}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+        />
+        <TreeRow
+          label={t('featureTree.tree.grid')}
+          kind="grid"
+          isSelected={selection.selectedNode?.type === 'grid'}
+          isDragging={false}
+          visible={project.grid.visible}
+          onClick={selectGrid}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onToggleVisible={() =>
+            setGrid({
+              ...project.grid,
+              visible: !project.grid.visible,
+            })
+          }
+        />
+        <TreeRow
+          label={t('featureTree.tree.stock')}
+          kind="stock"
+          isSelected={selection.selectedNode?.type === 'stock'}
+          isDragging={false}
+          visible={project.stock.visible}
+          onClick={selectStock}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onToggleVisible={() =>
+            setStock({
+              ...project.stock,
+              visible: !project.stock.visible,
+            })
+          }
+        />
+        <TreeRow
+          label={t('featureTree.tree.origin')}
+          kind="origin"
+          isSelected={selection.selectedNode?.type === 'origin'}
+          isDragging={false}
+          visible={project.origin.visible}
+          onClick={selectOrigin}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onToggleVisible={() => setOrigin({ ...project.origin, visible: !project.origin.visible })}
+        />
+        <TreeRow
+          label={project.backdrop?.name ?? t('featureTree.tree.backdrop')}
+          kind="backdrop"
+          isSelected={selection.selectedNode?.type === 'backdrop'}
+          isDragging={false}
+          visible={project.backdrop?.visible}
+          onClick={selectBackdrop}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onToggleVisible={project.backdrop ? () => updateBackdrop({ visible: !project.backdrop!.visible }) : undefined}
+        />
+        <TreeRow
+          label={t('featureTree.tree.features')}
+          kind="features"
+          depth={0}
+          isSelected={selection.selectedNode?.type === 'features_root'}
+          isDragging={false}
+
+          onClick={() => { selectFeaturesRoot(); setFeaturesCollapsed((value) => !value) }}
+          onMouseEnter={() => hoverFeature(null)}
+          onMouseLeave={() => hoverFeature(null)}
+          onAddFolder={() => addFeatureFolder('features')}
+          onShowAll={() => setAllFeaturesVisible(true)}
+          onHideAll={() => setAllFeaturesVisible(false)}
+          onDragOver={(event) => handleDragOver(event, { kind: 'features' })}
+          onDrop={handleDrop}
+        />
+        {/* A project that uses faces shows its sections even before the first
+          * feature: the empty face being worked on is where the next one goes
+          * (issue #1112 slice B, as the provisional setup already did). */}
+        {featuresCollapsed ? null : bothFaces || machiningFeatures.length > 0 || featureFolders.length > 0 ? (
+          <div className="tree-children">
+            {firstFeatureInvalid && (
+              <div className="feature-tree-warning" role="alert">
+                {t('featureTree.tree.warning.firstFeaturePrefix')}<strong>{t('featureTree.operation.add')}</strong>{t('featureTree.tree.warning.firstFeatureSuffix')}
+              </div>
+            )}
+            {bothFaces
+              ? faceLayers.map((face) => {
+                  const count = machiningFeatures.filter((feature) => inFaceLayer(feature, face)).length
+                  const active = face === workspaceFace
+                  const entries = renderMachiningEntries(face)
+                  // A face with nothing on it says so, once it is the face
+                  // being worked on: an empty layer is where the next feature
+                  // goes (issue #1112 slice B, the provisional setup).
+                  const emptySection = !entries.some((entry) => entry !== null)
+                  // An empty face's section is a place to start, not a permanent
+                  // row: it shows while that face is current, or once it has
+                  // something on it. Otherwise looking at an empty Bottom and
+                  // returning to Around would leave Bottom behind, because
+                  // Around already makes the project use both faces.
+                  if (!active && count === 0 && emptySection) return null
+                  // A heading switches face — the same action and the same
+                  // refusal as the header control. The ACTIVE/GHOST badges are
+                  // gone: the heading's own colour marks the current face, and
+                  // the one being worked on needs no tooltip to say so. Around
+                  // keeps its layer when its content exists but the stock is no
+                  // longer a bar; the heading says why it cannot be entered
+                  // instead of doing nothing (issue #1034's authoring guard).
+                  const aroundRefused = face === 'around' && aroundUnavailableReason(project) !== null
+                  const title = active
+                    ? undefined
+                    : aroundRefused
+                      ? t('dialogs.rotary.around.needsRoundBar')
+                      : faceEditInProgress
+                        ? t('appShell.face.busy')
+                        : t(face === 'top' ? 'appShell.face.switchToTop' : face === 'bottom' ? 'appShell.face.switchToBottom' : 'canvas.face.aroundTurnsBar')
+                  return (
+                    <div key={face} className="tree-face-group" data-face={face}>
+                      <button
+                        type="button"
+                        className={`tree-face-layer tree-face-layer--${face}${active ? ' tree-face-layer--active' : ''}`}
+                        data-face-layer={face}
+                        data-face-state={active ? 'active' : 'ghost'}
+                        aria-pressed={active}
+                        disabled={aroundRefused || (faceEditInProgress && !active)}
+                        title={title}
+                        onClick={() => switchWorkspaceFace(face)}
+                      >
+                        <Icon id={face === 'top' ? 'face-top' : face === 'bottom' ? 'face-bottom' : 'face-around'} size={16} />
+                        <span className="tree-face-layer__label">
+                          {t(face === 'top' ? 'featureTree.face.topFace' : face === 'bottom' ? 'featureTree.face.bottomFace' : 'featureTree.face.aroundLayer')}
+                        </span>
+                        <span className="tree-face-layer__count">{count}</span>
+                      </button>
+                      <div className="tree-face-children">
+                        {active && emptySection ? (
+                          <div className="feature-tree-empty">{t('featureTree.face.empty')}</div>
+                        ) : null}
+                        {entries}
+                      </div>
+                    </div>
+                  )
+                })
+              : renderMachiningEntries(null)}
           </div>
+        ) : (
+          <div className="feature-tree-empty">{t('featureTree.tree.empty.features')}</div>
         )}
         <TreeRow
-          label="Regions"
+          label={t('featureTree.tree.regions')}
           kind="regions"
           depth={0}
           isSelected={selection.selectedNode?.type === 'regions_root'}
@@ -523,7 +838,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           onHideAll={() => setAllRegionsVisible(false)}
         />
         {regionsCollapsed ? null : regionFeatures.length === 0 && regionFolders.length === 0 ? (
-          <div className="feature-tree-empty">No regions yet.</div>
+          <div className="feature-tree-empty">{t('featureTree.tree.empty.regions')}</div>
         ) : (
           <div className="tree-children">
             {regionRootEntries.map((entry, regionIdx) => {
@@ -536,7 +851,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                 return null
               }
 
-              const folderFeatures = project.features.filter((feature) => feature.folderId === folder.id && feature.operation === 'region')
+              const folderFeatures = features.filter((feature) => feature.folderId === folder.id && feature.operation === 'region')
               const folderVisible = folderFeatures.some((f) => f.visible)
               const canMoveFolderUp = tabletShell && regionIdx > 0
               const canMoveFolderDown = tabletShell && regionIdx < regionRootEntries.length - 1
@@ -562,7 +877,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                     onMoveUp={canMoveFolderUp ? () => handleMoveFolder(folder.id, -1) : undefined}
                     onMoveDown={canMoveFolderDown ? () => handleMoveFolder(folder.id, 1) : undefined}
                     draggable
-                    onDragStart={() => handleFolderDragStart(folder.id)}
+                    onDragStart={(event) => handleFolderDragStart(event, folder.id)}
                     onDragEnd={() => setDragItem(null)}
                     onDragOver={(event) => handleDragOver(event, { kind: 'folder', id: folder.id })}
                     onDrop={handleDrop}
@@ -585,7 +900,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                   {!folder.collapsed ? (
                     <div className="tree-children">
                       {folderFeatures.length === 0 ? (
-                        <div className="feature-tree-empty">Empty folder.</div>
+                        <div className="feature-tree-empty">{t('featureTree.tree.empty.folder')}</div>
                       ) : (
                         folderFeatures.map((feature, fIdx) => renderFeatureRow(feature.id, 2, fIdx, folderFeatures.length))
                       )}
@@ -597,7 +912,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           </div>
         )}
         <TreeRow
-          label="Construction"
+          label={t('featureTree.tree.construction')}
           kind="constructions"
           depth={0}
           isSelected={selection.selectedNode?.type === 'construction_root'}
@@ -611,7 +926,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           onHideAll={() => setAllConstructionVisible(false)}
         />
         {constructionCollapsed ? null : constructionFeatures.length === 0 && constructionFolders.length === 0 ? (
-          <div className="feature-tree-empty">No construction geometry yet.</div>
+          <div className="feature-tree-empty">{t('featureTree.tree.empty.construction')}</div>
         ) : (
           <div className="tree-children">
             {constructionRootEntries.map((entry, constructionIdx) => {
@@ -624,7 +939,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                 return null
               }
 
-              const folderFeatures = project.features.filter((feature) => feature.folderId === folder.id && isConstruction(feature))
+              const folderFeatures = features.filter((feature) => feature.folderId === folder.id && isConstruction(feature))
               const folderVisible = folderFeatures.some((f) => f.visible)
               const canMoveFolderUp = tabletShell && constructionIdx > 0
               const canMoveFolderDown = tabletShell && constructionIdx < constructionRootEntries.length - 1
@@ -650,7 +965,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                     onMoveUp={canMoveFolderUp ? () => handleMoveFolder(folder.id, -1) : undefined}
                     onMoveDown={canMoveFolderDown ? () => handleMoveFolder(folder.id, 1) : undefined}
                     draggable
-                    onDragStart={() => handleFolderDragStart(folder.id)}
+                    onDragStart={(event) => handleFolderDragStart(event, folder.id)}
                     onDragEnd={() => setDragItem(null)}
                     onDragOver={(event) => handleDragOver(event, { kind: 'folder', id: folder.id })}
                     onDrop={handleDrop}
@@ -673,7 +988,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                   {!folder.collapsed ? (
                     <div className="tree-children">
                       {folderFeatures.length === 0 ? (
-                        <div className="feature-tree-empty">Empty folder.</div>
+                        <div className="feature-tree-empty">{t('featureTree.tree.empty.folder')}</div>
                       ) : (
                         folderFeatures.map((feature, fIdx) => renderFeatureRow(feature.id, 2, fIdx, folderFeatures.length))
                       )}
@@ -685,7 +1000,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           </div>
         )}
         <TreeRow
-          label="Tabs"
+          label={t('featureTree.tree.tabs')}
           kind="tabs"
           depth={0}
           isSelected={selection.selectedNode?.type === 'tabs_root'}
@@ -695,11 +1010,13 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           onMouseEnter={() => hoverFeature(null)}
           onMouseLeave={() => hoverFeature(null)}
           onAddTab={() => startAddTabPlacement()}
+          addTabDisabled={workspaceFace === 'around'}
           onShowAll={() => setAllTabsVisible(true)}
           onHideAll={() => setAllTabsVisible(false)}
+          onSelectAll={() => selectAllTabs()}
         />
         {tabsCollapsed ? null : project.tabs.length === 0 ? (
-          <div className="feature-tree-empty">No tabs yet.</div>
+          <div className="feature-tree-empty">{t('featureTree.tree.empty.tabs')}</div>
         ) : (
           <div className="tree-children">
             {project.tabs.map((tab) => (
@@ -708,21 +1025,25 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
                 label={tab.name}
                 kind="tab"
                 depth={1}
-                isSelected={selection.selectedNode?.type === 'tab' && selection.selectedNode.tabId === tab.id}
+                isSelected={selection.selectedTabIds.includes(tab.id)}
                 isDragging={false}
                 visible={tab.visible}
-                onClick={() => selectTab(tab.id)}
+                onClick={(event) => selectTab(tab.id, event.metaKey || event.ctrlKey || event.shiftKey)}
                 onMouseEnter={() => hoverFeature(null)}
                 onMouseLeave={() => hoverFeature(null)}
                 onToggleVisible={() => updateTab(tab.id, { visible: !tab.visible })}
                 onContextMenu={(event) => {
                   event.preventDefault()
-                  selectTab(tab.id)
+                  if (!selection.selectedTabIds.includes(tab.id)) {
+                    selectTab(tab.id)
+                  }
                   onTabContextMenu?.(tab.id, event.clientX, event.clientY)
                 }}
-                onEditEntry={onEditTab ? () => onEditTab(tab.id) : undefined}
+                onEditEntry={onEditTab && selection.selectedTabIds.length <= 1 ? () => onEditTab(tab.id) : undefined}
                 onMoreMenu={tabletShell && onTabContextMenu ? (x, y) => {
-                  selectTab(tab.id)
+                  if (!selection.selectedTabIds.includes(tab.id)) {
+                    selectTab(tab.id)
+                  }
                   onTabContextMenu(tab.id, x, y)
                 } : undefined}
               />
@@ -730,7 +1051,7 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           </div>
         )}
         <TreeRow
-          label="Clamps"
+          label={t('featureTree.tree.clamps')}
           kind="clamps"
           depth={0}
           isSelected={selection.selectedNode?.type === 'clamps_root'}
@@ -742,32 +1063,38 @@ export function FeatureTree({ onFeatureContextMenu, onTabContextMenu, onClampCon
           onAddClamp={() => startAddClampPlacement()}
           onShowAll={() => setAllClampsVisible(true)}
           onHideAll={() => setAllClampsVisible(false)}
+          onSelectAll={() => selectAllClamps()}
         />
         {clampsCollapsed ? null : project.clamps.length === 0 ? (
-          <div className="feature-tree-empty">No clamps yet.</div>
+          <div className="feature-tree-empty">{t('featureTree.tree.empty.clamps')}</div>
         ) : (
           <div className="tree-children">
             {project.clamps.map((clamp) => (
               <TreeRow
                 key={clamp.id}
                 label={clamp.name}
+                chips={<ChuckRangeWarning clamp={clamp} stock={project.stock} units={project.meta.units} compact />}
                 kind="clamp"
                 depth={1}
-                isSelected={selection.selectedNode?.type === 'clamp' && selection.selectedNode.clampId === clamp.id}
+                isSelected={selection.selectedClampIds.includes(clamp.id)}
                 isDragging={false}
                 visible={clamp.visible}
-                onClick={() => selectClamp(clamp.id)}
+                onClick={(event) => selectClamp(clamp.id, event.metaKey || event.ctrlKey || event.shiftKey)}
                 onMouseEnter={() => hoverFeature(null)}
                 onMouseLeave={() => hoverFeature(null)}
                 onToggleVisible={() => updateClamp(clamp.id, { visible: !clamp.visible })}
                 onContextMenu={(event) => {
                   event.preventDefault()
-                  selectClamp(clamp.id)
+                  if (!selection.selectedClampIds.includes(clamp.id)) {
+                    selectClamp(clamp.id)
+                  }
                   onClampContextMenu?.(clamp.id, event.clientX, event.clientY)
                 }}
-                onEditEntry={onEditClamp ? () => onEditClamp(clamp.id) : undefined}
+                onEditEntry={onEditClamp && selection.selectedClampIds.length <= 1 ? () => onEditClamp(clamp.id) : undefined}
                 onMoreMenu={tabletShell && onClampContextMenu ? (x, y) => {
-                  selectClamp(clamp.id)
+                  if (!selection.selectedClampIds.includes(clamp.id)) {
+                    selectClamp(clamp.id)
+                  }
                   onClampContextMenu(clamp.id, x, y)
                 } : undefined}
               />
@@ -783,14 +1110,27 @@ interface TreeRowProps {
   label: string
   kind: 'project' | 'grid' | 'stock' | 'origin' | 'backdrop' | 'features' | 'regions' | 'constructions' | 'tabs' | 'clamps' | 'folder' | 'feature' | 'tab' | 'clamp'
   depth?: number
+  /** A row from the face the workspace is not on: shown, never editable (issue #945). */
+  ghost?: boolean
+  /** Small tags after the label: the face a ghost is on, THRU. */
+  chips?: ReactNode
+  title?: string
   isSelected: boolean
   isDragging: boolean
+  dataFeatureId?: string
   visible?: boolean
   operation?: FeatureOperation
   profileClosed?: boolean
   regionMaskMode?: RegionMaskMode
   isFirstFeature?: boolean
+  subtractDisabled?: boolean
   linkedCount?: number
+  /** Kept work the current stock cannot cut; the row shows a warning marker. */
+  warning?: string
+  /** Later features erase this row's contribution; the row shows a warning marker. */
+  effectWarning?: string
+  /** An Around shape that starts above its surface (#1131). */
+  surfaceStartWarning?: string
   onClick: (event: ReactMouseEvent<HTMLDivElement>) => void
   onMouseEnter: () => void
   onMouseLeave: () => void
@@ -799,9 +1139,12 @@ interface TreeRowProps {
   grouped?: boolean
   onToggleGrouped?: () => void
   onSelectAllFeatures?: () => void
+  onSelectAll?: () => void
   onToggleOperation?: (operation: FeatureOperation) => void
   onAddFolder?: () => void
   onAddTab?: () => void
+  /** Around has no tabs: the Add tab button stays visible but disabled. */
+  addTabDisabled?: boolean
   onAddClamp?: () => void
   onShowAll?: () => void
   onHideAll?: () => void
@@ -813,7 +1156,7 @@ interface TreeRowProps {
   collapsed?: boolean
   onToggleCollapsed?: () => void
   draggable?: boolean
-  onDragStart?: () => void
+  onDragStart?: (event: DragEvent) => void
   onDragEnd?: () => void
   onDragOver?: (event: DragEvent) => void
   onDrop?: () => void
@@ -823,14 +1166,22 @@ function TreeRow({
   label,
   kind,
   depth = 0,
+  ghost = false,
+  chips,
+  title,
   isSelected,
   isDragging,
+  dataFeatureId,
   visible,
   operation,
   profileClosed = true,
   regionMaskMode,
   isFirstFeature = false,
+  subtractDisabled = false,
   linkedCount,
+  warning,
+  effectWarning,
+  surfaceStartWarning,
   onClick,
   onMouseEnter,
   onMouseLeave,
@@ -839,9 +1190,11 @@ function TreeRow({
   onToggleGrouped,
   onToggleVisible,
   onSelectAllFeatures,
+  onSelectAll,
   onToggleOperation,
   onAddFolder,
   onAddTab,
+  addTabDisabled = false,
   onAddClamp,
   onShowAll,
   onHideAll,
@@ -858,17 +1211,31 @@ function TreeRow({
   onDragOver,
   onDrop,
 }: TreeRowProps) {
-  // First feature's operation toggle is locked to 'add' — disable it.
-  // Open profiles (line / open construction) get a reduced menu instead of a
-  // full lock so they can convert to/from construction geometry.
-  const operationLocked = isFirstFeature && operation === 'add'
-  const openProfileOperations = operation === 'line' || (operation === 'construction' && !profileClosed)
+  // The first solid feature must be Add (base-solid rule), but it can be
+  // converted to a non-solid role (Line, Region, Construction). Subtract is
+  // disabled (`subtractDisabled`) wherever choosing it would make this row the
+  // first solid, since the store would turn it straight back into Add (#827).
+  // Open profiles (line / construction) get a reduced menu of Line +
+  // Construction; closed profiles get the full menu including Line.
+  const openProfileOperations = (operation === 'line' && !profileClosed) || (operation === 'construction' && !profileClosed)
 
   // Popup menu state for operation selector — stores viewport position for fixed positioning
   const operationBtnRef = useRef<HTMLButtonElement>(null)
   const [operationMenuPos, setOperationMenuPos] = useState<{ top: number; left: number } | null>(null)
   const gripDragRef = useRef<{ lastSwapY: number; pointerId: number } | null>(null)
   const hasGrip = onMoveUp || onMoveDown
+  const { t } = useI18n()
+
+  const showAllLabel = kind === 'features' ? t('featureTree.treeRow.showAll.features')
+    : kind === 'regions' ? t('featureTree.treeRow.showAll.regions')
+    : kind === 'constructions' ? t('featureTree.treeRow.showAll.construction')
+    : kind === 'tabs' ? t('featureTree.treeRow.showAll.tabs')
+    : t('featureTree.treeRow.showAll.clamps')
+  const hideAllLabel = kind === 'features' ? t('featureTree.treeRow.hideAll.features')
+    : kind === 'regions' ? t('featureTree.treeRow.hideAll.regions')
+    : kind === 'constructions' ? t('featureTree.treeRow.hideAll.construction')
+    : kind === 'tabs' ? t('featureTree.treeRow.hideAll.tabs')
+    : t('featureTree.treeRow.hideAll.clamps')
 
   return (
     <div
@@ -880,9 +1247,13 @@ function TreeRow({
         isSelected ? 'tree-row--selected' : '',
         isGroupSelected ? 'tree-row--group-selected' : '',
         isDragging ? 'tree-row--dragging' : '',
+        ghost ? 'tree-row--ghost' : '',
         kind === 'feature' && operation === 'region' ? 'tree-row--region' : '',
         kind === 'feature' && operation === 'construction' ? 'tree-row--construction' : '',
       ].join(' ')}
+      data-feature-id={dataFeatureId}
+      data-ghost={ghost ? 'true' : undefined}
+      title={title}
       onClick={onClick}
       onMouseDown={(event) => {
         if (event.shiftKey) {
@@ -896,7 +1267,10 @@ function TreeRow({
       onDragEnd={onDragEnd}
       onDragOver={onDragOver}
       onDrop={onDrop}
-      onContextMenu={onContextMenu}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        onContextMenu?.(event)
+      }}
       style={{ paddingLeft: `${depth * 8}px` }}
     >
       <span className={`tree-branch tree-branch--${kind}`}>
@@ -907,7 +1281,7 @@ function TreeRow({
                 type="button"
                 className="tree-folder-chevron"
                 onClick={(e) => { e.stopPropagation(); onToggleCollapsed() }}
-                aria-label={collapsed ? 'Expand folder' : 'Collapse folder'}
+                aria-label={collapsed ? t('featureTree.treeRow.folder.expand') : t('featureTree.treeRow.folder.collapse')}
                 tabIndex={0}
               >
                 <Icon id="chevron-down" className={`tree-chevron-icon${collapsed ? ' tree-chevron-icon--collapsed' : ''}`} size={14} />
@@ -917,38 +1291,38 @@ function TreeRow({
           </>
         ) : (
           kind === 'project'
-            ? 'proj'
+            ? t('featureTree.tree.branch.project')
             : kind === 'grid'
-              ? 'grid'
+              ? t('featureTree.tree.branch.grid')
               : kind === 'stock'
-                ? 'root'
+                ? t('featureTree.tree.branch.stock')
                 : kind === 'origin'
-                  ? 'orig'
+                  ? t('featureTree.tree.branch.origin')
                 : kind === 'backdrop'
-                  ? 'back'
+                  ? t('featureTree.tree.branch.backdrop')
                 : kind === 'features'
-                  ? 'feat'
+                  ? t('featureTree.tree.branch.features')
                   : kind === 'regions'
-                    ? 'regn'
+                    ? t('featureTree.tree.branch.regions')
                   : kind === 'constructions'
-                    ? 'cnst'
+                    ? t('featureTree.tree.branch.construction')
                   : kind === 'tabs'
-                    ? 'root'
+                    ? t('featureTree.tree.branch.tabs')
                   : kind === 'clamps'
-                    ? 'clmp'
+                    ? t('featureTree.tree.branch.clamps')
                     : kind === 'tab'
-                      ? 'node'
+                      ? t('featureTree.tree.branch.tab')
                     : kind === 'clamp'
-                      ? 'node'
-                      : 'node'
+                      ? t('featureTree.tree.branch.clamp')
+                      : t('featureTree.tree.branch.feature')
         )}
       </span>
       {hasGrip ? (
         <button
           type="button"
           className="tree-action-btn tree-drag-grip"
-          title="Drag to reorder"
-          aria-label="Drag to reorder"
+          title={t('featureTree.treeRow.grip.dragToReorder')}
+          aria-label={t('featureTree.treeRow.grip.dragToReorder')}
           onPointerDown={(e) => {
             if (e.pointerType !== 'touch') return
             e.preventDefault()
@@ -997,29 +1371,33 @@ function TreeRow({
             className={`tree-region-badge${regionMaskMode === 'exclude' ? ' tree-region-badge--exclude' : ''}`}
             title={
               regionMaskMode === 'exclude'
-                ? 'Exclude region — subtracts this area from the active region mask.'
-                : 'Include region — adds this area to the active region mask.'
+                ? t('featureTree.treeRow.badge.region.excludeTooltip')
+                : t('featureTree.treeRow.badge.region.includeTooltip')
             }
           >
-            {regionMaskMode === 'exclude' ? 'exclude' : 'include'}
+            {regionMaskMode === 'exclude' ? t('featureTree.treeRow.badge.region.exclude') : t('featureTree.treeRow.badge.region.include')}
           </span>
         ) : null}
         {kind === 'feature' && operation === 'construction' ? (
           <span
             className="tree-construction-badge"
-            title="Construction — sketch reference geometry. Snap, mirror, and dimension against it; never machined."
+            title={t('featureTree.treeRow.badge.construction.tooltip')}
           >
-            ref
+            {t('featureTree.treeRow.badge.construction.label')}
           </span>
         ) : null}
         {kind === 'feature' && linkedCount && linkedCount > 1 ? (
           <span
             className="tree-linked-badge"
-            title={`Linked — ${linkedCount} instances share this definition`}
+            title={t('featureTree.treeRow.badge.linked', { count: linkedCount })}
           >
             <Icon id="link" className="tree-icon--link" />
           </span>
         ) : null}
+        {kind === 'feature' && warning ? <UncutWorkBadge text={warning} /> : null}
+        {kind === 'feature' && effectWarning ? <NoEffectBadge text={effectWarning} /> : null}
+        {kind === 'feature' && surfaceStartWarning ? <NoEffectBadge text={surfaceStartWarning} surfaceStart /> : null}
+        {chips}
       </div>
       <div className="tree-row-actions">
         {(kind === 'features' || kind === 'regions' || kind === 'constructions' || kind === 'tabs' || kind === 'clamps') && onShowAll ? (
@@ -1030,8 +1408,8 @@ function TreeRow({
               event.stopPropagation()
               onShowAll()
             }}
-            title={kind === 'features' ? 'Show all features' : kind === 'regions' ? 'Show all regions' : kind === 'constructions' ? 'Show all construction geometry' : kind === 'tabs' ? 'Show all tabs' : 'Show all clamps'}
-            aria-label={kind === 'features' ? 'Show all features' : kind === 'regions' ? 'Show all regions' : kind === 'constructions' ? 'Show all construction geometry' : kind === 'tabs' ? 'Show all tabs' : 'Show all clamps'}
+            title={showAllLabel}
+            aria-label={showAllLabel}
           >
             <Icon id="eye" />
           </button>
@@ -1044,8 +1422,8 @@ function TreeRow({
               event.stopPropagation()
               onHideAll()
             }}
-            title={kind === 'features' ? 'Hide all features' : kind === 'regions' ? 'Hide all regions' : kind === 'constructions' ? 'Hide all construction geometry' : kind === 'tabs' ? 'Hide all tabs' : 'Hide all clamps'}
-            aria-label={kind === 'features' ? 'Hide all features' : kind === 'regions' ? 'Hide all regions' : kind === 'constructions' ? 'Hide all construction geometry' : kind === 'tabs' ? 'Hide all tabs' : 'Hide all clamps'}
+            title={hideAllLabel}
+            aria-label={hideAllLabel}
           >
             <Icon id="eye-off" />
           </button>
@@ -1058,8 +1436,8 @@ function TreeRow({
               event.stopPropagation()
               onAddFolder()
             }}
-            title={kind === 'regions' ? 'Add region folder' : kind === 'constructions' ? 'Add construction folder' : 'Add folder'}
-            aria-label={kind === 'regions' ? 'Add region folder' : kind === 'constructions' ? 'Add construction folder' : 'Add folder'}
+            title={kind === 'regions' ? t('featureTree.treeRow.addFolder.regions') : kind === 'constructions' ? t('featureTree.treeRow.addFolder.construction') : t('featureTree.treeRow.addFolder.default')}
+            aria-label={kind === 'regions' ? t('featureTree.treeRow.addFolder.regions') : kind === 'constructions' ? t('featureTree.treeRow.addFolder.construction') : t('featureTree.treeRow.addFolder.default')}
           >
             <Icon id="folder" />
           </button>
@@ -1068,12 +1446,13 @@ function TreeRow({
           <button
             type="button"
             className="tree-action-btn"
+            disabled={addTabDisabled}
             onClick={(event) => {
               event.stopPropagation()
               onAddTab()
             }}
-            title="Add tab"
-            aria-label="Add tab"
+            title={t(addTabDisabled ? 'featureTree.treeRow.addEntry.tabAround' : 'featureTree.treeRow.addEntry.tab')}
+            aria-label={t(addTabDisabled ? 'featureTree.treeRow.addEntry.tabAround' : 'featureTree.treeRow.addEntry.tab')}
           >
             +
           </button>
@@ -1086,8 +1465,8 @@ function TreeRow({
               event.stopPropagation()
               onAddClamp()
             }}
-            title="Add clamp"
-            aria-label="Add clamp"
+            title={t('featureTree.treeRow.addEntry.clamp')}
+            aria-label={t('featureTree.treeRow.addEntry.clamp')}
           >
             +
           </button>
@@ -1101,11 +1480,11 @@ function TreeRow({
                 'tree-action-btn',
                 'tree-action-btn--operation',
                 `tree-action-btn--${operation}`,
-                operationLocked || operation === 'model' ? 'tree-action-btn--locked' : '',
+                operation === 'model' ? 'tree-action-btn--locked' : '',
               ].join(' ')}
               onClick={(event) => {
                 event.stopPropagation()
-                if (!operationLocked && operation !== 'model') {
+                if (operation !== 'model') {
                   const rect = operationBtnRef.current?.getBoundingClientRect()
                   if (rect) {
                     setOperationMenuPos(
@@ -1117,30 +1496,31 @@ function TreeRow({
                 }
               }}
               title={
-                operationLocked && isFirstFeature
-                  ? 'First 2.5D feature must be Add (base solid)'
-                  : operation === 'line'
-                  ? 'Line — open profile (convert to construction only)'
+                operation === 'line'
+                  ? (profileClosed
+                    ? t('featureTree.treeRow.operation.lineClosedTooltip')
+                    : t('featureTree.treeRow.operation.lineOpenTooltip'))
                   : operation === 'model'
-                  ? 'Model — imported 3D object (locked)'
+                  ? t('featureTree.treeRow.operation.modelTooltip')
                   : operation === 'add'
-                  ? 'Feature adds material'
+                  ? isFirstFeature
+                    ? t('featureTree.treeRow.operation.addFirstSolidTooltip')
+                    : t('featureTree.treeRow.operation.addTooltip')
                   : operation === 'subtract'
-                  ? 'Feature subtracts material'
+                  ? t('featureTree.treeRow.operation.subtractTooltip')
                   : operation === 'construction'
-                  ? 'Construction — sketch reference geometry (never machined)'
-                  : 'Region — limits where operations may cut (not machined)'
+                  ? t('featureTree.treeRow.operation.constructionTooltip')
+                  : t('featureTree.treeRow.operation.regionTooltip')
               }
               aria-label={
-                operationLocked && isFirstFeature ? 'Operation locked to Add'
-                : operation === 'model' ? 'Model — operation locked'
-                : 'Change operation'
+                operation === 'model' ? t('featureTree.treeRow.operation.modelLockedAria')
+                : t('featureTree.treeRow.operation.changeAria')
               }
-              aria-haspopup={operationLocked || operation === 'model' ? undefined : 'true'}
+              aria-haspopup={operation === 'model' ? undefined : 'true'}
               aria-expanded={operationMenuPos !== null}
-              aria-disabled={operationLocked || operation === 'model'}
+              aria-disabled={operation === 'model'}
             >
-              {operationLocked && isFirstFeature ? '🔒' : operation === 'line' ? (
+              {operation === 'line' ? (
                 <svg viewBox="0 0 24 24" className="tree-operation-icon" focusable="false" aria-hidden="true">
                   <line x1="3" y1="21" x2="21" y2="3" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
                 </svg>
@@ -1160,7 +1540,7 @@ function TreeRow({
                 </svg>
               )}
             </button>
-            {operationMenuPos && !operationLocked && operation !== 'model' ? (
+            {operationMenuPos && operation !== 'model' ? (
               <>
                 <div className="tree-operation-overlay" onClick={() => setOperationMenuPos(null)} />
                 <div className="tree-operation-menu" style={{ top: operationMenuPos.top, left: operationMenuPos.left, transform: 'translateX(-50%)' }}>
@@ -1173,14 +1553,14 @@ function TreeRow({
                         onToggleOperation('line')
                         setOperationMenuPos(null)
                       }}
-                      title="Line — open path machined by engrave operations"
+                      title={t('featureTree.treeRow.operation.menuLineOpenTooltip')}
                     >
                       <span className="tree-operation-menu__icon">
                         <svg viewBox="0 0 24 24" width="12" height="12" focusable="false" aria-hidden="true">
                           <line x1="3" y1="21" x2="21" y2="3" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
                         </svg>
                       </span>
-                      <span>Line</span>
+                      <span>{t('featureTree.operation.line')}</span>
                     </button>
                   ) : (
                     <>
@@ -1192,23 +1572,41 @@ function TreeRow({
                           onToggleOperation('add')
                           setOperationMenuPos(null)
                         }}
-                        title="Add — feature adds material"
+                        title={t('featureTree.treeRow.operation.menuAddTooltip')}
                       >
                         <span className="tree-operation-menu__icon">+</span>
-                        <span>Add</span>
+                        <span>{t('featureTree.operation.add')}</span>
                       </button>
                       <button
                         type="button"
-                        className={['tree-operation-menu__item', operation === 'subtract' ? 'tree-operation-menu__item--active' : ''].join(' ')}
-                        onClick={(event) => {
+                        className={['tree-operation-menu__item', operation === 'subtract' ? 'tree-operation-menu__item--active' : '', subtractDisabled ? 'tree-operation-menu__item--disabled' : ''].join(' ')}
+                        disabled={subtractDisabled}
+                        onClick={subtractDisabled ? undefined : (event) => {
                           event.stopPropagation()
                           onToggleOperation('subtract')
                           setOperationMenuPos(null)
                         }}
-                        title="Subtract — feature removes material"
+                        title={subtractDisabled ? t('featureTree.treeRow.operation.menuSubtractDisabledTooltip') : t('featureTree.treeRow.operation.menuSubtractTooltip')}
                       >
                         <span className="tree-operation-menu__icon">−</span>
-                        <span>Subtract</span>
+                        <span>{t('featureTree.operation.subtract')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={['tree-operation-menu__item', operation === 'line' ? 'tree-operation-menu__item--active' : ''].join(' ')}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          onToggleOperation('line')
+                          setOperationMenuPos(null)
+                        }}
+                        title={t('featureTree.treeRow.operation.menuLineClosedTooltip')}
+                      >
+                        <span className="tree-operation-menu__icon">
+                          <svg viewBox="0 0 24 24" width="12" height="12" focusable="false" aria-hidden="true">
+                            <line x1="3" y1="21" x2="21" y2="3" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                          </svg>
+                        </span>
+                        <span>{t('featureTree.operation.line')}</span>
                       </button>
                       <button
                         type="button"
@@ -1218,10 +1616,10 @@ function TreeRow({
                           onToggleOperation('region')
                           setOperationMenuPos(null)
                         }}
-                        title="Region mask — feature filters machining operations"
+                        title={t('featureTree.treeRow.operation.menuRegionTooltip')}
                       >
                         <span className="tree-operation-menu__icon tree-operation-menu__icon--region">□</span>
-                        <span>Region mask</span>
+                        <span>{t('featureTree.operation.region')}</span>
                       </button>
                     </>
                   )}
@@ -1233,14 +1631,14 @@ function TreeRow({
                       onToggleOperation('construction')
                       setOperationMenuPos(null)
                     }}
-                    title="Construction — sketch reference geometry, never machined"
+                    title={t('featureTree.treeRow.operation.menuConstructionTooltip')}
                   >
                     <span className="tree-operation-menu__icon tree-operation-menu__icon--construction">
                       <svg viewBox="0 0 24 24" width="12" height="12" focusable="false" aria-hidden="true">
                         <line x1="3" y1="21" x2="21" y2="3" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="4 3.4" />
                       </svg>
                     </span>
-                    <span>Construction</span>
+                    <span>{t('featureTree.operation.construction')}</span>
                   </button>
                 </div>
               </>
@@ -1255,8 +1653,32 @@ function TreeRow({
               event.stopPropagation()
               onSelectAllFeatures()
             }}
-            title="Select all features in folder"
-            aria-label="Select all features in folder"
+            title={t('featureTree.treeRow.selectAllInFolder')}
+            aria-label={t('featureTree.treeRow.selectAllInFolder')}
+          >
+            <svg viewBox="0 0 14 14" width="12" height="12" focusable="false" aria-hidden="true" style={{ display: 'block' }}>
+              <rect x="1.5" y="1.5" width="11" height="11" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2.5 1.5" />
+            </svg>
+          </button>
+        ) : null}
+        {onSelectAll ? (
+          <button
+            type="button"
+            className="tree-action-btn"
+            onClick={(event) => {
+              event.stopPropagation()
+              onSelectAll()
+            }}
+            title={
+              kind === 'tabs' ? t('featureTree.treeRow.selectAllTabs')
+              : kind === 'clamps' ? t('featureTree.treeRow.selectAllClamps')
+              : t('featureTree.treeRow.selectAllInFolder')
+            }
+            aria-label={
+              kind === 'tabs' ? t('featureTree.treeRow.selectAllTabs')
+              : kind === 'clamps' ? t('featureTree.treeRow.selectAllClamps')
+              : t('featureTree.treeRow.selectAllInFolder')
+            }
           >
             <svg viewBox="0 0 14 14" width="12" height="12" focusable="false" aria-hidden="true" style={{ display: 'block' }}>
               <rect x="1.5" y="1.5" width="11" height="11" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2.5 1.5" />
@@ -1274,8 +1696,8 @@ function TreeRow({
               event.stopPropagation()
               onToggleGrouped()
             }}
-            title={grouped ? 'Ungroup features' : 'Group features'}
-            aria-label={grouped ? 'Ungroup features' : 'Group features'}
+            title={grouped ? t('featureTree.treeRow.ungroup') : t('featureTree.treeRow.group')}
+            aria-label={grouped ? t('featureTree.treeRow.ungroup') : t('featureTree.treeRow.group')}
           >
             <Icon id="group" />
           </button>
@@ -1288,8 +1710,8 @@ function TreeRow({
               event.stopPropagation()
               onEditEntry()
             }}
-            title="Edit sketch"
-            aria-label="Edit sketch"
+            title={t('featureTree.treeRow.editSketch')}
+            aria-label={t('featureTree.treeRow.editSketch')}
           >
             <svg viewBox="0 0 14 14" width="12" height="12" focusable="false" aria-hidden="true" style={{ display: 'block' }}>
               <path fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" d="M1.5 12.5h2.5l7-7-2.5-2.5-7 7v2.5Zm7.5-9.5 2-2 2.5 2.5-2 2" />
@@ -1305,8 +1727,8 @@ function TreeRow({
               const rect = event.currentTarget.getBoundingClientRect()
               onMoreMenu(rect.left, rect.bottom)
             }}
-            title="More actions"
-            aria-label="More actions"
+            title={t('featureTree.treeRow.moreActions')}
+            aria-label={t('featureTree.treeRow.moreActions')}
           >
             ⋮
           </button>
@@ -1319,8 +1741,8 @@ function TreeRow({
               event.stopPropagation()
               onToggleVisible()
             }}
-            title={visible ? 'Hide entry' : 'Show entry'}
-            aria-label={visible ? 'Hide entry' : 'Show entry'}
+            title={visible ? t('featureTree.treeRow.hideEntry') : t('featureTree.treeRow.showEntry')}
+            aria-label={visible ? t('featureTree.treeRow.hideEntry') : t('featureTree.treeRow.showEntry')}
           >
             <Icon id={visible ? 'eye' : 'eye-off'} />
           </button>

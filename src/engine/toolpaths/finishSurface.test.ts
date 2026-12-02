@@ -29,13 +29,21 @@ import { snapClosedContourEntryToAnchor } from './finishSurfaceWaterline'
 import { generateRoughSurfaceToolpath } from './roughSurface'
 import { toClipperPath, normalizeWinding, DEFAULT_CLIPPER_SCALE, applyContourDirectionBySide, isClockwise, normalizeToolForProject } from './geometry'
 import { loadSTLTransformedGeometry } from '../csg'
-import { chooseHeightMapCellSize, computeXYBounds, getCachedHeightMap, safeToolTipZAt, type FinishSurfaceParallelCacheHost } from './finishSurfaceParallel'
+import { chooseHeightMapCellSize, computeXYBounds, getCachedHeightMap, modelSilhouettePathsForFinishSurface, safeToolTipZAt, type FinishSurfaceParallelCacheHost } from './finishSurfaceParallel'
 import { getMeshSliceIndex, sliceMeshAtZ } from './meshSlicing'
+import { pointInClipperPaths } from './modelProtection'
+import { resolveRegionDomainCentre } from './regionDomain'
+import { buildRegionMask } from './regions'
 import type { Point } from '../../types/project'
 import type { ClipperPath, PocketToolpathResult, ToolpathMove } from './types'
 import { simulateReplayItemsHeightfield } from '../simulation/replay'
 import type { SimulationGrid, SimulationReplayItem } from '../simulation/types'
 import { applyTabsToEdgeRoute } from './tabs'
+import { projectWithFeatures, replaceProjectFeatures, resolvedFeature } from '../../test/projectFixtures'
+
+const wtext = (w: { code: string; params?: Record<string, unknown> }): string =>
+  w.code === 'debug' ? String(w.params?.text ?? '') : [w.code, ...Object.values(w.params ?? {})].join(' ')
+
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
@@ -427,7 +435,7 @@ function makePocketBlockModelFeature(): SketchFeature {
 function makeOperation(): Operation {
   return {
     id: 'finish1',
-    name: 'Finish Surface',
+    name: 'Finish surface',
     kind: 'finish_surface',
     pass: 'finish',
     enabled: true,
@@ -457,7 +465,7 @@ function makeRoughSurfaceOperation(): Operation {
   return {
     ...makeOperation(),
     id: 'rough1',
-    name: 'Rough Surface',
+    name: 'Rough surface',
     kind: 'rough_surface',
     pass: 'rough',
     pocketPattern: 'offset',
@@ -465,12 +473,11 @@ function makeRoughSurfaceOperation(): Operation {
 }
 
 function makeProject(): { project: Project; operation: Operation } {
-  const project = {
+  const project = projectWithFeatures({
     ...newProject('finish-surface-test', 'mm'),
     tools: [makeTool()],
-    features: [makeModelFeature()],
-  }
-  return { project: normalizeProject(project), operation: makeOperation() }
+  }, [makeModelFeature()])
+  return { project, operation: makeOperation() }
 }
 
 function loadImportedBlockWaterlineProject(): { project: Project; operation: Operation } {
@@ -483,12 +490,6 @@ function loadImportedBlockWaterlineProject(): { project: Project; operation: Ope
     throw new Error('expected waterline finish operation in 3d-imported-block-test3.camj')
   }
   return { project, operation }
-}
-
-function normalizeProjectFeatures(project: Project): void {
-  const normalized = normalizeProject(project)
-  project.features = normalized.features
-  project.modelAssets = normalized.modelAssets
 }
 
 function cutMoves(moves: ToolpathMove[]): ToolpathMove[] {
@@ -528,9 +529,75 @@ function distanceToSliceBoundary(paths: Array<Array<[number, number]>>, point: P
   return minDistance
 }
 
+function distanceToClipperBoundary(paths: ClipperPath[], point: Point): number {
+  let minDistance = Number.POSITIVE_INFINITY
+  for (const path of paths) {
+    for (let i = 0; i < path.length; i += 1) {
+      const current = path[i]
+      const next = path[(i + 1) % path.length]
+      minDistance = Math.min(minDistance, distanceToSegment(
+        point,
+        { x: current.X / DEFAULT_CLIPPER_SCALE, y: current.Y / DEFAULT_CLIPPER_SCALE },
+        { x: next.X / DEFAULT_CLIPPER_SCALE, y: next.Y / DEFAULT_CLIPPER_SCALE },
+      ))
+    }
+  }
+  return minDistance
+}
+
+function distanceToRectBoundary(point: Point, x: number, y: number, w: number, h: number): number {
+  const corners = [
+    { x, y },
+    { x: x + w, y },
+    { x: x + w, y: y + h },
+    { x, y: y + h },
+  ]
+  let minDistance = Number.POSITIVE_INFINITY
+  for (let i = 0; i < corners.length; i += 1) {
+    minDistance = Math.min(minDistance, distanceToSegment(
+      point,
+      corners[i],
+      corners[(i + 1) % corners.length],
+    ))
+  }
+  return minDistance
+}
+
+/**
+ * The expected waterline region domain, computed with the *shared* resolver so
+ * a divergence between the waterline generator and `regionDomain.ts` fails
+ * here rather than silently drifting (issue #476).
+ */
+function waterlineRegionAllowedDomain(
+  modelFeature: SketchFeature,
+  regionFeatures: SketchFeature[],
+  toolOffset: number,
+): ClipperPath[] {
+  const domain = modelSilhouettePathsForFinishSurface(modelFeature)
+  const mask = buildRegionMask(regionFeatures)
+  return mask ? resolveRegionDomainCentre(domain, mask, toolOffset) : domain
+}
+
+function assertWaterlineCutsInsideDomain(cuts: ToolpathMove[], allowed: ClipperPath[]): void {
+  for (const move of cuts) {
+    for (const t of [0, 0.5, 1]) {
+      const point = {
+        x: move.from.x + (move.to.x - move.from.x) * t,
+        y: move.from.y + (move.to.y - move.from.y) * t,
+      }
+      assert(
+        pointInClipperPaths(allowed, point) || distanceToClipperBoundary(allowed, point) <= 1e-3,
+        `expected waterline cut at (${point.x.toFixed(4)}, ${point.y.toFixed(4)}) inside the region-resolved domain`,
+      )
+    }
+  }
+}
+
 function assertNoTargetMeshGougingCuts(project: Project, operation: Operation, result: PocketToolpathResult): void {
-  const modelFeature = project.features.find((feature) => feature.kind === 'stl' && feature.operation === 'model')
-  if (!modelFeature) throw new Error('expected imported model feature')
+  if (operation.target.source !== 'features' || operation.target.featureIds.length === 0) {
+    throw new Error('expected imported model feature target')
+  }
+  const modelFeature = resolvedFeature(project, operation.target.featureIds[0])
   const toolRecord = project.tools.find((tool) => tool.id === operation.toolRef)
   if (!toolRecord) throw new Error('expected operation tool')
   const tool = normalizeToolForProject(toolRecord, project)
@@ -916,7 +983,7 @@ function testFinishSurfaceRepeatGenerationIsStable(): void {
 function testFinishSurfaceAvoidsSurroundingAddFeature(): void {
   console.log('Testing finish_surface avoids surrounding add feature footprints...')
   const { project, operation } = makeProject()
-  project.features = [...project.features, makeProtectedAddFeature()]
+  replaceProjectFeatures(project, [...project.features, makeProtectedAddFeature()])
   const result = generateFinishSurfaceToolpath(project, operation)
   const protectedCuts = cutMoves(result.moves).filter((move) => (
     pointInsideProtectedBoss(move.from) || pointInsideProtectedBoss(move.to)
@@ -930,7 +997,7 @@ function testFinishSurfaceAvoidsSurroundingAddFeature(): void {
 function testFinishSurfaceRespectsContainingPocketDepth(): void {
   console.log('Testing finish_surface respects containing subtract pocket depth...')
   const { project, operation } = makeProject()
-  project.features = [makeContainingSubtractFeature(), ...project.features]
+  replaceProjectFeatures(project, [makeContainingSubtractFeature(), ...project.features])
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
   const minCutZ = Math.min(...cuts.map((move) => move.to.z))
@@ -943,7 +1010,7 @@ function testFinishSurfaceRespectsContainingPocketDepth(): void {
 function testFinishSurfaceRespectsSplitPocketDepths(): void {
   console.log('Testing finish_surface respects split subtract pocket depths...')
   const { project, operation } = makeProject()
-  project.features = [makeContainingSubtractFeature(), makeRightHalfSubtractFeature(), ...project.features]
+  replaceProjectFeatures(project, [makeContainingSubtractFeature(), makeRightHalfSubtractFeature(), ...project.features])
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
   const leftCutsBelowShallow = cuts.filter((move) => (
@@ -1070,7 +1137,7 @@ function testWaterlineRespectsContainingPocketDepth(): void {
   console.log('Testing waterline respects containing subtract pocket depth...')
   const { project } = makeProject()
   const operation = makeWaterlineOperation()
-  project.features = [makeContainingSubtractFeature(), ...project.features]
+  replaceProjectFeatures(project, [makeContainingSubtractFeature(), ...project.features])
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
@@ -1082,8 +1149,7 @@ function testWaterlineRespectsContainingPocketDepth(): void {
 function testWaterlineRegionActsAsFilterNotBoundaryContour(): void {
   console.log('Testing waterline region is a filter (no boundary contour cuts)...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature(), makeRegionFeatureRect('region1', 9, 0, 4, 10)]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature(), makeRegionFeatureRect('region1', 9, 0, 4, 10)])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     target: { source: 'features', featureIds: ['model1', 'region1'] },
@@ -1105,11 +1171,141 @@ function testWaterlineRegionActsAsFilterNotBoundaryContour(): void {
     `expected no region-boundary contour runs, got ${boundaryRuns.length}`)
 }
 
+function testWaterlineIncludeRegionDilatesForCoverage(): void {
+  console.log('Testing waterline include region dilates for coverage bounded by the model domain...')
+  const { project } = makeProject()
+  const region = makeRegionFeatureRect('region1', 9, 0, 4, 10)
+  replaceProjectFeatures(project, [makeTaperedModelFeature(), region])
+  const operation: Operation = {
+    ...makeWaterlineOperation(),
+    target: { source: 'features', featureIds: ['model1', 'region1'] },
+  }
+  project.operations = [operation]
+
+  const result = generateFinishSurfaceToolpath(project, operation)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'expected waterline cut moves')
+
+  const toolOffset = 0.5
+  const allowed = waterlineRegionAllowedDomain(resolvedFeature(project, 'model1'), [region], toolOffset)
+  assertWaterlineCutsInsideDomain(cuts, allowed)
+
+  // Coverage: the tool centre may reach toolOffset beyond the raw region so
+  // the cut covers it — proven by some cut point past x=13 — but never past
+  // the region dilated by toolOffset (bounded by the model domain).
+  const points = cuts.flatMap((move) => [
+    { x: move.from.x, y: move.from.y },
+    { x: (move.from.x + move.to.x) / 2, y: (move.from.y + move.to.y) / 2 },
+    { x: move.to.x, y: move.to.y },
+  ])
+  const beyondRaw = points.filter((point) => point.x > 13 + 1e-3)
+  const beyondDilated = points.filter((point) => point.x > 13 + toolOffset + 1e-3)
+  assert(beyondRaw.length > 0,
+    'expected coverage over-reach past the raw include region (centre may reach toolOffset beyond it)')
+  assert(beyondDilated.length === 0,
+    `expected no waterline cut beyond the region dilated by toolOffset=${toolOffset}, got ${beyondDilated.length}`)
+}
+
+function testWaterlineExcludeRegionKeepsToolCentreClearance(): void {
+  console.log('Testing waterline exclude region keeps tool-centre clearance...')
+  const { project } = makeProject()
+  const region = makeRegionFeatureRect('region1', 9, 0, 4, 10, 'exclude')
+  replaceProjectFeatures(project, [makeTaperedModelFeature(), region])
+  const operation: Operation = {
+    ...makeWaterlineOperation(),
+    target: { source: 'features', featureIds: ['model1', 'region1'] },
+  }
+  project.operations = [operation]
+
+  const result = generateFinishSurfaceToolpath(project, operation)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'expected waterline cut moves outside the exclude region')
+
+  const toolOffset = 0.5
+  const allowed = waterlineRegionAllowedDomain(resolvedFeature(project, 'model1'), [region], toolOffset)
+  assertWaterlineCutsInsideDomain(cuts, allowed)
+
+  // Containment: the tool centre stays toolOffset clear of the raw exclude
+  // region everywhere it cuts.
+  for (const move of cuts) {
+    for (const point of [move.from, move.to]) {
+      const clearance = distanceToRectBoundary(point, 9, 0, 4, 10)
+      assert(clearance >= toolOffset - 1e-3,
+        `expected tool centre at least ${toolOffset} clear of the exclude region, got ${clearance.toFixed(4)} at (${point.x.toFixed(4)}, ${point.y.toFixed(4)})`)
+    }
+  }
+}
+
+function testWaterlineOrderedIncludeThenExcludeComposition(): void {
+  console.log('Testing waterline ordered include-then-exclude region composition...')
+  const { project } = makeProject()
+  // The exclude must stay interior to the include — an exclude touching the
+  // include boundary makes Clipper drop the detached sliver on the far side.
+  const includeRegion = makeRegionFeatureRect('region1', 9, 0, 4, 10)
+  const excludeRegion = makeRegionFeatureRect('region2', 11, 2, 2, 6, 'exclude')
+  replaceProjectFeatures(project, [makeTaperedModelFeature(), includeRegion, excludeRegion])
+  const operation: Operation = {
+    ...makeWaterlineOperation(),
+    target: { source: 'features', featureIds: ['model1', 'region1', 'region2'] },
+  }
+  project.operations = [operation]
+
+  const result = generateFinishSurfaceToolpath(project, operation)
+  const cuts = cutMoves(result.moves)
+  assert(cuts.length > 0, 'expected waterline cut moves')
+
+  const toolOffset = 0.5
+  const allowed = waterlineRegionAllowedDomain(
+    resolvedFeature(project, 'model1'),
+    [includeRegion, excludeRegion],
+    toolOffset,
+  )
+  assertWaterlineCutsInsideDomain(cuts, allowed)
+
+  // Later exclude wins inside the include: the dilated exclude
+  // x∈[10.5,12.5] × y∈[1.5,8.5] must contain no cuts.
+  const inExcludedZone = cuts.filter((move) => {
+    const xs = [move.from.x, (move.from.x + move.to.x) / 2, move.to.x]
+    const ys = [move.from.y, (move.from.y + move.to.y) / 2, move.to.y]
+    return xs.some((x) => x > 10.5 + 1e-3 && x < 12.5 - 1e-3)
+      && ys.some((y) => y > 1.5 + 1e-3 && y < 8.5 - 1e-3)
+  })
+  assert(inExcludedZone.length === 0,
+    `expected no waterline cuts inside the excluded zone, got ${inExcludedZone.length}`)
+}
+
+function testWaterlineRegionCanOnlyNarrowCuts(): void {
+  console.log('Testing waterline region narrows (never adds) unmasked cuts...')
+  const { project } = makeProject()
+  project.operations = [{ ...makeWaterlineOperation() }]
+  const unmasked = generateFinishSurfaceToolpath(project, project.operations[0])
+  const unmaskedCuts = cutMoves(unmasked.moves)
+  assert(unmaskedCuts.length > 0, 'expected unmasked waterline cut moves')
+  assert(unmaskedCuts.some((move) => move.from.x < 8.5 || move.to.x < 8.5),
+    'expected unmasked cuts left of the region zone (x < 8.5)')
+
+  const region = makeRegionFeatureRect('region1', 9, 0, 4, 10)
+  replaceProjectFeatures(project, [makeModelFeature(), region])
+  const maskedOperation: Operation = {
+    ...makeWaterlineOperation(),
+    target: { source: 'features', featureIds: ['model1', 'region1'] },
+  }
+  project.operations = [maskedOperation]
+  const masked = generateFinishSurfaceToolpath(project, maskedOperation)
+  const maskedCuts = cutMoves(masked.moves)
+  assert(maskedCuts.length > 0, 'expected masked waterline cut moves')
+
+  // A region can only narrow the operation's own domain: everything left of
+  // the include region (dilated inward by the tool offset) must be gone.
+  const maskedMinX = Math.min(...maskedCuts.flatMap((move) => [move.from.x, move.to.x]))
+  assert(maskedMinX >= 8.5 - 1e-3,
+    `expected masked cuts to keep at least the include-inset bound x≥8.5, got min x ${maskedMinX.toFixed(4)}`)
+}
+
 function testWaterlineAdaptivelyRefinesShallowSlope(): void {
   console.log('Testing waterline adaptively refines shallow tapered slope...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.3,
@@ -1118,14 +1314,14 @@ function testWaterlineAdaptivelyRefinesShallowSlope(): void {
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
   const coarseLevelCount = 5 // top + 3 stepdowns + bottom
-  const insertedDebug = result.warnings.find((warning) => warning.includes('adaptive waterline inserted')) ?? ''
+  const insertedDebug = result.warnings.map(wtext).find((warning) => warning.includes('adaptive waterline inserted')) ?? ''
   const cuts = cutMoves(result.moves)
   const projectedCuts = cuts.filter((move) => move.source === 'projectedBand' || move.source === 'projectedCap')
   const has3DProjectedMove = projectedCuts.some((move) => Math.abs(move.from.z - move.to.z) > 1e-6)
   const maxProjectedZ = Math.max(...projectedCuts.map((move) => Math.max(move.from.z, move.to.z)))
 
   assert(result.stepLevels.length > coarseLevelCount,
-    `expected adaptive waterline to produce projected Z samples beyond ${coarseLevelCount}, got ${result.stepLevels.length} — debug: ${result.warnings.join('; ')}`)
+    `expected adaptive waterline to produce projected Z samples beyond ${coarseLevelCount}, got ${result.stepLevels.length} — debug: ${result.warnings.map(wtext).join('; ')}`)
   assert(projectedCuts.length > 0, 'expected projected micro-offset cut moves on shallow slope')
   assert(maxProjectedZ > 3.5, `expected projected top band cuts to blend near model top, got max Z ${maxProjectedZ}`)
   assert(has3DProjectedMove, 'expected projected micro-offset moves to vary Z along the cut')
@@ -1136,13 +1332,13 @@ function testWaterlineAdaptivelyRefinesShallowSlope(): void {
 function testWaterlineTipCapSmoothsConePeak(): void {
   console.log('Testing waterline projected cap smooths a cone peak...')
   const { project } = makeProject()
-  project.features = [makeConeModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeConeModelFeature()])
+  const microStepover = 0.2
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 1,
     stepover: 0.2,
-    waterlineMicroStepover: 0.2,
+    waterlineMicroStepover: microStepover,
     waterlineMaxRingsPerBand: 64,
     debugToolpath: true,
   }
@@ -1151,7 +1347,7 @@ function testWaterlineTipCapSmoothsConePeak(): void {
   const result = generateFinishSurfaceToolpath(project, operation)
   const capCuts = projectedWaterlineCuts(result, 'projectedCap')
   assert(capCuts.length > 0,
-    `expected projected cap cuts on cone peak, got none; debug: ${result.warnings.join('; ')}`)
+    `expected projected cap cuts on cone peak, got none; debug: ${result.warnings.map(wtext).join('; ')}`)
 
   const cuts = cutMoves(result.moves)
   const firstRealWaterlineIndex = cuts.findIndex((move) => !move.source)
@@ -1173,13 +1369,26 @@ function testWaterlineTipCapSmoothsConePeak(): void {
   const maxCapZ = Math.max(...capZs)
   const minCapZ = Math.min(...capZs)
   assert(maxCapZ > 3.6,
-    `expected projected cap to reach near cone peak, got max Z ${maxCapZ}; debug: ${result.warnings.join('; ')}`)
+    `expected projected cap to reach near cone peak, got max Z ${maxCapZ}; debug: ${result.warnings.map(wtext).join('; ')}`)
   assert(maxCapZ - minCapZ > 0.4,
     `expected projected cap to form a Z ramp instead of a flat crown, got range ${maxCapZ - minCapZ}`)
-  assert(minCapZ >= 2 - 1e-6,
-    `expected cone cap projection not to cut below the matched lower step Z=2, got min Z ${minCapZ}`)
+  const toolRadius = 0.5
+  const coneSlope = 4 / 5
+  const expectedSideContactZ = 2 - (
+    coneSlope * toolRadius
+    - toolRadius * (Math.sqrt(1 + coneSlope * coneSlope) - 1)
+  )
+  assert(Math.abs(minCapZ - expectedSideContactZ) < 0.05,
+    `expected cone cap outer edge to use ball-side contact near Z=${expectedSideContactZ}, got ${minCapZ}`)
   assert(maxCapRadius > 2.5,
     `expected projected cap to absorb the first lower cone boundary, got max radius ${maxCapRadius}`)
+  const terminalPassRadius = 0.01
+  const nearestCapRingRadius = Math.min(
+    ...capRadii.filter((radius) => radius > terminalPassRadius),
+  )
+  const maximumTerminalGap = microStepover * 1.5
+  assert(nearestCapRingRadius <= maximumTerminalGap,
+    `expected projected cap rings to bridge the cone apex within ${maximumTerminalGap}, got nearest ring radius ${nearestCapRingRadius}`)
 
   const nonCapInsideCrown = cutMoves(result.moves).filter((move) => (
     move.source !== 'projectedCap'
@@ -1209,8 +1418,7 @@ function testWaterlineTipCapSmoothsConePeak(): void {
 function testWaterlineTipCapFillsCollapsedBranch(): void {
   console.log('Testing waterline projected cap fills a collapsed branch...')
   const { project } = makeProject()
-  project.features = [makeUnevenTwinConeModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeUnevenTwinConeModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 1,
@@ -1238,18 +1446,59 @@ function testWaterlineTipCapFillsCollapsedBranch(): void {
     : Number.NEGATIVE_INFINITY
 
   assert(lowerPeakInnerCuts.length > 0,
-    `expected projected cap cuts inside the lower collapsed peak, got none; debug: ${result.warnings.join('; ')}`)
+    `expected projected cap cuts inside the lower collapsed peak, got none; debug: ${result.warnings.map(wtext).join('; ')}`)
   assert(maxLowerPeakInnerZ > 2.85,
     `expected collapsed peak cap to reach near the lower apex, got max Z ${maxLowerPeakInnerZ}`)
   assert(hasRisingInnerMove,
     'expected collapsed peak cap to use projected Z interpolation instead of a flat fill')
 }
 
+function testWaterlineTipCapBridgesPeakWithIntersectingAdd(): void {
+  console.log('Testing waterline projected cap bridges a peak with an intersecting add...')
+  const { project } = makeProject()
+  const intersectingAdd: SketchFeature = {
+    id: 'cone-edge-add',
+    name: 'Cone edge add',
+    kind: 'rect',
+    folderId: null,
+    sketch: {
+      profile: rectProfile(14, 4, 3, 2),
+      origin: { x: 0, y: 0 },
+      orientationAngle: 0,
+      dimensions: [],
+      constraints: [],
+    },
+    operation: 'add',
+    z_top: 5,
+    z_bottom: 0,
+    visible: true,
+    locked: false,
+  }
+  replaceProjectFeatures(project, [makeConeModelFeature(), intersectingAdd])
+  const operation: Operation = {
+    ...makeWaterlineOperation(),
+    stepdown: 1,
+    stepover: 0.2,
+    waterlineMicroStepover: 0.2,
+    waterlineMaxRingsPerBand: 64,
+  }
+  project.operations = [operation]
+
+  const result = generateFinishSurfaceToolpath(project, operation)
+  const capRadii = projectedWaterlineCuts(result, 'projectedCap')
+    .flatMap((move) => [move.from, move.to])
+    .map((point) => Math.hypot(point.x - 10, point.y - 5))
+    .filter((radius) => radius > 0.01)
+  assert(capRadii.length > 0, 'expected projected cap rings with an intersecting add')
+  const nearestCapRingRadius = Math.min(...capRadii)
+  assert(nearestCapRingRadius <= 0.3,
+    `expected projected cap rings to bridge the apex despite an intersecting add, got nearest ring radius ${nearestCapRingRadius}`)
+}
+
 function testWaterlineAdaptiveRefinementCanBeDisabled(): void {
   console.log('Testing waterline adaptive refinement can be disabled...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.3,
@@ -1262,15 +1511,14 @@ function testWaterlineAdaptiveRefinementCanBeDisabled(): void {
 
   assert(projectedCuts.length === 0,
     `expected no projected cuts when adaptive refinement is disabled, got ${projectedCuts.length}`)
-  assert(result.warnings.some((warning) => warning.includes('adaptive refinement is disabled')),
-    `expected disabled adaptive refinement debug warning, got: ${result.warnings.join('; ')}`)
+  assert(result.warnings.map(wtext).some((warning) => warning.includes('adaptive refinement is disabled')),
+    `expected disabled adaptive refinement debug warning, got: ${result.warnings.map(wtext).join('; ')}`)
 }
 
 function testWaterlineMicroStepoverControlsProjectedDensity(): void {
   console.log('Testing waterline adaptive spacing controls projected pass density...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const coarseOperation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.8,
@@ -1295,8 +1543,7 @@ function testWaterlineMicroStepoverControlsProjectedDensity(): void {
 function testWaterlineZeroMicroStepoverUsesLegacyRatioFallback(): void {
   console.log('Testing waterline zero adaptive spacing uses legacy stepover-ratio fallback...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const legacyOperation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.25,
@@ -1322,8 +1569,7 @@ function testWaterlineZeroMicroStepoverUsesLegacyRatioFallback(): void {
 function testWaterlineRefinementThresholdControlsProjectedBands(): void {
   console.log('Testing waterline trigger gap controls projected band insertion...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const autoThresholdOperation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.3,
@@ -1348,8 +1594,7 @@ function testWaterlineRefinementThresholdControlsProjectedBands(): void {
 function testWaterlineAdaptiveDoesNotRefineSteepVerticalWalls(): void {
   console.log('Testing waterline adaptive refinement avoids 3D micro passes on steep vertical walls...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 0.5,
@@ -1368,8 +1613,7 @@ function testWaterlineAdaptiveDoesNotRefineSteepVerticalWalls(): void {
 function testWaterlineAdaptiveSubdivisionIsBounded(): void {
   console.log('Testing waterline adaptive subdivision is bounded...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.001,
@@ -1379,16 +1623,24 @@ function testWaterlineAdaptiveSubdivisionIsBounded(): void {
   const result = generateFinishSurfaceToolpath(project, operation)
   const projectedCuts = cutMoves(result.moves).filter((move) => move.source === 'projectedBand' || move.source === 'projectedCap')
   assert(projectedCuts.length < 350_000,
-    `expected bounded projected micro-offset cuts, got ${projectedCuts.length} — debug: ${result.warnings.join('; ')}`)
-  assert(result.warnings.some((warning) => warning.includes('insert cap') || warning.includes('pass limit')),
-    `expected projected refinement to report a limit, got: ${result.warnings.join('; ')}`)
+    `expected bounded projected micro-offset cuts, got ${projectedCuts.length} — debug: ${result.warnings.map(wtext).join('; ')}`)
+  // This used to assert that an absolute subdivision cap had fired, which is
+  // exactly the bound #698 removed: the refinement is now bounded by a
+  // coverage budget that is spacing-free, so an absurd spacing buys a finer
+  // surface rather than running into a ceiling. What still has to hold is that
+  // the refinement terminates *on its own* on this model — if a future change
+  // makes it run away, the catastrophic ring backstop fires and says so here.
+  // The budget warnings themselves are covered in
+  // finishSurfaceWaterlineBudget.test.ts.
+  assert(projectedCuts.length > 0, 'expected the adaptive refinement to run at all')
+  assert(result.warnings.every((warning) => warning.code !== 'waterlineRefinementTruncated'),
+    `expected the refinement to terminate without hitting the ring backstop, got: ${result.warnings.map(wtext).join('; ')}`)
 }
 
 function testWaterlineMaxRingsPerBandLimitsProjectedRings(): void {
   console.log('Testing waterline max rings per band limits adaptive passes...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const unrestrictedOperation: Operation = {
     ...makeWaterlineOperation(),
     stepover: 0.2,
@@ -1410,7 +1662,7 @@ function testWaterlineMaxRingsPerBandLimitsProjectedRings(): void {
   assert(limitedProjected.length > 0, 'expected limited adaptive pass to still emit projected cuts')
   assert(limitedProjected.length < unrestrictedProjected.length,
     `expected max rings per band to reduce projected cuts, limited=${limitedProjected.length}, unrestricted=${unrestrictedProjected.length}`)
-  assert(limited.warnings.some((warning) => warning.includes('pass limit')),
+  assert(limited.warnings.map(wtext).some((warning) => warning.includes('pass limit')),
     `expected pass limit debug warning, got: ${limited.warnings.join('; ')}`)
 }
 
@@ -1482,57 +1734,58 @@ function testWaterlineNewOperationGetsToolDerivedAdaptiveSpacing(): void {
     `expected tool-derived adaptive spacing of 1, got ${operation.waterlineMicroStepover}`)
 }
 
-function testWaterlineLevelsAreConstantBands(): void {
-  console.log('Testing waterline levels are constant Z bands...')
+function testWaterlineProjectsPathsToBallContactSurface(): void {
+  console.log('Testing waterline paths use swept ball-endmill contact Z...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
-  const operation = makeWaterlineOperation()
-  project.operations = [operation]
-  const result = generateFinishSurfaceToolpath(project, operation)
-  const expected = [4, 3, 2, 1, 0]
-  for (const z of expected) {
-    const has = result.stepLevels.some((level) => Math.abs(level - z) < 1e-6)
-    assert(has, `expected constant waterline level near Z=${z}, got ${result.stepLevels.join(', ')}`)
-  }
-}
-
-function testWaterlineEmitsBandBoundaryLevels(): void {
-  console.log('Testing waterline emits current band boundary levels...')
-  const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
-  const operation: Operation = {
-    ...makeWaterlineOperation(),
-    stepover: 0.3,
-  }
-  project.operations = [operation]
-  const result = generateFinishSurfaceToolpath(project, operation)
-  const hasBandBoundaryNear4 = result.stepLevels.some((z) => z < 4.01 && z > 3.99)
-  const hasBandBoundaryNear3 = result.stepLevels.some((z) => z < 3.01 && z > 2.99)
-  const hasBandBoundaryNear2 = result.stepLevels.some((z) => z < 2.01 && z > 1.99)
-
-  assert(hasBandBoundaryNear4, `expected current-band boundary near Z=4 in ${result.stepLevels.join(', ')}`)
-  assert(hasBandBoundaryNear3, `expected current-band boundary near Z=3 in ${result.stepLevels.join(', ')}`)
-  assert(hasBandBoundaryNear2, `expected current-band boundary near Z=2 in ${result.stepLevels.join(', ')}`)
-}
-
-function testWaterlineBallEndmillUsesSideContactZ(): void {
-  console.log('Testing waterline ball-endmill stays on constant slice Z levels...')
-  const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   const operation = makeWaterlineOperation()
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
-  const stepLevels = result.stepLevels
-  const maxCutZ = Math.max(...stepLevels)
-  const hasBand3 = stepLevels.some((z) => Math.abs(z - 3) < 1e-6)
-
   assert(cuts.length > 0, 'expected waterline cut moves')
-  assert(Math.abs(maxCutZ - 4) < 1e-6, `expected top waterline at Z=4, got ${maxCutZ}`)
-  assert(hasBand3, `expected band level near Z=3, got ${stepLevels.join(', ')}`)
+
+  const modelFeature = resolvedFeature(project, 'model1')
+  const toolRecord = project.tools.find((candidate) => candidate.id === operation.toolRef)
+  if (!toolRecord) throw new Error('Assertion failed: expected Waterline tool')
+  const tool = normalizeToolForProject(toolRecord, project)
+  const stlData = loadSTLTransformedGeometry(modelFeature, project)
+  if (!stlData) throw new Error('Assertion failed: expected tapered STL geometry')
+  const bbox = computeXYBounds(stlData.positions)
+  const stepoverDistance = Math.max(
+    operation.waterlineMicroStepover && operation.waterlineMicroStepover > 0
+      ? operation.waterlineMicroStepover
+      : (operation.stepover ?? 0.5) * tool.diameter,
+    1e-3,
+  )
+  const cellSize = chooseHeightMapCellSize(
+    bbox,
+    Math.min(tool.radius / 3, stepoverDistance * 0.5),
+    [],
+  )
+  const heightMap = getCachedHeightMap(
+    stlData as FinishSurfaceParallelCacheHost,
+    stlData.positions,
+    stlData.index,
+    bbox,
+    cellSize,
+  )
+  const tolerance = Math.max(1e-5, tool.radius * 0.05)
+  let comparedPoints = 0
+  let correctedSlopePoints = 0
+  for (const point of cuts.flatMap((move) => [move.from, move.to])) {
+    const contactZ = safeToolTipZAt(point.x, point.y, heightMap, tool)
+    if (!Number.isFinite(contactZ)) continue
+    const expectedZ = Math.max(0, contactZ)
+    assert(Math.abs(point.z - expectedZ) <= tolerance,
+      `expected Waterline point Z=${point.z} to match swept contact Z=${expectedZ}`)
+    comparedPoints += 1
+    if (point.z > 2.4 && point.z < 2.9) correctedSlopePoints += 1
+  }
+
+  assert(comparedPoints > 100,
+    `expected many Waterline contact samples, got ${comparedPoints}`)
+  assert(correctedSlopePoints > 0,
+    'expected nominal Z=3 slope ring to run below slice Z at ball-side contact')
 }
 
 function testWaterlineReachesModelTop(): void {
@@ -1542,18 +1795,19 @@ function testWaterlineReachesModelTop(): void {
   operation.stepdown = 1
   project.operations = [operation]
   const result = generateFinishSurfaceToolpath(project, operation)
-  const maxZ = Math.max(...result.stepLevels)
+  const maxTipZ = Math.max(...result.stepLevels)
   const topZ = 4
+  const ballRadius = 0.5
 
   assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
-  assert(maxZ >= topZ - 1e-6, `expected waterline to reach top ${topZ}, got ${maxZ}`)
+  assert(maxTipZ + ballRadius >= topZ - 1e-6,
+    `expected swept Waterline cutter to reach top ${topZ}, got tip Z ${maxTipZ}`)
 }
 
 function testWaterlineBlendsWithRoughInCombinedSimulation(): void {
   console.log('Testing rough + waterline combined replay remains stable...')
   const { project } = makeProject()
-  project.features = [makeTaperedModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeTaperedModelFeature()])
   project.stock = {
     ...project.stock,
     profile: rectProfile(0, 0, 20, 10),
@@ -1611,8 +1865,7 @@ function testWaterlineBlendsWithRoughInCombinedSimulation(): void {
 function testWaterlinePocketBlockSimplification(): void {
   console.log('Testing waterline simplification on steep pocket block...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 0.5,
@@ -1645,8 +1898,7 @@ function testWaterlinePocketBlockSimplification(): void {
 function testWaterlineIgnoresContainingAddAsIntersectingWall(): void {
   console.log('Testing waterline ignores containing add features as intersecting walls...')
   const { project } = makeProject()
-  project.features = [makeContainingAddFeature(), makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makeContainingAddFeature(), makePocketBlockModelFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 0.5,
@@ -1666,8 +1918,7 @@ function testWaterlineIgnoresContainingAddAsIntersectingWall(): void {
 function testWaterlineCutsIntersectingAddFeatureWalls(): void {
   console.log('Testing waterline cuts intersecting add feature walls...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature(), makeIntersectingAddFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature(), makeIntersectingAddFeature()])
   const operation: Operation = {
     ...makeWaterlineOperation(),
     stepdown: 0.5,
@@ -1739,7 +1990,7 @@ function testWaterlineClipsIntersectingWallToActualModelSpan(): void {
 function testFinishSurfaceExcludesAddOwnedPocketFromZRange(): void {
   console.log('Testing finish_surface excludes add-feature-owned pocket from Z range...')
   const { project, operation } = makeProject()
-  project.features = [makeAddOwnedPocketParent(), makeAddOwnedPocketFeature(), ...project.features]
+  replaceProjectFeatures(project, [makeAddOwnedPocketParent(), makeAddOwnedPocketFeature(), ...project.features])
   const result = generateFinishSurfaceToolpath(project, operation)
   const cuts = cutMoves(result.moves)
   assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
@@ -1754,8 +2005,7 @@ function testFinishSurfaceExcludesAddOwnedPocketFromZRange(): void {
 function testWaterlineRespectsTabZRange(): void {
   console.log('Testing waterline respects tab Z range...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const tabRect = { x: 0, y: 0, w: 3, h: 3 }
   project.tabs = [{
     id: 'tab1',
@@ -1807,8 +2057,7 @@ function testWaterlineRespectsTabZRange(): void {
 function testWaterlineRespectsClampFootprint(): void {
   console.log('Testing waterline respects clamp footprint...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const clampRect = { x: 0, y: 0, w: 3, h: 3 }
   project.clamps = [{
     id: 'clamp1',
@@ -1831,7 +2080,14 @@ function testWaterlineRespectsClampFootprint(): void {
     segmentIntersectsRect2D(move.from, move.to, clampRect)
   ))
 
-  assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
+  // Respecting the clamp is half of it; saying so is the other half. Avoiding it
+  // silently leaves an unexplained bare patch on the finished surface (#458).
+  assert(
+    result.warnings.length === 1
+      && result.warnings[0].code === 'clampBlockedCut'
+      && result.warnings[0].params?.name === 'Corner clamp',
+    `expected exactly one clampBlockedCut naming the clamp, got ${JSON.stringify(result.warnings)}`,
+  )
   assert(cutsInClamp.length === 0, `expected no cuts in clamp footprint, got ${cutsInClamp.length}`)
 }
 
@@ -1969,8 +2225,7 @@ function loopBounds(loop: Point[]): { minX: number; maxX: number; minY: number; 
 function testWaterlineClimbWindsCorrectlyOnBothSides(): void {
   console.log('Testing waterline climb winds CCW around model and CW inside pocket ...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const op: Operation = {
     ...makeWaterlineOperation(),
     target: { source: 'features', featureIds: ['model1'] },
@@ -2011,8 +2266,7 @@ function testWaterlineClimbWindsCorrectlyOnBothSides(): void {
 function testWaterlineConventionalWindsOppositeOfClimb(): void {
   console.log('Testing waterline conventional winds CW around model and CCW inside pocket ...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const op: Operation = {
     ...makeWaterlineOperation(),
     target: { source: 'features', featureIds: ['model1'] },
@@ -2078,9 +2332,14 @@ testWaterlineStepLevelsDescend()
 testWaterlineRepeatIsStable()
 testWaterlineRespectsContainingPocketDepth()
 testWaterlineRegionActsAsFilterNotBoundaryContour()
+testWaterlineIncludeRegionDilatesForCoverage()
+testWaterlineExcludeRegionKeepsToolCentreClearance()
+testWaterlineOrderedIncludeThenExcludeComposition()
+testWaterlineRegionCanOnlyNarrowCuts()
 testWaterlineAdaptivelyRefinesShallowSlope()
 testWaterlineTipCapSmoothsConePeak()
 testWaterlineTipCapFillsCollapsedBranch()
+testWaterlineTipCapBridgesPeakWithIntersectingAdd()
 testWaterlineAdaptiveRefinementCanBeDisabled()
 testWaterlineMicroStepoverControlsProjectedDensity()
 testWaterlineZeroMicroStepoverUsesLegacyRatioFallback()
@@ -2090,9 +2349,7 @@ testWaterlineAdaptiveSubdivisionIsBounded()
 testWaterlineMaxRingsPerBandLimitsProjectedRings()
 testWaterlineQualityControlsNormalizeAndConvertUnits()
 testWaterlineNewOperationGetsToolDerivedAdaptiveSpacing()
-testWaterlineLevelsAreConstantBands()
-testWaterlineEmitsBandBoundaryLevels()
-testWaterlineBallEndmillUsesSideContactZ()
+testWaterlineProjectsPathsToBallContactSurface()
 testWaterlineReachesModelTop()
 testWaterlineBlendsWithRoughInCombinedSimulation()
 testWaterlinePocketBlockSimplification()
@@ -2114,8 +2371,7 @@ testWaterlineSnapsDriftedClosedRingEntryToPreviousEndpoint()
 function testWaterlineFinishesOneColumnBeforeNext(): void {
   console.log('Testing waterline finishes one column top-to-bottom before moving to the next...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const op: Operation = {
     ...makeWaterlineOperation(),
     target: { source: 'features', featureIds: ['model1'] },
@@ -2169,8 +2425,7 @@ function testWaterlineFinishesOneColumnBeforeNext(): void {
 function testWaterlineColumnDescentReusesSameXYWithPlunge(): void {
   console.log('Testing waterline column descent reuses XY and emits plunge instead of retract...')
   const { project } = makeProject()
-  project.features = [makePocketBlockModelFeature()]
-  normalizeProjectFeatures(project)
+  replaceProjectFeatures(project, [makePocketBlockModelFeature()])
   const op: Operation = {
     ...makeWaterlineOperation(),
     target: { source: 'features', featureIds: ['model1'] },
@@ -2239,11 +2494,10 @@ function testParallelFinishLinksScanlinesOnFlatPocket(): void {
   // Use a region feature to restrict parallel finish to the pocket interior
   // only, so every scanline is entirely on the flat floor (no walls crossing).
   // This isolates the scanline-to-scanline link case the user reported.
-  project.features = [
+  replaceProjectFeatures(project, [
     makePocketBlockModelFeature(),
     makeRegionFeatureRect('region-pocket', 6.5, 3.5, 7, 3),
-  ]
-  normalizeProjectFeatures(project)
+  ])
   const op: Operation = {
     ...makeOperation(),
     target: { source: 'features', featureIds: ['model1', 'region-pocket'] },
@@ -2293,11 +2547,10 @@ testParallelFinishLinksScanlinesOnFlatPocket()
 function testParallelFinishCutsOverDeepTab(): void {
   console.log('Testing parallel finish cuts over a deep tab in the pocket floor...')
   const { project } = makeProject()
-  project.features = [
+  replaceProjectFeatures(project, [
     makePocketBlockModelFeature(),
     makeRegionFeatureRect('region-pocket', 6.5, 3.5, 7, 3),
-  ]
-  normalizeProjectFeatures(project)
+  ])
   // Tab sits inside the pocket footprint with its top well BELOW the pocket
   // floor (floor at z=2, tab top at z=0.5). The cutter never touches the tab,
   // so the toolpath must still cover this XY area.
@@ -2333,11 +2586,10 @@ function testParallelFinishCutsOverDeepTab(): void {
 function testParallelFinishPreservesTabWhenSurfaceDipsIntoIt(): void {
   console.log('Testing parallel finish clamps Z up to tab.z_top inside tab footprint...')
   const { project } = makeProject()
-  project.features = [
+  replaceProjectFeatures(project, [
     makePocketBlockModelFeature(),
     makeRegionFeatureRect('region-pocket', 6.5, 3.5, 7, 3),
-  ]
-  normalizeProjectFeatures(project)
+  ])
   // Tab top sits ABOVE the pocket floor — the natural finish surface dips
   // into the tab. The toolpath must raise its Z to tab.z_top inside the
   // tab footprint so the tab is left standing.
@@ -2381,13 +2633,12 @@ function testParallelFinishPreservesTabWhenSurfaceDipsIntoIt(): void {
 function testParallelFinishHonorsOrderedRegionMaskModes(): void {
   console.log('Testing parallel finish honors ordered include/exclude region masks...')
   const { project } = makeProject()
-  project.features = [
+  replaceProjectFeatures(project, [
     makePocketBlockModelFeature(),
     makeRegionFeatureRect('outer-region', 6.5, 3.5, 7, 3, 'include'),
     makeRegionFeatureRect('exclude-region', 8, 4, 4, 2, 'exclude'),
     makeRegionFeatureRect('inner-region', 9.25, 4.6, 1.5, 0.8, 'include'),
-  ]
-  normalizeProjectFeatures(project)
+  ])
   const op: Operation = {
     ...makeOperation(),
     target: { source: 'features', featureIds: ['model1', 'outer-region', 'exclude-region', 'inner-region'] },
@@ -2403,6 +2654,14 @@ function testParallelFinishHonorsOrderedRegionMaskModes(): void {
   let hasOuterCut = false
   let hasInnerCut = false
 
+  // centreInset = tool.radius + stockToLeaveRadial = 0.5.  The centre-domain
+  // resolver dilates both include and exclude entries by centreInset before
+  // composing them, so the tool centre stays centreInset clear of excluded
+  // boundaries and may reach centreInset beyond included boundaries.
+  const ci = 0.5 // tool.radius = 1mm diameter / 2
+  const dilatedExclude = { x: 8 - ci, y: 4 - ci, w: 4 + 2 * ci, h: 2 + 2 * ci }
+  const dilatedInner = { x: 9.25 - ci, y: 4.6 - ci, w: 1.5 + 2 * ci, h: 0.8 + 2 * ci }
+
   assert(result.warnings.length === 0, `unexpected warnings: ${result.warnings.join(', ')}`)
   assert(cuts.length > 0, 'expected parallel finish cuts inside the ordered region mask')
   for (const move of cuts) {
@@ -2410,11 +2669,15 @@ function testParallelFinishHonorsOrderedRegionMaskModes(): void {
       x: move.from.x + (move.to.x - move.from.x) * t,
       y: move.from.y + (move.to.y - move.from.y) * t,
     }))
-    hasOuterCut ||= samples.some((point) => pointInsideRect(point, { x: 6.5, y: 3.5, w: 1, h: 1 }))
-    hasInnerCut ||= samples.some((point) => pointInsideRect(point, { x: 9.25, y: 4.6, w: 1.5, h: 0.8 }))
+    const outerRect = { x: 6.5, y: 3.5, w: 1, h: 1 }
+    const innerRect = { x: 9.25, y: 4.6, w: 1.5, h: 0.8 }
+    hasOuterCut ||= samples.some((point) => pointInsideRect(point, outerRect))
+    hasInnerCut ||= samples.some((point) => pointInsideRect(point, innerRect))
+    // Each sampled point must either be outside the dilated exclude or inside
+    // the dilated inner re-include (the later include restores that area).
     assert(
-      samples.every((point) => !pointInsideRect(point, { x: 8, y: 4, w: 4, h: 2 })
-        || pointInsideRect(point, { x: 9.25, y: 4.6, w: 1.5, h: 0.8 })),
+      samples.every((point) => !pointInsideRect(point, dilatedExclude)
+        || pointInsideRect(point, dilatedInner)),
       `parallel finish should remove excluded area except the later include, got move ${JSON.stringify(move)}`,
     )
   }
@@ -2425,11 +2688,10 @@ function testParallelFinishHonorsOrderedRegionMaskModes(): void {
 function testParallelFinishExcludeOnlyKeepsOuterCoverage(): void {
   console.log('Testing parallel finish exclude-only mask keeps outer model coverage...')
   const { project } = makeProject()
-  project.features = [
+  replaceProjectFeatures(project, [
     makePocketBlockModelFeature(),
     makeRegionFeatureRect('exclude-region', 6.5, 3.5, 7, 3, 'exclude'),
-  ]
-  normalizeProjectFeatures(project)
+  ])
   const op: Operation = {
     ...makeOperation(),
     target: { source: 'features', featureIds: ['model1', 'exclude-region'] },

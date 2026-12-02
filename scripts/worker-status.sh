@@ -2,15 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # worker-status.sh — cheap, bounded status probe for a dispatched slice.
-# Reads the progress log written by dispatch-task.sh / run-claude-deepseek-agent.sh
-# and reports the worker's state plus its recent activity. Designed for a manager
-# to poll every 30-60s instead of blocking on (or killing) a long dispatch:
-# judge the worker by idle time since its last progress entry, never by total
-# wall-clock runtime — a healthy slice can run 10+ minutes.
+# Reads the progress log written by dispatch-task.sh and its provider leaves and
+# reports the worker's state plus its recent marker. Designed for a manager to
+# poll every 30-60s instead of blocking on (or killing) a long dispatch: judge
+# the worker by idle time since its last marker, never by total wall-clock runtime.
 
 set -euo pipefail
 
-WORKTREE_BASE="${PURECUT_WORKTREE_BASE:-/Users/frankp/Projects/worktrees/purecutcnc}"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# REPO_ROOT is the repository (primary checkout), not the invoked copy's
+# worktree — see issue #637.
+if repo_common_dir="$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  readonly REPO_ROOT="$(dirname "$repo_common_dir")"
+else
+  printf 'worker-status: not inside a git repository: %s\n' "$SCRIPT_DIR" >&2
+  exit 1
+fi
+WORKTREE_BASE="${PURECUT_WORKTREE_BASE:-$(dirname "$REPO_ROOT")/worktrees/$(basename "$REPO_ROOT")}"
 
 usage() {
   cat <<'EOF'
@@ -19,12 +27,17 @@ Usage: scripts/worker-status.sh --slug SLUG [options]
 
 Report the state of a dispatched worker from its progress log:
   state=waiting     log not created yet (dispatch still setting up)
-  state=running     worker active; idle= shows seconds since the last entry
-  state=stale       no progress for --stale-after seconds — inspect the log
+  state=running     worker active; idle= shows seconds since the last marker
+  state=stale       no marker for --stale-after seconds — inspect the log
                     tail and worktree before deciding anything; do not kill
                     on this signal alone
   state=verifying   worker exited; independent build gate in progress
   state=done        dispatch finished; read the dispatch report
+
+DSH tails its own active session artifact for observed assistant, tool-call, and
+tool-result events. Its process-alive heartbeat is only a fallback, not
+tool-level activity; inspect the final response and worktree before treating a
+long-running DSH worker as healthy.
 
 Options:
   --slug SLUG         Locate the log at $PURECUT_WORKTREE_BASE/SLUG.progress.log.
@@ -63,7 +76,7 @@ if [[ ! -f "$log" ]]; then
   exit 0
 fi
 
-mtime="$(stat -f '%m' "$log" 2>/dev/null || stat -c '%Y' "$log" 2>/dev/null)" \
+mtime="$(stat -c '%Y' "$log" 2>/dev/null || stat -f '%m' "$log" 2>/dev/null)" \
   || fail "cannot stat progress log: $log"
 idle=$(( $(date +%s) - mtime ))
 
@@ -80,7 +93,7 @@ fi
 
 printf 'state=%s idle=%ss log=%s\n' "$state" "$idle" "$log"
 if [[ "$state" == "stale" ]]; then
-  printf 'no progress for %ss — inspect the log tail and worktree before acting; do not kill on this alone\n' "$idle"
+  printf 'no marker for %ss — inspect the log tail and worktree before acting; do not kill on this alone\n' "$idle"
 fi
 printf -- '--- last %s entries ---\n' "$lines"
 tail -n "$lines" "$log"

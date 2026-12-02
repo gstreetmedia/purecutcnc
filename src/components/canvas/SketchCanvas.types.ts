@@ -63,6 +63,8 @@ export interface SketchCanvasHandle {
 }
 
 export interface SketchCanvasProps {
+  modelPlacementBack?: boolean
+  isActive: boolean
   onFeatureContextMenu?: (featureId: string, x: number, y: number) => void
   onTabContextMenu?: (tabId: string, x: number, y: number) => void
   onClampContextMenu?: (clampId: string, x: number, y: number) => void
@@ -77,6 +79,12 @@ export interface SketchCanvasProps {
   onToggleDepthLegend?: () => void
   toolpathVisibility?: ToolpathVisibility
   onToolpathVisibilityChange?: (visibility: ToolpathVisibility) => void
+  toolpathPanelExpanded?: boolean
+  onToolpathPanelExpandedChange?: (expanded: boolean) => void
+  /** Transient display filter for the selected planar, multi-level toolpath. */
+  toolpathLevel?: number | null
+  toolpathLevelValues?: readonly number[]
+  onToolpathLevelChange?: (level: number | null) => void
   /**
    * A1.3: when an operation kind is armed/hovered in the CAM "Add operation"
    * menu, the canvas highlights features that operation could act on and dims

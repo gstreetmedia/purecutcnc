@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react'
+import { useModelPlacementCommands } from './app/useModelPlacementCommands'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CAMPanel } from './components/cam/CAMPanel'
+import { operationOnActiveSetup } from './components/cam/setupSections'
 import { SketchCanvas, type SketchCanvasHandle } from './components/canvas/SketchCanvas'
 import type { OperationKind } from './types/project'
 import { FeatureContextMenu } from './components/feature-tree/FeatureContextMenu'
@@ -26,7 +28,8 @@ import { isTabletMode, useShellMode } from './components/layout/useShellMode'
 import { CreationToolbar, GlobalToolbar } from './components/layout/Toolbar'
 import { SimulationViewport, type SimulationViewportHandle } from './components/simulation/SimulationViewport'
 import { Viewport3D, type Viewport3DHandle } from './components/viewport3d/Viewport3D'
-import { type ToolpathVisibility, DEFAULT_TOOLPATH_VISIBILITY } from './components/toolpathVisibility'
+import { type ToolpathVisibility, DEFAULT_TOOLPATH_VISIBILITY, ALL_TOOLPATH_HIDDEN } from './components/toolpathVisibility'
+import { useToolpathLevelSelection } from './components/useToolpathLevelSelection'
 import { ExportDialog } from './components/export/ExportDialog'
 import { ModelExportDialog } from './components/export/ModelExportDialog'
 import { PrintDesignDialog } from './components/export/PrintDesignDialog'
@@ -34,16 +37,20 @@ import { NewProjectDialog } from './components/project/NewProjectDialog'
 import { ImportGeometryDialog } from './components/project/ImportGeometryDialog'
 import { EmptyStateOverlay } from './components/onboarding/EmptyStateOverlay'
 import { AboutDialog } from './components/about/AboutDialog'
-import { useProjectStore } from './store/projectStore'
-import { useDesktopIntegration } from './platform/useDesktopIntegration'
+import { MachineUpdateNotice } from './components/machine/MachineUpdateNotice'
+import { toolpathGenerationDeferred, useProjectStore } from './store/projectStore'
+import { useAppDesktopIntegration } from './app/useAppDesktopIntegration'
 import { useLocalStorageState } from './hooks/useLocalStorageState'
 import { useToolpathGeneration } from './app/useToolpathGeneration'
+import { StatusBarExtras } from './components/layout/StatusBarExtras'
+import { useExecutorPreference } from './app/toolpathGeneration/useExecutorPreference'
 import { useSimulationModel } from './app/useSimulationModel'
 import { useTreeContextMenu } from './app/useTreeContextMenu'
 import { useFeatureTreeActions } from './app/useFeatureTreeActions'
 import { useSnapSettings } from './app/useSnapSettings'
 import { useZoomWindow } from './app/useZoomWindow'
 import { useEmptyStateEngagement } from './app/useEmptyStateEngagement'
+import { useOperationSelection } from './app/useOperationSelection'
 
 const DEPTH_LEGEND_COLLAPSED_STORAGE_KEY = 'camcam.depthLegendCollapsed'
 
@@ -58,19 +65,23 @@ const DEPTH_LEGEND_CODEC = {
 function App() {
   const [centerTab, setCenterTab] = useState<'sketch' | 'preview3d' | 'simulation'>('sketch')
   const [rightTab, setRightTab] = useState<'operations' | 'tools'>('operations')
-  const [workspaceLayout, setWorkspaceLayout] = useState<'lcr' | 'lc' | 'c' | 'cr'>('lcr')
   const tabletShell = isTabletMode(useShellMode())
-  const [selectedOperationId, setSelectedOperationId] = useState<string | null>(null)
+  // The selection and its one write: selecting an operation of another face
+  // turns the workspace over to that face (issue #1112 F3).
+  const { selectedOperationId, selectOperation } = useOperationSelection()
   const [simulationDetailCells, setSimulationDetailCells] = useState(280)
-  const [isSimulationPending, startSimulationTransition] = useTransition()
   const [simulationMode, setSimulationMode] = useState<'selected' | 'visible'>('selected')
-  const [showExportDialog, setShowExportDialog] = useState(false)
+  // Non-null opens the Export G-code dialog; operationIds narrows the
+  // pre-checked set to specific operations (per-operation export, issue #274).
+  const [exportDialogRequest, setExportDialogRequest] = useState<{ operationIds?: string[] } | null>(null)
   const [showModelExportDialog, setShowModelExportDialog] = useState(false)
   const [showPrintDialog, setShowPrintDialog] = useState(false)
   const [showNewProjectDialog, setShowNewProjectDialog] = useState(false)
   const [showImportDialog, setShowImportDialog] = useState(false)
   const [showAboutDialog, setShowAboutDialog] = useState(false)
   const [toolpathVisibility, setToolpathVisibility] = useState<ToolpathVisibility>(DEFAULT_TOOLPATH_VISIBILITY)
+  const [toolpathPanelExpanded, setToolpathPanelExpanded] = useState(true)
+  const effectiveToolpathVisibility = toolpathPanelExpanded ? toolpathVisibility : ALL_TOOLPATH_HIDDEN
   // A1.3: operation kind armed in the CAM "Add operation" menu (on hover), so the
   // sketch canvas can highlight the features that operation could act on.
   const [operationHighlightKind, setOperationHighlightKind] = useState<OperationKind | null>(null)
@@ -83,9 +94,9 @@ function App() {
     return () => window.removeEventListener('purecutcnc:new-project', handleMenuNew)
   }, [])
 
-  const handleExportGcode = useCallback(() => setShowExportDialog(true), [])
+  const handleExportGcode = useCallback(() => setExportDialogRequest({}), [])
   const handlePrintDesign = useCallback(() => setShowPrintDialog(true), [])
-  useDesktopIntegration({
+  useAppDesktopIntegration({
     onExportGcode: handleExportGcode,
     onPrintDesign: handlePrintDesign,
     onShowAbout: () => setShowAboutDialog(true),
@@ -94,7 +105,10 @@ function App() {
   const { zoomWindowActive, onZoomWindow, onZoomWindowComplete } = useZoomWindow()
   const [depthLegendCollapsed, setDepthLegendCollapsed] = useLocalStorageState<boolean>(
     DEPTH_LEGEND_COLLAPSED_STORAGE_KEY,
-    false,
+    // The feature-colour legend starts collapsed: it is a reference, not a
+    // control, and it was taking the corner of the sketch (issue #1102 slice
+    // D1). A stored choice from either direction is still honoured.
+    true,
     { codec: DEPTH_LEGEND_CODEC },
   )
   const sketchCanvasRef = useRef<SketchCanvasHandle>(null)
@@ -120,11 +134,18 @@ function App() {
     menuTab,
     menuClamp,
     menuQuickOperations,
+    menuFeatureTargetableFromFace,
     quickOpsSubmenu,
     setQuickOpsSubmenu,
     addToFolderSubmenu,
     setAddToFolderSubmenu,
     menuFeatureFolders,
+    menuAddToOperationCandidates,
+    menuRemoveFromOperationCandidates,
+    addToOperationSubmenu,
+    setAddToOperationSubmenu,
+    removeFromOperationSubmenu,
+    setRemoveFromOperationSubmenu,
     menuSelectionInGroupedFolder,
     menuSelectionSectionsMixed,
     menuSelectionIsGroup,
@@ -138,11 +159,18 @@ function App() {
     closeTreeContextMenu,
     openQuickOpsSubmenu,
     openAddToFolderSubmenu,
+    openAddToOperationSubmenu,
+    openRemoveFromOperationSubmenu,
   } = useTreeContextMenu({ project })
 
+  // Selection follows the face (issue #1102): an operation of the setup the
+  // workspace is not on is selected nowhere — not in the CAM list, the sketch
+  // toolpaths or the simulation. The stored id is kept, so switching back to
+  // its face restores the selection; only what reads it is derived.
+  const selectedOperationForSetup = project.operations.find((operation) => operation.id === selectedOperationId)
   const effectiveSelectedOperationId =
-    selectedOperationId && project.operations.some((operation) => operation.id === selectedOperationId)
-      ? selectedOperationId
+    selectedOperationForSetup && operationOnActiveSetup(project, selectedOperationForSetup)
+      ? selectedOperationForSetup.id
       : null
 
   const selectedOperation = useMemo(
@@ -150,41 +178,22 @@ function App() {
     [effectiveSelectedOperationId, project.operations]
   )
 
-  const visibleClamps = useMemo(
-    () => project.clamps.filter((clamp) => clamp.visible),
-    [project.clamps]
-  )
+  const selectedClampId = selection.selectedNode?.type === 'clamp' ? selection.selectedNode.clampId : null
 
-  const selectedClampId =
-    selection.selectedNode?.type === 'clamp'
-      ? selection.selectedNode.clampId
-      : null
+  const { onWorkspaceViewChange, ...modelPlacement } = useModelPlacementCommands(project, projectKey, setCenterTab, closeTreeContextMenu)
+  const handleCenterTabChange = useCallback((tab: 'sketch' | 'preview3d' | 'simulation') => {
+    // The tab update is deliberately urgent: the simulation hook commits the
+    // panel with a loading state and builds its heightfield afterwards, so a
+    // transition here would only keep the panel aria-hidden for no benefit
+    // (issue #1112 review P1).
+    onWorkspaceViewChange(tab)
+    setCenterTab(tab)
+  }, [onWorkspaceViewChange])
 
-  const handleCenterTabChange = useCallback(
-    (tab: 'sketch' | 'preview3d' | 'simulation') => {
-      if (tab === 'simulation') {
-        startSimulationTransition(() => setCenterTab(tab))
-      } else {
-        setCenterTab(tab)
-      }
-    },
-    [startSimulationTransition]
-  )
-
-  // Selecting a different operation while the simulation tab is active drives
-  // the heavy simulationResult/playbackInput recompute. Wrapping in a
-  // transition shows the existing isComputing spinner; in other views the
-  // selection is cheap so we don't pay the transition overhead.
-  const handleSelectedOperationIdChange = useCallback(
-    (id: string | null) => {
-      if (centerTab === 'simulation') {
-        startSimulationTransition(() => setSelectedOperationId(id))
-      } else {
-        setSelectedOperationId(id)
-      }
-    },
-    [centerTab, startSimulationTransition],
-  )
+  // Selecting another operation while the simulation panel is open is the
+  // hook's input changing; it drops the old build and shows the overlay until
+  // the new one lands. The selection itself stays cheap in every view.
+  const handleSelectedOperationIdChange = selectOperation
 
   const featureActions = useFeatureTreeActions({
     setCenterTab,
@@ -197,6 +206,7 @@ function App() {
     emptyStateEngaged,
     onDraw: handleEmptyStateDraw,
     onImport: handleEmptyStateImport,
+    onDismiss: handleEmptyStateDismiss,
     frameOpenedProject,
   } = useEmptyStateEngagement({
     projectKey,
@@ -209,24 +219,47 @@ function App() {
     hasAutoFramed3DRef,
   })
 
+  // Machine-local, deliberately outside the project and undo history: where a
+  // toolpath was computed cannot change what it is (issue #675).
+  const generationBackend = useExecutorPreference()
+
+  // One regeneration per gesture or nest, when it ends — see toolpathGenerationDeferred.
+  const deferGeneration = useProjectStore(toolpathGenerationDeferred)
+
   const {
-    toolpathMap,
-    generateToolpathForOperation,
+    requestToolpath,
+    requestGenerationTrace,
     generatingOperationIds,
+    warningOperationIds,
     selectedToolpath,
     visibleToolpaths,
     collidingClampIds,
-  } = useToolpathGeneration(project, selectedOperation)
-  void toolpathMap
+    generationStatus,
+    stopGeneration,
+    resumeGeneration,
+    retryGeneration,
+    service: generationService,
+    contextRef: generationContextRef,
+  } = useToolpathGeneration(
+    project,
+    selectedOperation,
+    deferGeneration,
+    // The document session (issue #675). A result produced before a new or
+    // opened file must never land on the one that replaced it.
+    projectKey,
+    generationBackend.resolved,
+  )
 
-  const { simulationResult, simulationOperationCount, simulationPlaybackInput } = useSimulationModel({
+  const toolpathLevelSelection = useToolpathLevelSelection(selectedOperation, selectedToolpath)
+
+  const { simulationResult, simulationOperationCount, simulationInputPending, simulationPlaybackInput, simulationSetup, simulationClamps, simulationStock, simulationBar, simulationFlatRoundBar } = useSimulationModel({
     project,
     centerTab,
     simulationMode,
     simulationDetailCells,
     selectedOperation,
     selectedToolpath,
-    generateToolpathForOperation,
+    requestToolpath,
   })
 
   // Surface a one-time warning when a loaded file is newer than this build supports.
@@ -330,29 +363,11 @@ function App() {
     })
   }
 
-  const collapsedDepthLegend = centerTab === 'sketch' && depthLegendCollapsed ? (
-    <button
-      className="statusbar-depth-legend"
-      type="button"
-      onClick={() => setDepthLegendCollapsed(false)}
-      title="Expand feature color legend"
-      aria-label="Expand feature color legend"
-    >
-      <span className="statusbar-depth-legend__label">Feature Colors</span>
-      <span className="statusbar-depth-legend__swatches" aria-hidden="true">
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--subtract-shallow" />
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--subtract-deep" />
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--add" />
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--region" />
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--imported-model" />
-        <span className="sketch-depth-legend__swatch sketch-depth-legend__swatch--selected" />
-      </span>
-    </button>
-  ) : null
 
   return (
     <>
       <AppShell
+        {...modelPlacement.workspaceProps}
         globalToolbar={
           <GlobalToolbar
             onZoomToModel={handleZoomToModel}
@@ -376,6 +391,8 @@ function App() {
         sketchCanvas={
           <>
             <SketchCanvas
+              isActive={centerTab === 'sketch'}
+              modelPlacementBack={modelPlacement.sketchBack}
               ref={sketchCanvasRef}
               onFeatureContextMenu={openFeatureContextMenu}
               onTabContextMenu={openTabContextMenu}
@@ -389,8 +406,13 @@ function App() {
               onActiveSnapModeChange={setActiveSnapMode}
               depthLegendCollapsed={depthLegendCollapsed}
               onToggleDepthLegend={() => setDepthLegendCollapsed((value) => !value)}
-              toolpathVisibility={toolpathVisibility}
+              toolpathVisibility={effectiveToolpathVisibility}
               onToolpathVisibilityChange={setToolpathVisibility}
+              toolpathPanelExpanded={toolpathPanelExpanded}
+              onToolpathPanelExpandedChange={setToolpathPanelExpanded}
+              toolpathLevel={toolpathLevelSelection.level}
+              toolpathLevelValues={toolpathLevelSelection.levels}
+              onToolpathLevelChange={toolpathLevelSelection.setLevel}
               operationHighlightKind={operationHighlightKind}
             />
             {project.features.length === 0 && !pendingAdd && !emptyStateEngaged ? (
@@ -398,6 +420,7 @@ function App() {
                 onDraw={handleEmptyStateDraw}
                 onImport={handleEmptyStateImport}
                 onExampleOpened={frameOpenedProject}
+                onDismiss={handleEmptyStateDismiss}
               />
             ) : null}
           </>
@@ -405,14 +428,21 @@ function App() {
         viewport3d={
           <Viewport3D
             ref={viewport3dRef}
+            {...modelPlacement.previewProps}
             toolpaths={visibleToolpaths}
+            isActive={centerTab === 'preview3d'}
             selectedOperationId={effectiveSelectedOperationId}
             collidingClampIds={collidingClampIds}
             originVisible={project.origin.visible}
             zoomWindowActive={zoomWindowActive && centerTab === 'preview3d'}
             onZoomWindowComplete={onZoomWindowComplete}
-            toolpathVisibility={toolpathVisibility}
+            toolpathVisibility={effectiveToolpathVisibility}
             onToolpathVisibilityChange={setToolpathVisibility}
+            toolpathPanelExpanded={toolpathPanelExpanded}
+            onToolpathPanelExpandedChange={setToolpathPanelExpanded}
+            toolpathLevel={toolpathLevelSelection.level}
+            toolpathLevelValues={toolpathLevelSelection.levels}
+            onToolpathLevelChange={toolpathLevelSelection.setLevel}
           />
         }
         simulationViewport={
@@ -422,15 +452,18 @@ function App() {
             simulation={simulationResult}
             isActive={centerTab === 'simulation'}
             detailCells={simulationDetailCells}
-            onDetailCellsChange={(cells: number) => startSimulationTransition(() => setSimulationDetailCells(cells))}
-            isComputing={isSimulationPending}
+            onDetailCellsChange={setSimulationDetailCells}
+            isComputing={simulationInputPending}
             mode={simulationMode}
-            onModeChange={(mode) => startSimulationTransition(() => setSimulationMode(mode))}
+            onModeChange={setSimulationMode}
             operationCount={simulationOperationCount}
-            clamps={visibleClamps}
+            clamps={simulationClamps}
+            bar={simulationBar}
+            flatRoundBar={simulationFlatRoundBar}
+            setup={simulationSetup}
             selectedClampId={selectedClampId}
             collidingClampIds={collidingClampIds}
-            origin={project.origin}
+            origin={project.origin} units={project.meta.units} stock={simulationStock}
             stockColor={project.stock.color}
             stockHasProfile={!!project.stock.sourceFeatureId}
             zoomWindowActive={zoomWindowActive && centerTab === 'simulation'}
@@ -440,26 +473,46 @@ function App() {
           />
         }
         featureTree={<FeatureTree onFeatureContextMenu={openFeatureContextMenu} onTabContextMenu={openTabContextMenu} onClampContextMenu={openClampContextMenu} />}
-        propertiesPanel={<PropertiesPanel />}
+        propertiesPanel={<PropertiesPanel onEditModelPlacement={modelPlacement.openEditor} />}
         camPanel={
           <CAMPanel
             mode={rightTab === 'tools' ? 'tools' : 'operations'}
             selectedOperationId={effectiveSelectedOperationId}
             onSelectedOperationIdChange={handleSelectedOperationIdChange}
-            onExport={() => setShowExportDialog(true)}
-            generateToolpath={generateToolpathForOperation}
+            onExport={(operationIds) => setExportDialogRequest({ operationIds })}
+            onExportOperation={(operationId) => setExportDialogRequest({ operationIds: [operationId] })}
+            requestToolpath={requestToolpath}
+            documentKey={projectKey}
+            generationPaused={generationStatus.automaticPaused}
+            generationSettings={{
+              status: generationStatus,
+              // Read from the service, not the preference: a worker that could
+              // not start falls back to the main thread mid-session, and Stop
+              // must stop being offered at the same moment (issue #1087).
+              canStop: generationBackend.canStop && generationStatus.executorKind === 'worker',
+              onStop: stopGeneration,
+              onResume: resumeGeneration,
+              onRetry: retryGeneration,
+            }}
             toolpathWarnings={selectedToolpath?.warnings ?? null}
             generatingOperationIds={generatingOperationIds}
+            warningOperationIds={warningOperationIds}
             onOperationHighlightChange={setOperationHighlightKind}
           />
         }
         centerTab={centerTab}
         onCenterTabChange={handleCenterTabChange}
-        workspaceLayout={workspaceLayout}
-        onWorkspaceLayoutChange={setWorkspaceLayout}
         rightTab={rightTab}
         onRightTabChange={setRightTab}
-        statusBarExtras={collapsedDepthLegend}
+        statusBarExtras={(
+          <>
+            {modelPlacement.notice}
+            <StatusBarExtras
+            showDepthLegend={centerTab === 'sketch' && depthLegendCollapsed}
+            onExpandDepthLegend={() => setDepthLegendCollapsed(false)}
+            />
+          </>
+        )}
         onZoomToModel={handleZoomToModel}
         onZoomWindow={onZoomWindow}
         zoomWindowActive={zoomWindowActive}
@@ -472,7 +525,6 @@ function App() {
         onToggleSnapMode={onToggleSnapMode}
         onShowAbout={() => setShowAboutDialog(true)}
       />
-
       {showAboutDialog && <AboutDialog onClose={() => setShowAboutDialog(false)} />}
 
       {showImportDialog && (
@@ -495,10 +547,13 @@ function App() {
         />
       )}
 
-      {showExportDialog && (
+      {exportDialogRequest && (
         <ExportDialog
-          onClose={() => setShowExportDialog(false)}
-          generateToolpath={generateToolpathForOperation}
+          onClose={() => setExportDialogRequest(null)}
+          service={generationService}
+          contextRef={generationContextRef}
+          requestGenerationTrace={requestGenerationTrace}
+          initialOperationIds={exportDialogRequest.operationIds}
         />
       )}
 
@@ -517,6 +572,9 @@ function App() {
         />
       )}
 
+      {/* Re-mounted per opened project so each project gets the notice once. */}
+      <MachineUpdateNotice key={`machine-update-${projectKey}`} />
+
       {projectLoading && (
         <div className="toolpath-loading-overlay">
           <div className="toolpath-loading-content">
@@ -527,6 +585,7 @@ function App() {
       )}
 
       <FeatureContextMenu
+        onModelPlacement={modelPlacement.run}
         menuRef={menuRef}
         position={resolvedMenuPosition}
         menuFeature={menuFeature}
@@ -537,8 +596,13 @@ function App() {
         menuHasLockedSelection={menuHasLockedSelection}
         menuFeatureHasLinkedInstances={menuFeatureHasLinkedInstances}
         menuQuickOperations={menuQuickOperations}
+        menuFeatureTargetableFromFace={menuFeatureTargetableFromFace}
         quickOpsSubmenu={quickOpsSubmenu}
         menuFeatureFolders={menuFeatureFolders}
+        menuAddToOperationCandidates={menuAddToOperationCandidates}
+        menuRemoveFromOperationCandidates={menuRemoveFromOperationCandidates}
+        addToOperationSubmenu={addToOperationSubmenu}
+        removeFromOperationSubmenu={removeFromOperationSubmenu}
         addToFolderSubmenu={addToFolderSubmenu}
         menuSelectionInGroupedFolder={menuSelectionInGroupedFolder}
         menuSelectionSectionsMixed={menuSelectionSectionsMixed}
@@ -551,6 +615,10 @@ function App() {
         onCloseQuickOpsSubmenu={() => setQuickOpsSubmenu(null)}
         onOpenAddToFolderSubmenu={openAddToFolderSubmenu}
         onCloseAddToFolderSubmenu={() => setAddToFolderSubmenu(null)}
+        onOpenAddToOperationSubmenu={openAddToOperationSubmenu}
+        onCloseAddToOperationSubmenu={() => setAddToOperationSubmenu(null)}
+        onOpenRemoveFromOperationSubmenu={openRemoveFromOperationSubmenu}
+        onCloseRemoveFromOperationSubmenu={() => setRemoveFromOperationSubmenu(null)}
       />
     </>
   )

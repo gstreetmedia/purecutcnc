@@ -1,159 +1,209 @@
+---
+status: current
+authoritative-for: region feature meaning and CAM filtering behavior
+last-verified: 2026-08-31
+---
+
 # Region Feature Semantics
 
 ## Purpose
 
-`operation: 'region'` means the feature is a machining area filter. It is not material, not a cut target, and not something that should be machined by itself.
+`operation: 'region'` means the feature is a machining-area mask. It is not
+material, not an independent cut target, and not a boundary that should be
+machined automatically.
 
-A region answers this question:
+A region answers:
 
-> Where is this operation allowed to generate cutting moves?
+> Where may this operation generate cutting moves?
 
-It does not answer:
+The operation's machinable targets still answer:
 
 > What geometry should this operation cut?
 
-## General Rule
+## Persistent and UI model
 
-For any CAM operation that includes one or more region features in its target list:
+Regions use the normal `FeatureDefinition` and `FeatureInstance` representation
+so they can reuse sketch geometry, placement, visibility, and tree ordering.
+They render in the separate Regions tree section and are hard-excluded from
+material CSG. Their UI language must say mask/filter rather than add, subtract,
+or cut.
 
-1. Generate the operation's normal toolpath from its real machining targets.
-2. Clip/filter the resulting machining area or generated path to the selected region profiles.
-3. Keep only cutting motion inside the union of the selected regions.
-4. Insert safe retracts/links when clipping splits a path into disconnected fragments.
-5. Do not machine the region boundary unless a separate operation explicitly targets that boundary as normal geometry.
+Moving regions into a separate persistent collection would be a `.camj` schema
+change. It requires its own approved GitHub issue and migration contract; it is
+not an incidental refactor.
 
-If no regions are selected, the operation should behave as it does today.
+## Mask composition
 
-## Target Semantics
+Every valid region is a closed profile with `regionMaskMode` equal to `include`
+or `exclude` (default `include`). `buildRegionMask` applies regions in feature-
+tree order:
 
-Operation targets can include both machining features and region features.
+1. a first include starts with no allowed area and adds its profile;
+2. a first exclude starts with the operation's full subject and removes its
+   profile;
+3. later includes add their profile back;
+4. later excludes remove their profile.
 
-Examples:
+Order therefore matters for nested include/exclude masks. Multiple plain
+include regions behave as a union, but the full contract is an ordered mask,
+not an unordered union. Closed-profile topology is evaluated through Clipper;
+invalid or open region profiles do not create a mask.
 
-- Pocket: subtract feature(s) are the pocket geometry; region feature(s) limit where the pocket toolpath is allowed.
-- Edge route: add/subtract feature(s) define the route geometry; region feature(s) limit which generated route segments remain.
-- Surface clean: add feature(s) define the surface region to clean; region feature(s) further mask the generated path.
-- Rough surface: STL model is the 3D geometry; region feature(s) limit roughing to selected XY areas.
-- Finish surface: STL model is the 3D surface; region feature(s) limit finishing passes to selected XY areas.
-- V-carve: subtract/text-derived geometry defines the carve; region feature(s) limit generated carve moves where practical.
-- Drilling: circle features define holes; region feature(s) may filter which drill points are allowed.
+## CAM contract
 
-## Region Combination
+A region is resolved into the operation's **domain before generation**. There
+is no post-generation move filtering anywhere in the engine — every generator
+receives already-resolved geometry and is region-unaware.
 
-When multiple regions are selected for one operation:
+### Typed domains
 
-- Treat them as an allowed-area union.
-- Cutting is allowed inside any selected region.
-- Holes inside region profiles should be preserved if/when compound region profiles are supported.
-- Region features should be order-independent.
+The domain is **typed**, and the operation's kind decides which resolver
+applies:
 
-## Geometry Model
+| Domain | Operations | Resolver |
+| --- | --- | --- |
+| Area (polygon set) | `pocket`, `surface_clean`, `rough_surface`, V-carve offset/medial, rest regions, waterline finishing, parallel finishing | `resolveRegionDomainArea` or `resolveRegionDomainCentre` |
+| Curve (guide, contours, scanlines) | `edge_route_*`, `follow_line`/carving, trochoidal guide | `resolveRegionDomainCurve` |
+| Point | `drilling` | filter candidate centres (unchanged) |
 
-Regions are 2D sketch profiles in project XY space.
+Waterline finishing is the area case applied per ring: its rings are already
+tool-centre contours, so `resolveRegionDomainCentre(modelSilhouettePaths,
+mask, toolOffset)` builds the composite allowed area and each ring is clipped
+to it during generation — the rings differ per Z level, but the domain is an
+area, never a curve guide.
 
-They should be interpreted as:
+Applying an area intersection to a curve domain would turn the region's edge
+into a machined contour and is forbidden.
 
-- closed profiles only,
-- no Z material contribution,
-- no stock/model boolean contribution,
-- no automatic edge machining,
-- no operation depth of their own except where a UI needs display metadata.
+### Polarity implies the mode
 
-Regions remain stored as `project.features` in the short term, but the UI renders them in a separate `Regions` tree section instead of mixing them into the normal material/model feature list. Their operation badge should communicate “mask/filter,” not “add/subtract material.”
+There is no separate user-facing mode control. The existing include/exclude
+polarity selects the behaviour:
 
-Longer term, regions should probably move out of the normal feature list into a dedicated project collection and feature-tree root. That would prevent regions from being mistaken for cuttable add/subtract/model features and would better match tabs and clamps as CAM helper geometry.
+- **include → coverage.** Everything inside the region must end up cut. The
+  tool may over-reach outside the region to achieve it (e.g. to clear a sharp
+  corner). The masked domain is the intersection of the unmasked domain with the
+  region dilated by the operation's effective centre inset.
+- **exclude → containment.** The tool body stays out of the excluded area. The
+  region is subtracted from the unmasked domain with the operation's clearance
+  applied.
 
-Region Z should be derived from stock/project context for display only. Users should not edit region top/bottom Z as machining depth; a region is a vertical XY filter through the resulting model.
+### The three resolvers
 
-## Implementation Guidance
+The resolvers in `src/engine/toolpaths/regionDomain.ts` differ by what the
+caller's domain already represents and each has a precondition:
 
-There are two possible implementation points:
+- **`resolveRegionDomainArea`** — for pre-erosion area domains. The generator
+  will subsequently erode the entire domain by `centreInset`. Include regions
+  are pre-dilated by `centreInset` to cancel that erosion; exclude regions are
+  subtracted raw, relying on the generator's erosion for clearance.
+- **`resolveRegionDomainCentre`** — for tool-centre area domains that will not
+  be further eroded. Both polarities dilate the region by `centreInset` so the
+  resolver provides the required clearance itself.
+- **`resolveRegionDomainCurve`** — for curve-guide domains. Both polarities
+  dilate by `centreInset`; the composite allowed area is built with Clipper
+  boolean ops and a single call to `splitClosedGuideByForbiddenPaths` produces
+  the final ordered spans.
 
-1. Region clipping before path generation:
-   - Best for pocket-like algorithms that already work with polygon regions.
-   - Intersect the operation's resolved machining areas with the region union before offsetting/fill generation.
+Choosing the wrong resolver is a silent clearance bug. The surface-clean case
+is the worked example: `buildSurfaceCoverageRegions` has already expanded by
+the tool radius, so the domain is the tool-centre path with only `radialLeave`
+erosion remaining. Passing a non-zero `centreInset` to `resolveRegionDomainArea`
+here would pre-dilate includes expecting a full erosion that never arrives —
+the cutter sweeps a full tool radius into excluded areas. `resolveRegionDomainCentre`
+is correct at this seam.
 
-2. Region clipping after path generation:
-   - Best for open paths, drilling points, contour paths, or generated 3D paths.
-   - Split generated cut moves at region boundaries.
-   - Keep inside fragments.
-   - Add retract/link moves between retained fragments.
+### Surface-slope composition
 
-Prefer pre-generation clipping when it preserves algorithm correctness and avoids generating unnecessary paths. Use post-generation clipping when the operation produces paths that are easier to filter than to pre-resolve.
+An optional `finish_surface` slope range is a second tool-centre area domain. It is derived from the existing cutter-location (CL) height map, with angles measured from horizontal. User regions resolve first with their existing coverage/containment inset; the slope domain is then intersected with zero additional inset because its cells already describe legal cutter-centre positions. The cutter body may therefore reach across a slope boundary, just as the setting help states.
 
-## Current Status
+Slope boundaries are raster boundaries at the operation’s bounded height-map cell size. Missing CL samples are excluded rather than interpreted as flat, opposing one-sided derivatives cannot cancel at a sharp ridge, and disconnected eligible pieces require a safe-Z traverse unless an at-depth segment is proven to remain in the composite domain and above the CL surface. There is no generated-move deletion and no boundary-only contour pass. With both slope fields absent, the slope-domain path returns before allocation and existing region behavior stays byte-identical.
 
-The first range-aware pass is implemented for the current CAM operations.
+### Safety guarantee
 
-Completed:
+> **masked output ⊆ unmasked output**, in both polarities, for every
+> operation.
 
-1. Shared region-resolution helper:
-   - collect selected `operation === 'region'` features,
-   - validate closed profiles,
-   - union region profiles,
-   - expose Clipper paths and point-in-region tests.
+Coverage over-reach is bounded by the operation's own domain `D`, never by the
+region, so a region can only ever narrow what is cut and can never introduce
+a cut. This is directly testable per fixture.
 
-2. Operation target validation:
-   - allow region features as auxiliary targets for operations that support clipping,
-   - require at least one real machining target where the operation needs one,
-   - reject region-only operations unless the specific operation explicitly supports that mode.
+### Entry strategies and clearance
 
-3. 2.5D operations:
-   - pocket,
-   - edge route inside/outside,
-   - surface clean,
-   - follow line,
-   - V-carve / recursive V-carve,
-   - drilling.
+Entry strategies (`createEntryPolicy`) run inside masked regions exactly as they
+run inside unmasked ones. `EntryPolicy.clearanceRegions` and link containment
+(`safeLinkCheck`, `maxLinkDistance`) are built from the masked domain, not the
+original, so a helix is never placed in excluded area and a link never crosses
+an exclusion at depth.
 
-4. 3D operations:
-   - rough surface should clip roughing areas/toolpaths to selected region union,
-   - finish surface should clip scanlines/surface paths to selected region union.
+### Region boundaries
 
-5. Path-splitting utilities:
-   - split line/cut moves at region boundaries,
-   - preserve move Z interpolation for 3D paths,
-   - discard outside fragments,
-   - insert safe transitions between kept fragments.
+Region boundaries still never become cutting moves in their own right. A region
+edge does now participate in the generated geometry as a boundary the toolpath is
+built around — concentric offsets, corner smoothing, entries, and ordering are
+all computed from the masked shape.
 
-6. UI language:
-   - label region features as machining masks/regions,
-   - avoid implying regions are cut geometry,
-   - operation hints should say regions limit the operation rather than being machined.
+### V-carve depth-dependent caveat
 
-7. Tests:
-   - operation with no region matches existing behavior,
-   - single region clips path output,
-   - multiple regions act as union,
-   - region-only invalid where a real target is required,
-   - clipped 3D moves preserve interpolated Z,
-   - linking between clipped fragments retracts safely.
+V-carve cut width is depth-dependent (half-width `d·slope`), so one static 2D
+region cannot bound both the tool centre and the cut at every depth. The
+generator passes `centreInset = maxCarveDepth·slope`, which means the
+full-depth pass reaches the include region boundary exactly while shallower
+passes over-reach by `(maxCarveDepth − currentDepth)·slope` — bounded by the
+operation's own domain, so never a new cut. Exclude containment is unaffected
+and correct at every depth. See `planning/REGION_DOMAIN_HANDOFF.md`.
 
-Remaining follow-up:
+## Invariants
 
-1. Move regions out of `project.features` into a dedicated project collection.
-2. Add broader per-operation fixture coverage for multi-region union and region-only invalid cases.
-3. Decide whether region masks need compound-profile holes before the generic sketch model supports explicit compound topology.
+- No selected region means the operation behaves as it would without masking
+  (null-mask returns the domain by reference; byte-identical output).
+- Regions contribute no stock or model volume and no machining depth.
+- Region boundaries do not become cutting moves merely because they are
+  selected.
+- `masked ⊆ unmasked` for every fixture, in both polarities.
+- Coverage over-reach is bounded by the operation's own domain.
+- Entry clearance regions and link containment are built from the masked
+  domain.
+- Missing definitions, open profiles, and unsupported feature roles do not
+  silently become machinable targets.
+- No-mask parity is byte-identical for every operation.
 
-## Non-Goals
+## A clamp keep-out is not a region
 
-Regions should not:
+Clamps constrain the same domains regions do, and they are deliberately **not**
+modelled as regions.
 
-- create stock,
-- create model solids,
-- create automatic cut boundaries,
-- alter feature Z spans for material modeling,
-- participate in boolean add/subtract model construction,
-- be exported as geometry unless an explicit export mode asks for region geometry.
+- A region bounds the **tool centre**; the cutter then sweeps past the region
+  line by a distance that depends on the strategy — `tool.radius` under contour,
+  `cutWidth / 2` under trochoidal. A clamp keep-out must bound the **cutter
+  body**, so it is expanded by that distance at each seam rather than drawn by
+  hand at one of them. Asking a user to size an exclude region against a derived
+  number that moves when an unrelated setting changes is not a safe contract —
+  this is issue #458.
+- Clamps are subtracted **after** mask composition, so no ordering of regions can
+  put material back under a clamp. Region order stays the user's; the clamp is
+  not part of that order.
+- A clamp is Z-dependent: it constrains a level only while the cut sits below
+  `clamp.height + clampClearanceZ`. A region is not.
 
-## Recommended First Step
+`clampKeepOutPaths` / `clampKeepOuts` in `src/engine/toolpaths/modelProtection.ts`
+are the single definition of that footprint, and `expandedClampBounds` in
+`clamps.ts` is the same footprint as the post-generation backstop checks it and
+as the viewport draws it. The generation-time keep-out is deliberately larger by
+`CLAMP_KEEPOUT_EPSILON`: the backstop's rectangle test is inclusive on the
+boundary, so a path that stopped exactly on the keep-out would still be reported
+as crossing it.
 
-Start with shared helper infrastructure, then wire it into rough/finish surface first because those operations motivated the STL workflow:
+## Implementation and verification
 
-1. Add a region resolver that returns a unioned allowed-area mask.
-2. Update rough surface target parsing to separate model vs regions.
-3. Clip rough surface generated regions to the allowed mask before pocket offsetting.
-4. Update finish surface scanline generation to only emit intervals inside the allowed mask.
-5. Add tests for model + one region and model + two disjoint regions.
+The shared domain resolvers live in `src/engine/toolpaths/regionDomain.ts`, mask
+composition in `src/engine/toolpaths/regions.ts`, and feature-role classification
+in `src/store/helpers/featureRoles.ts` — do not duplicate role checks.
 
-After that, roll the same semantics into 2.5D operations operation-by-operation.
+Changes require focused coverage for:
+- ordered include/exclude composition matching `buildRegionMask`,
+- no-mask parity (byte-identical output),
+- `masked ⊆ unmasked`,
+- exclude containment (`centreInset` clearance from the region boundary, asserted
+  as distance not mere non-containment),
+- affected operation fixtures and `npm run build`.

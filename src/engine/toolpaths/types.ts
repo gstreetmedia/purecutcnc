@@ -16,6 +16,8 @@
 
 import type { Operation, Point, Tool, DrillType } from '../../types/project'
 import type { Units } from '../../utils/units'
+import type { EngagementTelemetry } from './engagement'
+import type { ToolpathWarning } from './warningCodes'
 
 export type ToolpathMoveKind = 'rapid' | 'plunge' | 'cut' | 'lead_in' | 'lead_out'
 
@@ -23,6 +25,9 @@ export interface ToolpathPoint {
   x: number
   y: number
   z: number
+  /** Degrees the stock is turned to, about the bar's axis, when the tool is at
+   *  this point. Absent = no rotary component (issue #393). */
+  a?: number
 }
 
 export interface ToolpathMove {
@@ -33,10 +38,16 @@ export interface ToolpathMove {
    *  Populated when operation.debugToolpath is active. Used in the 3D viewport
    *  to render shape markers that help visualise toolpath provenance. */
   source?: string
+  /** Chord error of this generator-sampled curve span, in project units.
+   *  Export adds this allowance to its segment check for this move only. */
+  arcChordError?: number
   /** Multiplier applied to the operation's cut feed at G-code export time.
-   *  Set on fully engaged (slotting) pocket cuts when the operation's
-   *  pocketSlotFeedPercent is below 100. Absent means 1 (normal feed).
-   *  Never set on plunge moves (those use the plunge feed). */
+   *  Absent means 1 (normal feed). Set on fully engaged (slotting) pocket cuts
+   *  when the operation's pocketSlotFeedPercent is below 100, or — when the
+   *  operation's pocketFeedReduction is 'engagement' — on cuts whose
+   *  sampled cutter engagement sits above the stepover's nominal wrap angle
+   *  (a quantized scale between pocketSlotFeedPercent and 1). Never set on
+   *  plunge moves (those use the plunge feed). */
   feedScale?: number
 }
 
@@ -63,7 +74,7 @@ export interface DrillCycle {
 export interface ToolpathResult {
   operationId: string
   moves: ToolpathMove[]
-  warnings: string[]
+  warnings: ToolpathWarning[]
   bounds: ToolpathBounds | null
   collidingClampIds?: string[]
   /** Indices into `moves` of segments that cross a clamp zone below required
@@ -81,6 +92,26 @@ export interface ToolpathResult {
 
 export interface PocketToolpathResult extends ToolpathResult {
   stepLevels: number[]
+  /** Distance-weighted engagement measurement for the whole operation,
+   *  present only when the operation's pocketFeedReduction is
+   *  'engagement' (issue #498 telemetry). */
+  engagementTelemetry?: EngagementTelemetry
+}
+
+/**
+ * Ephemeral, debug-only snapshot of a single operation's toolpath at both
+ * sides of the always-on linear-move optimization. `raw` is the generated
+ * toolpath before adjacent-collinear cut moves are merged; `optimized` is the
+ * canonical result that caching, preview, simulation, and export consume.
+ *
+ * This is never serialised into `.camj` — it exists only in memory for the
+ * exported-motion debug view (issue #356) so the "Generated" layer can be
+ * rendered alongside the "Optimized" and parsed "Exported G-code" layers.
+ */
+export interface ToolpathGenerationTrace {
+  operationId: string
+  raw: ToolpathResult
+  optimized: ToolpathResult
 }
 
 export interface NormalizedTool {
@@ -88,6 +119,10 @@ export interface NormalizedTool {
   name: string
   sourceUnits: Units
   units: Units
+  pierceHeight?: number
+  cutHeight?: number
+  pierceDelay?: number
+  qtplasmacMaterialNumber?: number
   type: Tool['type']
   diameter: number
   radius: number
@@ -135,7 +170,7 @@ export interface ResolvedPocketResult {
   operationId: string
   units: Units
   bands: ResolvedPocketBand[]
-  warnings: string[]
+  warnings: ToolpathWarning[]
 }
 
 export interface ClipperPoint {

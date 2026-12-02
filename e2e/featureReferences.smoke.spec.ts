@@ -25,6 +25,7 @@
  * ─────────────────────────────────────────────────────────────────────
  */
 
+import { LATEST_PROJECT_VERSION } from '../src/types/project'
 import { test, expect } from './fixtures'
 import { seedLinkedProject } from './featureReferences.helpers'
 import {
@@ -41,11 +42,26 @@ import {
 // ── Spec ────────────────────────────────────────────────────────────
 
 test.describe('Feature references browser smoke', () => {
-  // ── 1. Boots clean ─────────────────────────────────────────────
+  // ── 1. Boots clean and feature-tree drag ──────────────────────
 
-  test('app boots clean — canvas + feature tree present', async ({ app, ui }) => {
+  test('HTML5 drag reorders project features and folders', async ({ app, ui }) => {
+    // The default project must boot with a canvas and feature tree before seeding.
     await expect(ui.canvas.any(app.page)).toBeAttached()
     await expect(ui.tree.rows(app.page).first()).toBeAttached()
+    await seedLinkedProject(app.page)
+
+    await rowByName(app.page, 'Linked B').dragTo(rowByName(app.page, 'Linked A'))
+    await expect(ui.tree.featureRows(app.page).nth(0)).toContainText('Linked B')
+    await expect(ui.tree.featureRows(app.page).nth(1)).toContainText('Linked A')
+
+    await ui.tree.addFolderButton(app.page).click()
+    await ui.tree.addFolderButton(app.page).click()
+    await expect(ui.tree.folderRows(app.page)).toHaveCount(2)
+
+    await ui.tree.folderRowByName(app.page, 'Folder 2')
+      .dragTo(ui.tree.folderRowByName(app.page, 'Folder 1'))
+    await expect(ui.tree.folderRows(app.page).nth(0)).toContainText('Folder 2')
+    await expect(ui.tree.folderRows(app.page).nth(1)).toContainText('Folder 1')
   })
 
   // ── 2. Linked badge renders on the right rows ──────────────────
@@ -102,11 +118,11 @@ test.describe('Feature references browser smoke', () => {
     const row = rowByName(app.page, 'Linked A')
     const menu = await openRowContextMenu(app.page, row)
 
-    // "Make Unique" and "Select Linked Instances" at top of linked context menu
-    await expect(ui.contextMenu.item(menu, 'Make Unique')).toBeVisible()
-    await expect(ui.contextMenu.item(menu, 'Select Linked Instances')).toBeVisible()
+    // "Make unique" and "Select linked instances" at top of linked context menu
+    await expect(ui.contextMenu.item(menu, 'Make unique')).toBeVisible()
+    await expect(ui.contextMenu.item(menu, 'Select linked instances')).toBeVisible()
 
-    await clickMenuItem(menu, 'Make Unique')
+    await clickMenuItem(menu, 'Make unique')
     await expect(menu).not.toBeVisible()
 
     // Badge on the made-unique row cleared reactively
@@ -120,9 +136,13 @@ test.describe('Feature references browser smoke', () => {
     const features = project.features as Array<Record<string, unknown>>
     const linkedA = features.find((f) => f.name === 'Linked A') as Record<string, unknown>
     expect(linkedA, 'Linked A should still exist after Make Unique').toBeDefined()
-    const sketch = linkedA.sketch as Record<string, unknown>
-    const profile = sketch.profile as Record<string, unknown>
+    const transform = linkedA.transform as Record<string, number>
+    const definitionId = linkedA.definitionId as string
+    const definitions = project.featureDefinitions as Record<string, Record<string, unknown>>
+    const profile = definitions[definitionId].profile as Record<string, unknown>
     const start = profile.start as Record<string, number>
+    expect(Number.isFinite(transform.e), `Linked A transform.e should be finite, got ${transform.e}`).toBe(true)
+    expect(Number.isFinite(transform.f), `Linked A transform.f should be finite, got ${transform.f}`).toBe(true)
     expect(Number.isFinite(start.x), `Linked A start.x should be finite, got ${start.x}`).toBe(true)
     expect(Number.isFinite(start.y), `Linked A start.y should be finite, got ${start.y}`).toBe(true)
     // Linked A is at (0,0) in the original fixture — should stay near origin
@@ -140,7 +160,7 @@ test.describe('Feature references browser smoke', () => {
     await expect(row).toHaveClass(/tree-row--selected/)
 
     const menu = await openRowContextMenu(app.page, row)
-    await clickMenuItem(menu, 'Select Linked Instances')
+    await clickMenuItem(menu, 'Select linked instances')
 
     const count = await ui.tree.selectedRows(app.page).count()
     expect(count, 'should select at least 2 rows (linked siblings)').toBeGreaterThanOrEqual(2)
@@ -158,7 +178,15 @@ test.describe('Feature references browser smoke', () => {
 
     // Verify pending copy mode is set (wiring)
     const pending = await getPendingMove(app.page)
-    expect(pending).toEqual({ mode: 'copy', entityType: 'feature', entityIds: ['f-independent'] })
+    // The seam also reports the points a drag holds (issue #1112 rt6-d); an
+    // armed copy has none yet.
+    expect(pending).toEqual({
+      mode: 'copy',
+      entityType: 'feature',
+      entityIds: ['f-independent'],
+      fromPoint: null,
+      toPoint: null,
+    })
 
     // Complete placement — canvas pointer events don't reliably set
     // fromPoint/toPoint in headless Chromium.
@@ -177,14 +205,12 @@ test.describe('Feature references browser smoke', () => {
     const originalIds = new Set(['f-linked-a', 'f-linked-b', 'f-independent', 'f-unique'])
     const copied = features.find((f) => !originalIds.has(f.id as string)) as Record<string, unknown>
     expect(copied, 'copied feature should exist with a new id').toBeDefined()
-    const copiedSketch = copied.sketch as Record<string, unknown>
-    const copiedProfile = copiedSketch.profile as Record<string, unknown>
-    const copiedStart = copiedProfile.start as Record<string, number>
-    expect(Number.isFinite(copiedStart.x), `copied start.x should be finite, got ${copiedStart.x}`).toBe(true)
-    expect(Number.isFinite(copiedStart.y), `copied start.y should be finite, got ${copiedStart.y}`).toBe(true)
+    const copiedTransform = copied.transform as Record<string, number>
+    expect(Number.isFinite(copiedTransform.e), `copied transform.e should be finite, got ${copiedTransform.e}`).toBe(true)
+    expect(Number.isFinite(copiedTransform.f), `copied transform.f should be finite, got ${copiedTransform.f}`).toBe(true)
     // The copy was placed near (30, 110) via completePendingMove
-    expect(copiedStart.x, `copied start.x should be near 30, got ${copiedStart.x}`).toBeGreaterThan(0)
-    expect(copiedStart.y, `copied start.y should be near 110, got ${copiedStart.y}`).toBeGreaterThan(50)
+    expect(copiedTransform.e, `copied transform.e should be near 30, got ${copiedTransform.e}`).toBeGreaterThan(0)
+    expect(copiedTransform.f, `copied transform.f should be near 110, got ${copiedTransform.f}`).toBeGreaterThan(50)
   })
 
   // ── 7. Edit Sketch enters/exits ─────────────────────────────────
@@ -194,18 +220,20 @@ test.describe('Feature references browser smoke', () => {
 
     const row = rowByName(app.page, 'Linked A')
     const menu = await openRowContextMenu(app.page, row)
-    await clickMenuItem(menu, 'Edit Sketch')
+    await clickMenuItem(menu, 'Edit sketch')
 
-    // Sketch edit toolbar should appear
-    await app.page.waitForTimeout(500)
-    const groups = await ui.toolbar.groups(app.page).count()
-    expect(groups, 'should have at least one toolbar group visible').toBeGreaterThan(0)
+    // The Edit Sketch panel appears; its tools live inside it (issue #556).
+    const panel = app.page.locator('.canvas-workflow-panel--edit')
+    await expect(panel).toBeVisible()
+    await expect(panel.locator('.canvas-workflow-panel__title')).toHaveText('Edit sketch')
+    await expect(panel.getByRole('button', { name: 'Add point' })).toBeVisible()
 
-    // Escape cancels sketch edit
+    // The global rail no longer hosts the sketch-edit tools.
+    expect(await ui.toolbar.addPointButton(app.page).count()).toBe(0)
+
+    // Escape cancels sketch edit (no tool is active in the base state).
     await app.page.keyboard.press('Escape')
-    await app.page.waitForTimeout(300)
-    const addPointAfter = await ui.toolbar.addPointButton(app.page).count()
-    expect(addPointAfter, 'sketch edit tools should disappear after Escape').toBe(0)
+    await expect(panel).toHaveCount(0)
   })
 
   // ── 8. Properties grouping ──────────────────────────────────────
@@ -230,6 +258,35 @@ test.describe('Feature references browser smoke', () => {
     await expect(ui.properties.exactText(app.page, 'Shape')).toBeVisible({ timeout: 3000 })
   })
 
+  test('docked and expanded Properties keep the same sections open (#808)', async ({ app, ui }) => {
+    await seedLinkedProject(app.page)
+    await rowByName(app.page, 'Independent').click()
+
+    const docked = ui.properties.dockedSectionHeaders(app.page)
+    const expanded = ui.properties.expandedSectionHeaders(app.page)
+    await expect(docked).toHaveCount(2)
+    for (const header of await docked.all()) await header.click()
+    for (const header of await docked.all()) await expect(header).toHaveAttribute('aria-expanded', 'true')
+
+    // Expanding shows the sections the docked panel had open.
+    await ui.properties.expandButton(app.page).click()
+    await expect(ui.properties.expandedDialog(app.page)).toBeVisible()
+    for (const header of await expanded.all()) await expect(header).toHaveAttribute('aria-expanded', 'true')
+
+    // Collapsing them in the dialog collapses the docked panel too, rather than
+    // leaving it showing open sections that the next expand opens collapsed.
+    for (const header of await expanded.all()) await header.click()
+    for (const header of await docked.all()) await expect(header).toHaveAttribute('aria-expanded', 'false')
+
+    // And reopening them in the docked panel carries into the next expand.
+    await app.page.keyboard.press('Escape')
+    await expect(ui.properties.expandedDialog(app.page)).toHaveCount(0)
+    for (const header of await docked.all()) await header.click()
+    await ui.properties.expandButton(app.page).click()
+    await expect(expanded).toHaveCount(2)
+    for (const header of await expanded.all()) await expect(header).toHaveAttribute('aria-expanded', 'true')
+  })
+
   // ── 9. Save→load round-trip ─────────────────────────────────────
 
   test('save→load round-trip preserves tree structure and badges', async ({ app, ui }) => {
@@ -241,6 +298,58 @@ test.describe('Feature references browser smoke', () => {
 
     await expect(ui.tree.featureRows(app.page)).toHaveCount(4)
     await expect(ui.badge.linked(app.page)).toHaveCount(2)
+    const saved = await getProject(app.page)
+    expect(saved.version).toBe(LATEST_PROJECT_VERSION)
+    expect((saved.features as Array<Record<string, unknown>>).every((feature) => !('sketch' in feature))).toBe(true)
+  })
+
+  test('legacy project warns, becomes unsaved, and saves as strict current format', async ({ app }) => {
+    await seedLinkedProject(app.page)
+    const current = await getProject(app.page)
+    const instance = (current.features as Array<Record<string, unknown>>)[0]
+    const definitions = current.featureDefinitions as Record<string, Record<string, unknown>>
+    const definition = definitions[instance.definitionId as string]
+    const legacyFeature = {
+      id: instance.id,
+      name: instance.name,
+      kind: definition.kind,
+      folderId: instance.folderId,
+      sketch: {
+        profile: definition.profile,
+        origin: { x: 0, y: 0 },
+        orientationAngle: 0,
+        dimensions: definition.dimensions,
+        constraints: instance.constraints,
+      },
+      operation: definition.operation,
+      text: definition.text,
+      stl: definition.stl,
+      z_top: instance.z_top,
+      z_bottom: instance.z_bottom,
+      visible: instance.visible,
+      locked: instance.locked,
+    }
+    const legacy = {
+      ...current,
+      version: '2.1',
+      featureDefinitions: {},
+      features: [legacyFeature],
+      featureTree: [{ type: 'feature', featureId: instance.id }],
+    }
+
+    let alertMessage = ''
+    app.page.on('dialog', async (dialog) => {
+      alertMessage = dialog.message()
+      await dialog.accept()
+    })
+    await seedProject(app.page, JSON.stringify(legacy))
+    await expect(app.page.getByText('Unsaved', { exact: true })).toBeVisible()
+    await expect.poll(() => alertMessage).toContain('converted in memory')
+    expect(alertMessage).toContain('not compatible with older')
+
+    const saved = await getProject(app.page)
+    expect(saved.version).toBe(LATEST_PROJECT_VERSION)
+    expect((saved.features as Array<Record<string, unknown>>).every((feature) => !('sketch' in feature))).toBe(true)
   })
 
   // ── 10. Newer-version warning ────────────────────────────────────
@@ -252,9 +361,9 @@ test.describe('Feature references browser smoke', () => {
       await dialog.accept()
     })
 
-    // Load a project with version > LATEST_PROJECT_VERSION (2.0)
+    // Load a project with version > LATEST_PROJECT_VERSION
     const base = await getProject(app.page)
-    ;(base as Record<string, unknown>).version = '3.0'
+    ;(base as Record<string, unknown>).version = '4.0'
     await seedProject(app.page, JSON.stringify(base))
 
     expect(alertMessage, 'should show forward-compat warning alert').toContain('newer version')

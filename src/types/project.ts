@@ -15,7 +15,6 @@
  */
 
 import type { MachineDefinition } from '../engine/gcode/types'
-import { copyBundledDefinitions } from '../engine/gcode/definitions'
 import type { SnapMode } from '../sketch/snapping'
 
 // ============================================================
@@ -253,6 +252,87 @@ export type TextFontId =
   | 'droid_serif_bold_italic'
 export type FeatureKind = 'rect' | 'circle' | 'ellipse' | 'polygon' | 'spline' | 'composite' | 'text' | 'stl'
 
+/** Whether glyphs rotate with the baseline tangent or keep world orientation. */
+export type TextBaselineOrientation = 'fixed' | 'follow'
+
+/** Which point of the text run sits at the layout's anchor position. */
+export type TextBaselineAnchor = 'start' | 'center' | 'end'
+
+/**
+ * How the run's natural width, the baseline span, and the glyph size resolve
+ * against each other. They are one equation (`width = radius * sweep` on an
+ * arc), so exactly one of them has to give way.
+ *
+ * - `natural` keeps the size the user typed and lets the span follow.
+ * - `fill`    keeps the span and scales the whole run *uniformly* to fit it.
+ *
+ * Uniform is load-bearing, not a detail: a horizontal-only stretch would cut
+ * visibly distorted letterforms, and unlike a screen mock-up that cannot be
+ * undone in the material.
+ */
+export type TextBaselineFit = 'natural' | 'fill'
+
+/**
+ * Which edge of the run lands on the curve.
+ *
+ * Derived from the travel direction rather than stored: the run always wants
+ * its body on the outside of the curve, and which edge that is flips when the
+ * direction does.
+ */
+export type TextBaselineAttach = 'bottom' | 'top'
+
+/**
+ * A curved baseline for a text feature. Absent/null is the historical straight
+ * horizontal run, so every project saved before this existed loads unchanged
+ * and no format version bump is needed.
+ *
+ * Geometry here is **template-local**: the arc is centred on the template
+ * origin, and a path snapshot is stored in the same space. The template is
+ * mapped onto the feature's frame at resolve time, so a `FeatureDefinition`
+ * stays self-contained and every instance re-resolves under its own transform.
+ */
+export type TextLayout =
+  | {
+      kind: 'arc'
+      /** Circle centre, in definition-local space. */
+      center: Point
+      radius: number
+      /** Anchor position on the circle. 0 = 3 o'clock, positive = clockwise on screen. */
+      angleDegrees: number
+      sweepDegrees: number
+      anchor: TextBaselineAnchor
+      fit: TextBaselineFit
+      /**
+       * Travel direction, and with it which half of the circle the run
+       * occupies and which edge of the run lands on the curve: `cw` writes
+       * across the top with the run sitting on the circle, `ccw` across the
+       * bottom with the run hanging below it. Both read left to right and
+       * neither ends up inside the ring. (Upright at 12 o'clock and
+       * at 6 o'clock). That is the top-arc / bottom-arc choice.
+       */
+      direction: 'cw' | 'ccw'
+      orientation: TextBaselineOrientation
+    }
+  | {
+      kind: 'path'
+      /** Snapshot of the guide outline, baked at commit so the definition stays self-contained. */
+      path: SketchProfile
+      startOffset: number
+      endOffset: number
+      anchor: TextBaselineAnchor
+      fit: TextBaselineFit
+      /** Walk the guide backwards. The path analogue of `direction` above. */
+      reversed: boolean
+      orientation: TextBaselineOrientation
+      /**
+       * The feature the path was copied from, when it is still known. The path
+       * itself stays baked (deleting or editing the source cannot break the
+       * run); this only lets Properties offer "Refresh" to copy it again
+       * (issue #1112 slice E). Absent on runs wrapped before the field existed.
+       */
+      sourceFeatureId?: string
+    }
+
 export interface TextFeatureData {
   text: string
   style: TextFontStyle
@@ -260,7 +340,117 @@ export interface TextFeatureData {
   size: number
 }
 
-export type ImportedModelSourceFormat = 'stl' | 'obj'
+/**
+ * Deep-copy a text layout.
+ *
+ * Text data is copied with a shallow `{ ...text }` in several places (the
+ * project normaliser, the `.camj` importer, definition edits). A shallow copy
+ * would leave a definition and its source sharing one nested layout object —
+ * and for a path layout, one `SketchProfile` — so every one of those sites has
+ * to route through this instead.
+ */
+export function cloneTextLayout(layout: TextLayout | null | undefined): TextLayout | null {
+  if (!layout) return null
+  if (layout.kind === 'arc') return { ...layout, center: { ...layout.center } }
+  return {
+    ...layout,
+    path: {
+      start: { ...layout.path.start },
+      segments: layout.path.segments.map((segment) => (
+        segment.type === 'arc' || segment.type === 'circle'
+          ? { ...segment, to: { ...segment.to }, center: { ...segment.center } }
+          : segment.type === 'bezier'
+            ? { ...segment, to: { ...segment.to }, control1: { ...segment.control1 }, control2: { ...segment.control2 } }
+            : { ...segment, to: { ...segment.to } }
+      )),
+      closed: layout.path.closed,
+    },
+  }
+}
+
+/** Deep-copy text feature data. */
+export function cloneTextFeatureData(text: TextFeatureData | null | undefined): TextFeatureData | null {
+  return text ? { ...text } : null
+}
+
+/**
+ * A value a canned-shape generator stores. The set is deliberately JSON-only:
+ * every parameter has to survive the `.camj` round trip unchanged, so a stored
+ * shape can regenerate the same outlines after a save and a load (issue #1112).
+ */
+export type CannedShapeParamValue =
+  | number
+  | string
+  | boolean
+  | null
+  | CannedShapeParamValue[]
+  | { [key: string]: CannedShapeParamValue }
+
+/** Generator-owned parameters, keyed by the generator's own schema. */
+export type CannedShapeParams = Record<string, CannedShapeParamValue>
+
+/**
+ * Shape data that keeps a parametric shape *canned*: the definition stores the
+ * kind and parameters, and the outlines are generated on read instead of being
+ * frozen into `profile` (the Text pattern, issue #1112).
+ *
+ * `kind` is a generator registry key rather than a `FeatureKind` member so a
+ * new shape can be added by registering a generator, without widening the
+ * stored model or the `FeatureKind` union. The registry lives in
+ * `src/cannedShapes/`; the read path is `resolveCannedShapeProfiles` there.
+ *
+ * An unregistered kind is preserved verbatim on load: a file written by a later
+ * build must not lose its shape data when an older build opens it.
+ */
+export interface CannedShapeData {
+  /** Generator registry key, e.g. `'slot'`. */
+  kind: string
+  /** The generator's parameters, JSON-safe. */
+  params: CannedShapeParams
+}
+
+function cloneCannedParamValue(value: CannedShapeParamValue): CannedShapeParamValue {
+  if (Array.isArray(value)) {
+    return value.map(cloneCannedParamValue)
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, cloneCannedParamValue(entry)]),
+    )
+  }
+  return value
+}
+
+/** Deep-copy canned-shape data, so two definitions never share one params object. */
+export function cloneCannedShapeData(canned: CannedShapeData | null | undefined): CannedShapeData | null {
+  return canned
+    ? { kind: canned.kind, params: cloneCannedParamValue(canned.params) as CannedShapeParams }
+    : null
+}
+
+/**
+ * Structural check for decorative `.camj` input. It validates only the
+ * envelope this file owns (`kind` + `params`); a generator validates its own
+ * parameter schema when it is asked to generate.
+ */
+export function isCannedShapeData(value: unknown): value is CannedShapeData {
+  if (value === null || typeof value !== 'object') {
+    return false
+  }
+  const candidate = value as { kind?: unknown; params?: unknown }
+  return typeof candidate.kind === 'string'
+    && candidate.kind.length > 0
+    && candidate.params !== null
+    && typeof candidate.params === 'object'
+    && !Array.isArray(candidate.params)
+}
+
+/**
+ * The file format an imported model came from. A STEP model is tessellated once
+ * at import (issue #784) and stored as a mesh like any other; the STEP file
+ * itself is never persisted.
+ */
+export type ImportedModelSourceFormat = 'stl' | 'obj' | 'step'
 
 export interface PersistedImportedMeshBounds {
   minX: number
@@ -281,6 +471,28 @@ export interface PersistedImportedMesh {
   bounds: PersistedImportedMeshBounds
 }
 
+/**
+ * Post-import 3D orientation of an imported model, in degrees.
+ *
+ * Applied to the definition-local mesh **X first, then Y, then Z** about the
+ * model's own axes — i.e. the matrix is `Rz · Ry · Rx`. Degrees (not a
+ * quaternion) because the dominant case is 90° snaps, which round-trip exactly
+ * and stay readable in the `.camj`. Absent means identity, so every project
+ * saved before this field existed loads unchanged.
+ *
+ * Lives on the definition (`FeatureDefinition.stl`) because the derived
+ * silhouette, profile, and top-view image are definition-level; see
+ * ARCHITECTURE §4.
+ */
+export interface ModelOrientation {
+  /** Rotation about the model X axis, degrees. Applied first. */
+  rx: number
+  /** Rotation about the model Y axis, degrees. Applied second. */
+  ry: number
+  /** Rotation about the model Z axis, degrees. Applied last. */
+  rz: number
+}
+
 export interface STLFeatureData {
   /** Imported model file format. Missing means legacy STL. */
   format?: ImportedModelSourceFormat
@@ -293,6 +505,8 @@ export interface STLFeatureData {
   fileData?: string // base64
   scale: number
   axisSwap?: 'none' | 'yz' | 'xz' | 'xy'
+  /** Post-import 3D orientation. Absent = identity (import orientation). */
+  orientation?: ModelOrientation
   /** Legacy imported silhouette PNG. New imports store only topViewDataUrl. */
   silhouetteDataUrl?: string
   /** Project-coordinate projected model silhouette paths. The first/largest path is mirrored in sketch.profile for legacy tools. */
@@ -306,6 +520,10 @@ export interface SketchFeature {
   name: string
   kind: FeatureKind
   text?: TextFeatureData | null
+  /** Curved baseline, in the same space as `sketch.profile`. See {@link FeatureInstance.textLayout}. */
+  textLayout?: TextLayout | null
+  /** Canned-shape kind and parameters. Definition-owned; a draft carries it until it is minted. */
+  canned?: CannedShapeData | null
   stl?: STLFeatureData | null
   folderId: string | null
   sketch: Sketch
@@ -313,6 +531,8 @@ export interface SketchFeature {
   regionMaskMode?: RegionMaskMode
   z_top: DimensionRef
   z_bottom: DimensionRef
+  /** See {@link FeatureInstance.authoringFace}. Missing on a draft means Top. */
+  authoringFace?: SetupFace
   visible: boolean
   locked: boolean
 }
@@ -351,6 +571,12 @@ export interface FeatureDefinition {
   profile: SketchProfile
   dimensions: LocalDimension[]
   text?: TextFeatureData | null
+  /**
+   * Canned shape, if this definition generates its outlines on read instead of
+   * using `profile` verbatim. `profile` then holds the shape's placement frame
+   * (as Text's holds its run frame), and `canned` is the authoritative data.
+   */
+  canned?: CannedShapeData | null
   stl?: STLFeatureData | null
   operation: FeatureOperation
   regionMaskMode?: RegionMaskMode
@@ -364,9 +590,33 @@ export interface FeatureInstance {
   name: string
   definitionId: string
   transform: Matrix2D
+  /**
+   * Curved baseline for a text run, in definition-local space. Absent/null is
+   * the straight horizontal run.
+   *
+   * This lives on the **instance**, not the shared definition, because laying a
+   * run on a circle is a placement act like `transform` rather than a change to
+   * the shared shape: two copies of the same text must be able to wrap two
+   * different circles, and curving one copy must not curve the others.
+   */
+  textLayout?: TextLayout | null
   constraints: LocalConstraint[]
+  /**
+   * Stock-space Z span — the volumetric truth, whichever face the feature was
+   * drawn on. A depth measured from a face is a derived view of this span
+   * (`depthFromFace` in `src/engine/setupOrientation.ts`) and is never stored
+   * in its place.
+   */
   z_top: DimensionRef
   z_bottom: DimensionRef
+  /**
+   * The stock face this feature is drawn and edited on (issue #944). It says
+   * where the feature is authored, not what it means: the span above is
+   * unchanged by it. Files saved before setups existed have no value and load
+   * as `'top'`. Around stores unrolled plan coordinates with the surface at
+   * `thickness` and depths downward, exactly like Top on the same bar.
+   */
+  authoringFace: SetupFace
   folderId: string | null
   visible: boolean
   locked: boolean
@@ -388,7 +638,7 @@ export type FeatureTreeEntry =
 // Stock
 // ============================================================
 
-export interface Stock {
+interface StockBase {
   // Stock boundary is also a profile (defaults to rectangle)
   profile: SketchProfile
   thickness: number           // Z height of stock block
@@ -398,9 +648,44 @@ export interface Stock {
   origin: Point               // machine coordinate of stock corner
   /** When set, stock is derived from a feature. Feature is removed from features array and stored here. */
   sourceFeatureId?: string | null
-  /** The full feature data when stock is sourced from a feature. Null/undefined when using rectangle stock. */
-  sourceFeature?: SketchFeature | null
+  /** Lightweight source instance retained while the stock source is out of the feature tree. */
+  sourceFeature?: FeatureInstance | null
 }
+
+/** The project axis a round bar lies along and turns about. */
+export type StockAxis = 'x' | 'y'
+
+/** A block: an outline extruded by `thickness`. `shape` is absent in files written before round stock existed and is never written for a block. */
+export interface BlockStock extends StockBase {
+  shape?: 'block'
+}
+
+/**
+ * A round bar lying along `axis`. `profile` is the rectangle the bar shows
+ * from above (length along `axis`, diameter across it) and `thickness` is the
+ * diameter, so every reader of the stock's box needs no round case.
+ */
+export interface RoundStock extends StockBase {
+  shape: 'round'
+  axis: StockAxis
+}
+
+/**
+ * A square bar lying along `axis` — the physical blank a square-to-round job
+ * turns (#1016 C2-S1). `thickness` is the physical side and `profile` is the
+ * rectangle the bar shows from above: side across `axis`, length along it. The
+ * corner radius is therefore `thickness * √½`, not the round bar's half-side;
+ * the pure geometry lives in `barStock.ts`.
+ */
+export interface SquareStock extends StockBase {
+  shape: 'square'
+  axis: StockAxis
+}
+
+/** The bar stock shapes: a round bar or a square blank. */
+export type BarStock = RoundStock | SquareStock
+
+export type Stock = BlockStock | RoundStock | SquareStock
 
 export interface GridSettings {
   extent: number
@@ -415,18 +700,25 @@ export interface GridSettings {
 // Tools
 // ============================================================
 
-export type ToolType = 'flat_endmill' | 'ball_endmill' | 'v_bit' | 'drill'
+export type ToolType = 'flat_endmill' | 'ball_endmill' | 'v_bit' | 'drill' | 'plasma'
 
 export interface Tool {
   id: string
   name: string
   units: ProjectMeta['units']
   type: ToolType
+  /** Cutter diameter, or full kerf width for plasma consumables. */
   diameter: number
+  /** Plasma heights in tool units; delay in seconds. Absent on milling tools. */
+  pierceHeight?: number
+  cutHeight?: number
+  pierceDelay?: number
+  qtplasmacMaterialNumber?: number
   vBitAngle: number | null
   flutes: number
   material: 'hss' | 'carbide'
   defaultRpm: number
+  /** Milling feed, or plasma cut feed, in tool units per minute. */
   defaultFeed: number
   defaultPlungeFeed: number
   defaultStepdown: number
@@ -439,23 +731,95 @@ export interface Tool {
 // ============================================================
 
 export type OperationKind =
+  | 'plasma_profile'
   | 'pocket'
   | 'v_carve'
-  | 'v_carve_recursive'
+  | 'v_carve_medial'
   | 'edge_route_inside'
   | 'edge_route_outside'
   | 'surface_clean'
+  | 'rotary_rough'
+  | 'rotary_finish'
   | 'rough_surface'
   | 'finish_surface'
   | 'finish_surface_cleanup'
   | 'follow_line'
   | 'drilling'
 
+export function isRotaryOperationKind(kind: OperationKind): boolean {
+  return kind === 'rotary_rough' || kind === 'rotary_finish'
+}
+
+/**
+ * How a rotary operation's passes travel over the bar (#1045 slice A).
+ *
+ * `'along'` is the original and the load-bearing default: every pass runs along
+ * the bar at one angle and the passes step round in A. `'around'` runs a ring at
+ * one along position instead, turning A round the bar while Z follows the model,
+ * then steps along. A saved operation without the field must keep the along
+ * motion it was saved with.
+ */
+export type RotaryPassDirection = 'along' | 'around'
+
 export type OperationPass = 'rough' | 'finish'
-export type PocketPattern = 'offset' | 'parallel' | 'waterline'
+
+export type EdgeStrategy = 'contour' | 'trochoidal'
+export type CarveStrategy = 'direct' | 'trochoidal'
+/**
+ * Pocket clearing pattern. `seeded_offset` is `offset` preceded by a run of
+ * full circles grown from the region's clearance seed, with the last circle
+ * recorded as an island so the ring tree continues from it (issue #554).
+ * Every project saved before it has `offset`, so the value is new-only and
+ * legacy output is untouched.
+ */
+export type PocketPattern = 'offset' | 'parallel' | 'waterline' | 'constant_scallop' | 'seeded_offset' | 'trochoidal'
 export type CutDirection = 'conventional' | 'climb'
-export type DrillType = 'simple' | 'peck' | 'dwell' | 'chip_breaking'
+/**
+ * Drilling mode (issue #489 added `countersink`).
+ *
+ * `simple` is the load-bearing default: a saved operation without a `drillType`
+ * must normalize to it, or every already-saved drilling operation would change
+ * its motion. `countersink` is the one mode that is not a hole-making cycle —
+ * it seats a screw head with a single V-bit plunge and deliberately emits no
+ * canned cycle (see `generateDrillingToolpath`).
+ */
+export type DrillType = 'simple' | 'peck' | 'dwell' | 'chip_breaking' | 'helical' | 'countersink'
 export type MachiningOrder = 'level_first' | 'feature_first'
+export type EntryStrategy = 'plunge' | 'helix' | 'ramp'
+/**
+ * XY lead-in / lead-out strategy (issue #695).
+ *
+ * Composes with `EntryStrategy` rather than replacing it: the Z-entry reaches a
+ * staging point at final depth and the XY lead carries the cutter from there
+ * onto the contour along a tangent arc, so the cutter never reaches a surface
+ * that survives into the part by plunging onto it. `'none'` is the
+ * load-bearing default — it must be what a saved operation without the field
+ * behaves as, or every already-saved operation would change its motion.
+ * `'arc'` applies BOTH the entry and the exit lead; a half-configured exit that
+ * silently left the surface engagement unchanged is not a state worth offering.
+ */
+export type XyLeadStrategy = 'none' | 'arc'
+/**
+ * Corner-relief style for a clearing operation (issue #203).
+ *
+ * `'none'` is the load-bearing default: it must be what a saved operation
+ * without the field normalizes to, or every already-saved pocket would silently
+ * change its cut geometry. Because the field is optional with a `'none'`
+ * default there is no `.camj` version bump and no migration.
+ */
+export type CornerReliefStyle = 'none' | 'dogbone' | 't_bone' | 'longest_edge'
+/**
+ * Pocket feed reduction mode (issue #498).
+ *
+ * `'slots_only'` is the load-bearing default: it must be what a saved operation
+ * without the field normalizes to, or every already-saved pocket would change
+ * its motion. `'engagement'` samples cutter engagement along each cut
+ * level and interpolates the feed between `pocketSlotFeedPercent` (full slot)
+ * and the nominal wrap angle implied by the operation's stepover. Because the
+ * field is optional with a `'slots_only'` default there is no `.camj` version bump
+ * and no migration.
+ */
+export type PocketFeedReduction = 'slots_only' | 'engagement'
 
 export type OperationTarget =
   | { source: 'features'; featureIds: string[] }
@@ -465,7 +829,26 @@ export interface Operation {
   id: string
   name: string
   description?: string
+  /**
+   * The machining setup this operation belongs to (issue #944). Every
+   * operation of a loaded project has one: `syncProjectSetups` stamps it on
+   * load and after each store change. It is optional in the type only so a
+   * hand-built operation stays valid — read it through `setupForOperation`,
+   * which treats a missing value as the Top orientation.
+   */
+  setupId?: string
   kind: OperationKind
+  /** Plasma distances are in project units; absent values derive from stock/tool. */
+  plasmaSide?: 'auto' | 'outside' | 'inside'
+  plasmaReverseDirection?: boolean
+  plasmaLeadIn?: 'line' | 'arc'
+  plasmaLeadInLength?: number
+  plasmaLeadOut?: 'line' | 'arc'
+  plasmaLeadOutLength?: number
+  /** Optional desired contour start, in resolved project XY; projected onto the contour. */
+  plasmaStartPoint?: Point
+  /** Optional contour-ID keyed starts in the owning instance's definition space. Missing entries stay automatic. */
+  plasmaStartPoints?: Record<string, Point>
   pass: OperationPass
   enabled: boolean
   showToolpath: boolean
@@ -479,12 +862,76 @@ export interface Operation {
   rpm: number
   pocketPattern: PocketPattern
   pocketAngle: number
+  /** Edge-route roughing strategy. Missing values are legacy contour operations. */
+  edgeStrategy?: EdgeStrategy
+  /** Engrave (follow_line) strategy. Missing values are legacy direct operations. */
+  carveStrategy?: CarveStrategy
+  /** Trochoidal channel width in the project's length units. */
+  trochoidalCutWidth?: number
+  /** Trochoidal guide advance as a ratio of cutter diameter. */
+  trochoidalAdvance?: number
+  entryStrategy?: EntryStrategy
+  entryRampAngle?: number
+  entryHelixDiameterPercent?: number
+  /** XY lead-in/lead-out (issue #695). Missing or `'none'` keeps today's
+   *  direct final-depth entry and retract; only `'arc'` stages the descent off
+   *  the contour and leads onto it along a tangent arc. Applies where a pass
+   *  leaves a surface that survives into the part; every other operation
+   *  ignores it and normalisation strips it there. */
+  xyLeadStrategy?: XyLeadStrategy
   /** Feed percentage (1-100) applied to fully engaged (slotting) pocket cuts:
    *  each section's innermost offset loop, ring segments crossing uncleared
    *  pinch corridors, the parallel boundary pass and first fill line, and the
    *  first finish-floor cut. Undefined or 100 disables the reduction. */
   pocketSlotFeedPercent?: number
+  /** Feed reduction for slotting pocket cuts (issue #498): 'engagement' replaces
+   *  the shipped binary slot-feed rule with a continuous engagement estimate
+   *  mapped onto quantized feed scales. Missing or 'slots_only' keeps the
+   *  shipped rule — a slots-only operation must produce byte-identical G-code. */
+  pocketFeedReduction?: PocketFeedReduction
   roundOutsideCorners?: boolean
+  /** Tangential ring-to-ring links in offset pocket clearing (issue #545): the
+   *  straight link is replaced by an S-curve that departs ring N along its
+   *  travel tangent and arrives on a vertex of ring N+1 along its travel
+   *  tangent, bounded by the cleared domain and the length budget; when no S
+   *  fits, the straight link stays. Missing keeps today's straight links at
+   *  the engine level; operation defaults and load-time normalisation
+   *  backfill it on, mirroring roundOutsideCorners. */
+  roundLinkCorners?: boolean
+  /** Round the wall-adjacent (root) clearing ring too (issue #546). That ring
+   *  defines the wall, so rounding it removes coverage the wall needs; each
+   *  rounded corner therefore has to be paired with an immediate same-Z
+   *  cleanup that returns and traverses the exact sharp source span. The trade
+   *  is a large drop in peak corner engagement (177 deg to 124 deg measured on
+   *  `pocket-feed-reduction.camj`) for roughly 2% cycle time, so it is opt-in:
+   *  missing or false keeps the wall ring sharp. Only meaningful together with
+   *  `roundOutsideCorners`, which governs the interior rings on their own. */
+  cleanWallCorners?: boolean
+  /** Corner-relief style cut as a dedicated stepped pass appended after the
+   *  operation's main path. Missing or `'none'` emits no relief at all — a
+   *  legacy operation must produce byte-identical G-code. Applies to Pocket and
+   *  both Edge Route kinds; the relieved corners are the convex corners of
+   *  whatever region that operation clears, so no operation kind is named. */
+  cornerRelief?: CornerReliefStyle
+  /** Distance an Edge Route's final bottom cut goes below its intended bottom,
+   *  in project units (issue #834). Missing reads as zero, which is the motion
+   *  every file saved before the field existed was cut with. Bounded by
+   *  `ProjectMeta.maxSpoilboardCutDepth`: a negative, non-finite or over-limit
+   *  value is never clamped, it refuses generation and export
+   *  (`resolveVerticalOvercut`). Only the two Edge Route kinds keep it. */
+  verticalOvercut?: number
+  /** Bar length left uncut at each end, in project units. Missing reads as zero. */
+  rotaryChuckSupport?: number
+  rotaryTailSupport?: number
+  /** Whether a rotary rough/finish cuts along the bar (step round in A) or
+   *  around it (a ring at each along position, A turning). Missing reads as
+   *  `'along'`, which is what a saved operation was cut with (#1045 slice A). */
+  rotaryPassDirection?: RotaryPassDirection
+  /** Whether a rotary rough/finish around the bar may cut a band of rings as
+   *  one continuous helix, read exactly between the rings (#1237). Missing or
+   *  false cuts rings only, which is what a saved operation gets; the exact
+   *  helix read is slower to generate. Ignored for passes along the bar. */
+  rotaryContinuousHelix?: boolean
   stockToLeaveRadial: number
   stockToLeaveAxial: number
   finishWalls: boolean
@@ -496,25 +943,112 @@ export interface Operation {
   drillType?: DrillType
   peckDepth?: number
   dwellTime?: number
+  /** Finished countersink mouth diameter in project length units, used only by
+   *  the `countersink` drill type. It is the primary input because it is the
+   *  dimension a fastener needs; the plunge depth is derived from it and the
+   *  V-bit's included angle. Missing on every operation saved before issue #489,
+   *  which is safe: those are not countersink operations. */
+  countersinkDiameter?: number
+  /** Distance above the material surface — `max(stock.thickness, highest
+   *  feature top)` — where the drill parks between holes (issue #481).
+   *  Format 3.1 stores this relative distance; files saved by ≤ 3.0 builds
+   *  carry an absolute project-space Z and are migrated on load. Negative
+   *  values are clamped back to the surface and warned about (#479). */
   retractHeight?: number
   debugShowRejectedCorners?: boolean
+  /** Optional CL-surface slope bounds in degrees from horizontal (finish_surface only). */
+  finishSlopeMin?: number
+  finishSlopeMax?: number
+  /** Desired cusp height for ball-endmill finish_surface passes, in project units. */
+  finishScallopHeight?: number
   waterlineAdaptiveRefinement?: boolean
   waterlineMicroStepover?: number
   waterlineRefinementThreshold?: number
   waterlineMaxRingsPerBand?: number
   waterlineTipStepdown?: number
+  /** When true, the postprocessor may replace contiguous linear cut moves
+   *  that approximate a circular path with G2/G3 arc moves. This is an
+   *  export-only preference — it does not affect the displayed or simulated
+   *  toolpath. */
+  arcFittingEnabled?: boolean
+}
+
+/**
+ * True for an Edge Route operation that generates trochoidal orbits rather than
+ * a plain offset contour.
+ *
+ * This is the single definition. The predicate gates generation, the tab pass in
+ * `useToolpathGeneration`, the booklet's setting rows, and the CAM panel's field
+ * visibility — and those must agree exactly, so none of them may re-spell it.
+ * Note the `pass` term: a finish pass is always a contour, even if a stale
+ * `edgeStrategy` survives on the operation from an earlier rough pass.
+ */
+export function isTrochoidalEdgeRoughing(operation: Operation): boolean {
+  return operation.pass === 'rough'
+    && (operation.kind === 'edge_route_inside' || operation.kind === 'edge_route_outside')
+    && operation.edgeStrategy === 'trochoidal'
+}
+
+/**
+ * True for an Engrave (follow_line) operation that generates trochoidal orbits
+ * rather than a direct centreline trace.
+ *
+ * This is the single definition. The predicate gates generation, the CAM panel's
+ * field visibility, and the channel-width readout — and those must agree exactly,
+ * so none of them may re-spell it.
+ */
+export function isTrochoidalCarve(operation: Operation): boolean {
+  return operation.kind === 'follow_line' && operation.carveStrategy === 'trochoidal'
+}
+
+/**
+ * True for a clearing operation that generates trochoidal orbits on its offset
+ * rings rather than tracing them as plain contours.
+ *
+ * This is the single definition, and it decides the CAM panel's field visibility
+ * and the entry-strategy switch. It has to cover the finish pass too: a finish
+ * FLOOR is cleared trochoidally by the same ring emitter, so an operation that
+ * orbits needs its channel-width and advance fields whichever pass it is on.
+ * Gating this on `pass === 'rough'` hid those fields from an operation that was
+ * still emitting orbits, leaving a channel width the user could not set.
+ *
+ * A finish pass's WALLS are always a contour — but that is decided inside the
+ * generator, which asks `areaCoverage` per ring, not by this predicate.
+ */
+export function isTrochoidalPocket(operation: Operation): boolean {
+  if (operation.pocketPattern !== 'trochoidal') return false
+  if (operation.kind !== 'pocket' && operation.kind !== 'surface_clean' && operation.kind !== 'rough_surface') {
+    return false
+  }
+  return operation.pass === 'rough' || operation.finishFloor
 }
 
 // ============================================================
 // Clamps
 // ============================================================
 
-export type ClampType = 'step_clamp' | 'toe_clamp' | 'vacuum_zone' | 'vise_jaw'
+export type ClampType = 'step_clamp' | 'toe_clamp' | 'vacuum_zone' | 'vise_jaw' | 'chuck' | 'tailstock'
+
+/** Optional 3.3 chuck data. Missing means legacy equipment; never inferred on load. */
+export interface ChuckData {
+  size?: string
+  /** Physical equipment capacity in millimetres, independent of project units. */
+  clampingRangeMm?: { min: number; max: number }
+  jawCount?: 3 | 4 | 6
+  /**
+   * The operator described this chuck by hand — a size pick, a jaw count, a
+   * typed capacity or a dragged body. A stock size or shape change then leaves
+   * its equipment alone, while an untouched default follows the bar (#1112 R2
+   * item 23). Missing is the default/legacy reading: additive, no format bump.
+   */
+  manual?: boolean
+}
 
 export interface Clamp {
   id: string
   name: string
   type: ClampType
+  chuck?: ChuckData
   x: number
   y: number
   w: number
@@ -527,6 +1061,8 @@ export interface Clamp {
 // Tabs
 // ============================================================
 
+export type TabShape = 'rect' | 'smooth'
+
 export interface Tab {
   id: string
   name: string
@@ -537,6 +1073,72 @@ export interface Tab {
   z_top: number
   z_bottom: number
   visible: boolean
+  shape?: TabShape
+}
+
+/**
+ * Resolved tab shape. Anything not explicitly `'smooth'` — a legacy tab with no
+ * field at all, or an unrecognised future value — is rectangular. Defaulting the
+ * unknown case to rectangular is the safe direction: a smooth tab of the same
+ * nominal size leaves materially less holding cross-section, so a misread value
+ * must never silently reduce the material holding the part.
+ */
+export function tabShape(tab: Tab): TabShape {
+  return tab.shape === 'smooth' ? 'smooth' : 'rect'
+}
+
+// ============================================================
+// Nests (issue #741)
+// ============================================================
+
+/** The settings a sheet nest was produced with, shared by all its parts. */
+export interface NestSettings {
+  /** Allowed rotations in degrees. */
+  rotations: number[]
+  /** Minimum clearance between parts, in project units. */
+  minimumGap: number
+  /** Originals stay where they are and are nested around, instead of being moved. */
+  keepOriginals: boolean
+  /** Uncut stock kept at each stock edge (#881); absent means none. */
+  margins?: NestMargins
+}
+
+/**
+ * Per stock side, as seen on the canvas (top = +Y, right = +X), in project
+ * units: the uncut stock left between that edge and the cut. 0 lets the cut
+ * run off the edge, as without margins.
+ */
+export interface NestMargins {
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
+export interface NestRecordPart {
+  sourceIds: string[]
+  /** Parts on the sheet, originals included. */
+  quantity: number
+}
+
+/**
+ * A sheet-nesting result: disposable layout output, not design geometry.
+ *
+ * Membership is held here by instance id rather than as a field on each
+ * instance, so it survives rows being dragged between folders and is never
+ * copied onto a pasted duplicate. The folder is only for legibility.
+ */
+export interface NestRecord {
+  id: string
+  name: string
+  folderId: string | null
+  /** The nested parts: each part's own instances and how many were asked for. */
+  parts: NestRecordPart[]
+  /** Instances the nest created. Discard deletes exactly these. */
+  copyIds: string[]
+  /** Pre-nest transforms of the source instances the nest moved; Discard restores them. */
+  movedOriginals: { featureId: string; transform: Matrix2D }[]
+  settings: NestSettings
 }
 
 // ============================================================
@@ -558,14 +1160,124 @@ export interface BackdropImage {
 }
 
 // ============================================================
+// Machining setups (issue #944)
+// ============================================================
+
+/** A stock face: where a feature is drawn, and which face a setup turns up. */
+export type SetupFace = 'top' | 'bottom' | 'around'
+/** A planar authoring face, with no unrolled rotary coordinates. */
+export type FlatFace = Exclude<SetupFace, 'around'>
+
+/**
+ * How the stock is turned for a setup, stored as a rotation rather than a
+ * face name so an indexed 3+1 setup (#394) adds an angle instead of a second
+ * transform. The pivot is not stored: it is the centre of the stock at
+ * mid-thickness, so the turned stock still occupies `[0, thickness]`.
+ */
+export interface SetupOrientation {
+  /** Stock axis the part turns about: the flip axis for a Bottom setup. */
+  axis: 'x' | 'y'
+  /** 0 is Top, 180 is Bottom. This build accepts no other value. */
+  angleDeg: number
+}
+
+/** `'manual'`: the operator mounts the part for each setup; Around wrapping is distinguished by `kind`. */
+export type SetupIndexing = 'manual'
+
+export type RegistrationKind = 'dowel' | 'fence' | 'corner'
+
+/**
+ * What a registration reference locates the stock against. Points are in
+ * stock space, like feature geometry. A feature reference follows its feature
+ * and is dropped when that feature is deleted.
+ */
+export type RegistrationTarget =
+  | { type: 'feature'; featureId: string }
+  | { type: 'point'; point: Point }
+  | { type: 'edge'; start: Point; end: Point }
+
+/** A declared locating reference. It records intent; it verifies nothing. */
+export interface RegistrationReference {
+  id: string
+  kind: RegistrationKind
+  target: RegistrationTarget
+}
+
+/**
+ * One fixed orientation of the stock on the machine. Top and Bottom are
+ * setups; the face is derived from the orientation (`setupFace`), not stored.
+ * An Around setup is marked by `kind`: it wraps an unrolled sheet around a
+ * round bar and carries Top-style feature heights.
+ */
+export interface MachiningSetup {
+  /**
+   * `'around'`: the setup cuts the unrolled sheet wrapped around the bar.
+   * Absent on the flat Top and Bottom setups.
+   */
+  kind?: 'around'
+  id: string
+  name: string
+  orientation: SetupOrientation
+  indexing: SetupIndexing
+  registration: RegistrationReference[]
+  notes: string
+  /**
+   * This setup's operations, in cutting order. Derived, not authored:
+   * membership is `Operation.setupId` and order is `Project.operations`, and
+   * `syncProjectSetups` rewrites this list to match both.
+   */
+  operationIds: string[]
+}
+
+/** Whether a setup wraps its unrolled toolpath around a round bar. */
+export function isAroundSetup(setup: Pick<MachiningSetup, 'kind'>): boolean {
+  return setup.kind === 'around'
+}
+
+/** Id of the Top setup every new and every migrated project starts with. */
+export const DEFAULT_SETUP_ID = 'setup-top'
+
+export function defaultTopSetup(operationIds: string[] = []): MachiningSetup {
+  return {
+    id: DEFAULT_SETUP_ID,
+    name: 'Top',
+    orientation: { axis: 'x', angleDeg: 0 },
+    indexing: 'manual',
+    registration: [],
+    notes: '',
+    operationIds: [...operationIds],
+  }
+}
+
+// ============================================================
 // Project — top-level .camj document
 // ============================================================
+
+/**
+ * What kind of job the project is (issue #1028). The user chooses it and the
+ * rest follows: which machine suits it, which stock shapes it offers, whether
+ * the Around face and the rotary operations exist, and whether plasma or
+ * milling operations are cut.
+ *
+ * `projectType` is the stored field; read it through
+ * `src/store/helpers/projectType.ts` (`projectType`), never directly, so a
+ * hand-built project without it still reads correctly.
+ */
+export type ProjectType = 'milling' | 'plasma' | 'rotary'
 
 export interface ProjectMeta {
   name: string
   created: string    // ISO 8601
   modified: string
   units: 'mm' | 'inch'
+  /**
+   * The project's type (issue #1028). Absent in every file saved before the
+   * field existed, and in hand-built projects; `normalizeProject` infers one
+   * from the machine and the stock on load (`inferProjectType`). Saving always
+   * writes it. The format number stays 3.3 — the migration keys on the field
+   * being missing, not on a version bump.
+   */
+  projectType: ProjectType
   showFeatureInfo: boolean
   showDimensions: boolean
   /** Default copy mode for Duplicate gesture and Copy/Paste. */
@@ -574,6 +1286,30 @@ export interface ProjectMeta {
   operationClearanceZ: number
   clampClearanceXY: number
   clampClearanceZ: number
+  /**
+   * How far below the nominal stock bottom (Z 0) an Edge Route's vertical
+   * overcut may cut into the spoilboard, in project units (issue #834). Missing
+   * reads as zero: no spoilboard cut allowed. Added without a format bump — a
+   * file without it means exactly what it always did.
+   */
+  maxSpoilboardCutDepth?: number
+  /**
+   * The project's embedded machine snapshot — normally one entry, and never a
+   * library. The machine library lives in `src/machine/` as an application
+   * preference; only the definition selected for this project travels with
+   * the `.camj` file, so export stays deterministic for whoever opens it.
+   * The array field is retained so older builds can still read the file.
+   *
+   * When the machine library cannot durably rescue an unselected definition,
+   * it stays here instead of being compacted away (#1119). Such a retained
+   * definition follows the selected one, and `selectedMachineId` may be null
+   * while retained definitions remain after the user clears the selection.
+   *
+   * Invariant: every write goes through
+   * `store/helpers/machineDefinitions.ts`, which only lets an entry leave
+   * through an explicit user delete, an unmodified bundled copy, or a durable
+   * rescue. The selected definition, when present, is `machineDefinitions[0]`.
+   */
   machineDefinitions: MachineDefinition[]
   selectedMachineId: string | null
 }
@@ -587,8 +1323,14 @@ export interface MachineOrigin {
 }
 
 export interface Project {
-  /** Schema version. '1.0' = legacy (flat features). '2.0' = split definitions + instances. '2.1' = adds construction geometry. */
-  version: '1.0' | '2.0' | '2.1'
+  /** Schema version. '3.0' made lightweight definition-backed instances
+ *  authoritative; '3.1' reinterpreted drilling `retractHeight` as a distance
+ *  above the material surface (issue #481); '3.2' marks files whose edge-route
+ *  `entryStrategy` is live rather than a dormant default (issue #891); '3.3'
+ *  marks files whose embedded machine definition may carry `outputDialect`
+ *  (issue #953). 3.3 changes no stored data: it exists so a build that would
+ *  ignore the dialect and export G-code announces that the file is newer. */
+  version: '1.0' | '2.0' | '2.1' | '3.0' | '3.1' | '3.2' | '3.3'
   meta: ProjectMeta
   grid: GridSettings
   stock: Stock
@@ -597,17 +1339,32 @@ export interface Project {
   dimensions: Record<string, NamedDimension>
   annotations: DimensionAnnotation[]
   modelAssets: Record<string, PersistedImportedMesh>
-  /** Feature definitions — shared canonical shape data. Populated during migration from legacy projects. */
+  /** Feature definitions — the sole owner of feature shape and machining role data. */
   featureDefinitions: Record<string, FeatureDefinition>
-  /** Feature instances. In '2.0' projects every tree row is an instance pointing at a definition. */
-  features: SketchFeature[]
+  /** Lightweight feature-tree instances. World geometry is derived through the resolver. */
+  features: FeatureInstance[]
   featureFolders: FeatureFolder[]
   featureTree: FeatureTreeEntry[]
   global_constraints: GlobalConstraint[]
   tools: Tool[]
   operations: Operation[]
+  /**
+   * Machining setups (issue #944) — always at least one. A file without the
+   * field loads as a single Top setup holding every operation. The format
+   * number does not mark it: 0.6.0 stays on 3.3, so the migration keys on the
+   * field being absent.
+   */
+  setups: MachiningSetup[]
+  /** The setup the workspace is on; new operations join it. Always names an entry of `setups`. */
+  activeSetupId: string
   tabs: Tab[]
   clamps: Clamp[]
+  /**
+   * Sheet nests made in this session (#741). Session state only (#889): kept
+   * on the live project so undo and redo stay in step with the copies, but
+   * never saved to or read from a file.
+   */
+  nests?: NestRecord[]
   ai_history: AIMessage[]
 }
 
@@ -877,7 +1634,7 @@ export function defaultStock(
     profile: rectProfile(0, 0, width, height),
     thickness: stockThickness,
     material: 'aluminum_6061',
-    color: '#b9a83c',
+    color: '#b9a83c', // theme-exempt: default stock colour is project data, not UI chrome
     visible: true,
     origin: { x: 0, y: 0 },
   }
@@ -898,11 +1655,79 @@ export function stockFromFeature(feature: SketchFeature): Stock {
     profile,
     thickness: zTop,
     material: 'aluminum_6061',
-    color: '#b9a83c',
+    color: '#b9a83c', // theme-exempt: default stock colour is project data, not UI chrome
     visible: true,
     origin: { x: 0, y: 0 },
     sourceFeatureId: feature.id,
-    sourceFeature: feature,
+  }
+}
+
+/** True when the stock is a round bar rather than a block. */
+export function isRoundStock(stock: Stock): stock is RoundStock {
+  return stock.shape === 'round'
+}
+
+/**
+ * A round bar of `diameter` and `length` lying along `axis`. `at` is the min
+ * corner of the rectangle the bar shows from above; axis `'x'` puts the length
+ * along X, axis `'y'` puts it along Y.
+ */
+export function roundStock(
+  diameter: number,
+  length: number,
+  axis: StockAxis = 'x',
+  at: Point = { x: 0, y: 0 },
+): RoundStock {
+  return {
+    shape: 'round',
+    axis,
+    profile: axis === 'x'
+      ? rectProfile(at.x, at.y, length, diameter)
+      : rectProfile(at.x, at.y, diameter, length),
+    thickness: diameter,
+    material: 'aluminum_6061',
+    color: '#b9a83c', // theme-exempt: default stock colour is project data, not UI chrome
+    visible: true,
+    origin: { x: 0, y: 0 },
+  }
+}
+
+export function roundStockDiameter(stock: RoundStock): number {
+  return stock.thickness
+}
+
+/** The bar's length: its extent along {@link RoundStock.axis}. */
+export function roundStockLength(stock: RoundStock): number {
+  const bounds = getStockBounds(stock)
+  return stock.axis === 'x' ? bounds.maxX - bounds.minX : bounds.maxY - bounds.minY
+}
+
+/** The centreline's coordinate across the bar: a Y value for axis 'x', an X value for axis 'y'. */
+export function roundStockCentre(stock: RoundStock): number {
+  const bounds = getStockBounds(stock)
+  return stock.axis === 'x' ? (bounds.minY + bounds.maxY) / 2 : (bounds.minX + bounds.maxX) / 2
+}
+
+/**
+ * The canonical round bar: a plain rectangle along `axis` that keeps the
+ * current bounds' min/max, centred across `axis` on the existing centreline and
+ * exactly `thickness` wide. Drops the feature source — a bar cannot be derived
+ * from a feature — and maps an unknown axis to `'x'`. Idempotent.
+ */
+export function normalizeRoundStock(stock: RoundStock): RoundStock {
+  const axis: StockAxis = stock.axis === 'y' ? 'y' : 'x'
+  const bounds = getStockBounds(stock)
+  const centre = axis === 'x' ? (bounds.minY + bounds.maxY) / 2 : (bounds.minX + bounds.maxX) / 2
+  const at = axis === 'x'
+    ? { x: bounds.minX, y: centre - stock.thickness / 2 }
+    : { x: centre - stock.thickness / 2, y: bounds.minY }
+  const { sourceFeatureId: _sourceFeatureId, sourceFeature: _sourceFeature, ...rest } = stock
+  return {
+    ...rest,
+    axis,
+    profile: axis === 'x'
+      ? rectProfile(at.x, at.y, bounds.maxX - bounds.minX, stock.thickness)
+      : rectProfile(at.x, at.y, stock.thickness, bounds.maxY - bounds.minY),
   }
 }
 
@@ -956,10 +1781,6 @@ export function transformFeatureProfile(feature: SketchFeature): SketchProfile {
  * stock.profile directly (e.g. rectangle).
  */
 export function getEffectiveStockProfile(stock: Stock): SketchProfile {
-  // Use the source feature's profile directly — it's already in project (world) coordinates.
-  if (stock.sourceFeature && stock.sourceFeatureId) {
-    return stock.sourceFeature.sketch.profile
-  }
   return stock.profile
 }
 
@@ -1031,6 +1852,16 @@ export function defaultOperationClearanceZ(units: ProjectMeta['units'] = 'mm'): 
   return units === 'mm' ? 5 : 0.2
 }
 
+/** How far above the material surface a fresh drilling operation retracts by
+ *  default, and what an operation without a stored `retractHeight` falls back
+ *  to at generation time (issue #481). One definition shared by the creation
+ *  seed, the CAM panel's display fallback, and the engine's field fallback so
+ *  the three can never disagree on units again. */
+export function defaultRetractOffset(units: ProjectMeta['units'] = 'mm'): number {
+  // 1 mm / 1/25.4 inch — identical to convertLength(1, 'mm', units).
+  return units === 'mm' ? 1 : 1 / 25.4
+}
+
 export function defaultMaxTravelZ(units: ProjectMeta['units'] = 'mm'): number {
   return units === 'mm' ? 50 : 2
 }
@@ -1041,6 +1872,22 @@ export function defaultClampClearanceZ(units: ProjectMeta['units'] = 'mm'): numb
 
 export function defaultOrigin(stock: Stock): MachineOrigin {
   const bounds = getStockBounds(stock)
+  // Both bars sit their default origin on the centreline (#1016 C2-S2): the
+  // round bar's former rule, with the same X-start / Y-start convention, so a
+  // square blank's origin is X minX / Y centre (axis 'x') and X centre / Y maxY
+  // (axis 'y'), and Z stays the physical top. A block keeps its corner origin.
+  if (isRoundStock(stock) || stock.shape === 'square') {
+    const centre = stock.axis === 'x'
+      ? (bounds.minY + bounds.maxY) / 2
+      : (bounds.minX + bounds.maxX) / 2
+    return {
+      name: 'Origin',
+      x: stock.axis === 'x' ? bounds.minX : centre,
+      y: stock.axis === 'x' ? centre : bounds.maxY,
+      z: stock.thickness,
+      visible: true,
+    }
+  }
   return {
     name: 'Origin',
     x: bounds.minX,
@@ -1083,10 +1930,25 @@ export function profileVertices(profile: SketchProfile): Point[] {
   return points
 }
 
+// Centre of the circle through a, b and c, or undefined when they are
+// effectively collinear (the chord a-c bows by less than 1e-9 of its length).
+function circumcenter(a: Point, b: Point, c: Point): Point | undefined {
+  const bx = b.x - a.x, by = b.y - a.y
+  const cx = c.x - a.x, cy = c.y - a.y
+  const chord = Math.hypot(cx, cy)
+  const cross = cx * by - cy * bx
+  if (!(chord > 0) || !(Math.abs(cross) > chord * chord * 1e-9)) return undefined
+  const b2 = bx * bx + by * by, c2 = cx * cx + cy * cy
+  const x = a.x + (cy * b2 - by * c2) / (2 * (bx * cy - by * cx))
+  const y = a.y + (bx * c2 - cx * b2) / (2 * (bx * cy - by * cx))
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined
+}
+
 export function sampleProfilePoints(
   profile: SketchProfile,
   curveSamples = 16,
   arcStepRadians = Math.PI / 18,
+  observeCircularSpan?: (start: number, count: number, center: Point) => void,
 ): Point[] {
   const points: Point[] = [profile.start]
   let current = profile.start
@@ -1100,9 +1962,17 @@ export function sampleProfilePoints(
 
     if (segment.type === 'bezier') {
       for (let sample = 1; sample <= curveSamples; sample += 1) {
-        points.push(
-          bezierPoint(current, segment.control1, segment.control2, segment.to, sample / curveSamples),
-        )
+        const point = bezierPoint(current, segment.control1, segment.control2, segment.to, sample / curveSamples)
+        if (observeCircularSpan) {
+          // Each chord bows from the curve by the sagitta of the circle through
+          // its samples and the curve's midpoint. A straight chord reports none.
+          const middle = bezierPoint(
+            current, segment.control1, segment.control2, segment.to, (sample - 0.5) / curveSamples,
+          )
+          const center = circumcenter(points[points.length - 1], middle, point)
+          if (center) observeCircularSpan(points.length - 1, 1, center)
+        }
+        points.push(point)
       }
       current = segment.to
       continue
@@ -1111,7 +1981,10 @@ export function sampleProfilePoints(
     if (segment.type === 'circle') {
       const radius = Math.hypot(current.x - segment.center.x, current.y - segment.center.y)
       const startAngle = Math.atan2(current.y - segment.center.y, current.x - segment.center.x)
-      const segmentCount = 64 // Smooth sampling for a full circle
+      // Sample density matches the arc path (issue #359): use arcStepRadians
+      // so full circles and broken-circle arcs have identical tessellation.
+      const segmentCount = Math.max(8, Math.ceil((Math.PI * 2) / arcStepRadians))
+      observeCircularSpan?.(points.length - 1, segmentCount, segment.center)
       for (let index = 1; index <= segmentCount; index += 1) {
         const angle = startAngle + (segment.clockwise ? -1 : 1) * (Math.PI * 2 * index) / segmentCount
         points.push({
@@ -1135,6 +2008,7 @@ export function sampleProfilePoints(
     }
 
     const segmentCount = Math.max(8, Math.ceil(Math.abs(sweep) / arcStepRadians))
+    observeCircularSpan?.(points.length - 1, segmentCount, segment.center)
     for (let index = 1; index <= segmentCount; index += 1) {
       const angle = startAngle + (sweep * index) / segmentCount
       points.push({
@@ -1254,7 +2128,7 @@ export function profileHasSelfIntersection(profile: SketchProfile): boolean {
   return false
 }
 
-export function getStockBounds(stock: Stock): Bounds2D {
+export function getStockBounds(stock: Pick<Stock, 'profile'>): Bounds2D {
   return getProfileBounds(stock.profile)
 }
 
@@ -1270,21 +2144,24 @@ export function profileExceedsStock(profile: SketchProfile, stock: Stock): boole
 }
 
 /** The newest project schema version this build understands. */
-export const LATEST_PROJECT_VERSION = '2.1'
+export const LATEST_PROJECT_VERSION = '3.3'
 
 /**
  * True when a loaded project's `version` is newer than this build supports
  * (the file was saved by a future version). Such files still open best-effort,
  * but newer data may be missing or fail to round-trip. Compares major.minor.
  */
+/** Parse a project schema version into comparable major.minor numbers.
+ *  Malformed components degrade to 0 so comparisons stay total. */
+export function parseProjectVersion(version: string): [number, number] {
+  const [maj, min] = version.split('.')
+  return [Number.parseInt(maj, 10) || 0, Number.parseInt(min ?? '0', 10) || 0]
+}
+
 export function isProjectVersionNewerThanSupported(version: string | null | undefined): boolean {
   if (!version) return false
-  const parse = (v: string): [number, number] => {
-    const [maj, min] = v.split('.')
-    return [Number.parseInt(maj, 10) || 0, Number.parseInt(min ?? '0', 10) || 0]
-  }
-  const [fileMaj, fileMin] = parse(version)
-  const [curMaj, curMin] = parse(LATEST_PROJECT_VERSION)
+  const [fileMaj, fileMin] = parseProjectVersion(version)
+  const [curMaj, curMin] = parseProjectVersion(LATEST_PROJECT_VERSION)
   return fileMaj > curMaj || (fileMaj === curMaj && fileMin > curMin)
 }
 
@@ -1292,12 +2169,13 @@ export function newProject(name = 'Untitled', units: ProjectMeta['units'] = 'inc
   const now = new Date().toISOString()
   const stock = defaultStock(undefined, undefined, undefined, units)
   return {
-    version: '2.0',
+    version: LATEST_PROJECT_VERSION,
     meta: {
       name,
       created: now,
       modified: now,
       units,
+      projectType: 'milling' as const,
       showFeatureInfo: true,
       showDimensions: true,
       copyMode: 'reference' as const,
@@ -1305,7 +2183,7 @@ export function newProject(name = 'Untitled', units: ProjectMeta['units'] = 'inc
       operationClearanceZ: defaultOperationClearanceZ(units),
       clampClearanceXY: defaultClampClearanceXY(units),
       clampClearanceZ: defaultClampClearanceZ(units),
-      machineDefinitions: copyBundledDefinitions(),
+      machineDefinitions: [],
       selectedMachineId: null,
     },
     grid: defaultGrid(units),
@@ -1322,6 +2200,8 @@ export function newProject(name = 'Untitled', units: ProjectMeta['units'] = 'inc
     global_constraints: [],
     tools: [],
     operations: [],
+    setups: [defaultTopSetup()],
+    activeSetupId: DEFAULT_SETUP_ID,
     tabs: [],
     clamps: [],
     ai_history: [],

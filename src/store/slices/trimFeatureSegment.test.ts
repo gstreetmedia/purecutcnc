@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
-import type { SketchProfile, Point, Project, ProjectMeta, GridSettings, Stock, MachineOrigin, SketchFeature } from '../../types/project'
+import { newProject, type SketchProfile, type Point, type Project } from '../../types/project'
 import { useProjectStore } from '../projectStore'
+import { DEFAULT_SETUP_ID } from '../../types/project'
+import { BOTTOM_SETUP_ID, withBottomSetup, projectWithFeatures } from '../../test/projectFixtures'
+import { resolveFeatureInstance } from '../helpers/resolveFeatures'
 
 const ε = 1e-6
 
@@ -35,18 +38,7 @@ function makeMockProject(
     locked?: boolean
   }>,
 ): Project {
-  return {
-    version: '1.0',
-    meta: { name: 'test', unit: 'mm', modified: new Date().toISOString() } as unknown as ProjectMeta,
-    grid: { sizeX: 100, sizeY: 100, originX: 0, originY: 0 } as unknown as GridSettings,
-    stock: { x: 0, y: 0, w: 500, h: 500, thickness: 10 } as unknown as Stock,
-    origin: { x: 0, y: 0 } as unknown as MachineOrigin,
-    backdrop: null,
-    dimensions: {},
-    annotations: [],
-    modelAssets: {},
-    featureDefinitions: {},
-    features: features.map((f) => ({
+  return projectWithFeatures(newProject('trim-feature-test', 'mm'), features.map((f) => ({
       id: f.id,
       name: f.id,
       kind: 'polygon' as const,
@@ -63,18 +55,7 @@ function makeMockProject(
       z_bottom: -5,
       visible: f.visible ?? true,
       locked: f.locked ?? false,
-    }) as unknown as SketchFeature[]),
-    featureFolders: [],
-    featureTree: [
-      ...features.map((f) => ({ type: 'feature' as const, featureId: f.id })),
-    ],
-    global_constraints: [],
-    tools: [],
-    operations: [],
-    tabs: [],
-    clamps: [],
-    ai_history: [],
-  } as unknown as Project
+    })))
 }
 
 function makeProfile(
@@ -111,7 +92,7 @@ function testTrimLineRightOverhang() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   assert(updatedFeature !== undefined, 'subject feature should exist')
 
   const updatedProfile = updatedFeature!.sketch.profile
@@ -158,7 +139,7 @@ function testTrimLineLeftOverhang() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // Start should move to (8,10)
@@ -203,7 +184,7 @@ function testTrimNoOpOnClosedProfile() {
 
   // Profile should be unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   assert(updatedFeature!.sketch.profile.closed === true, 'closed profile should remain closed')
   assert(
     hints.some((h) => h.toLowerCase().includes('closed')),
@@ -238,7 +219,7 @@ function testTrimNoIntersection() {
 
   // Profile should be unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const seg = updatedFeature!.sketch.profile.segments[0]
   assert(Math.abs(seg.to.x - 10) < ε, 'endpoint x should be unchanged')
   assert(
@@ -278,7 +259,7 @@ function testTrimArcEndToLine() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   const updatedSeg = updatedProfile.segments[0]
 
@@ -335,7 +316,7 @@ function testTrimArcStartToLine() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   const updatedSeg = updatedProfile.segments[0]
 
@@ -387,7 +368,7 @@ function testTrimMultiSegmentEnd() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // Last segment endpoint should be at (8,10)
@@ -438,7 +419,7 @@ function testTrimMultiSegmentStart() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // Profile.start should move to (2,0)
@@ -485,7 +466,7 @@ function testTrimConnectedSideEndWalk() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // Tail removed: only s0 remains, shortened to (2,0)
@@ -535,7 +516,7 @@ function testTrimNoOpOnInterior() {
 
   // Profile should be unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   assert(updatedFeature!.sketch.profile.segments.length === 5, 'profile should be unchanged')
   assert(
     hints.some((h) => h.toLowerCase().includes('interior') || h.toLowerCase().includes('break')),
@@ -576,7 +557,7 @@ function testTrimMultiSegmentTail() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // s3 should be gone, s2 trimmed to (7,10)
@@ -635,7 +616,7 @@ function testTrimMultiSegmentTailFromStart() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // s0,s1,s2 dropped; s3 trimmed from start; s4 kept
@@ -687,7 +668,7 @@ function testTrimSelfIntersection() {
   useProjectStore.getState().trimFeatureSegment(subject, cutter)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   // End-end walk: s2 (no self-cross), s1 (endpoint hit → skip), s0 crosses at t=0.5
@@ -741,4 +722,39 @@ console.log(`\n${passed} passed, ${failed} failed`)
 
 if (failed > 0) {
   process.exit(1)
+}
+
+// #994: an opposite-face construction is a read-only reference, never a subject.
+for (const face of ['top', 'bottom'] as const) {
+  const project = withBottomSetup(makeMockProject([
+    { id: 'subject', profile: makeProfile(pt(0, 10), [{ type: 'line', to: pt(10, 10) }]) },
+    { id: 'reference', profile: makeProfile(pt(7, 0), [{ type: 'line', to: pt(7, 20) }]), locked: true },
+  ]))
+  project.features[0].authoringFace = face
+  project.features[1].authoringFace = face === 'top' ? 'bottom' : 'top'
+  project.featureDefinitions[project.features[1].definitionId].operation = 'construction'
+  project.activeSetupId = face === 'top' ? DEFAULT_SETUP_ID : BOTTOM_SETUP_ID
+  const before = structuredClone(project)
+  const referenceSnapshot = JSON.stringify(resolveFeatureInstance(project, 'reference'))
+  useProjectStore.setState({ project, dirty: false, history: { past: [], future: [], transactionStart: null }, pendingSketchEdit: null, sketchEditSession: null })
+  const subject = { featureId: 'subject', segmentIndex: 0, point: pt(10 * 0.8, 10), t: 0.8 }
+  const reference = { featureId: 'reference', segmentIndex: 0, point: pt(7, 10), t: 0.5 }
+  useProjectStore.getState().trimFeatureSegment(subject, reference)
+  const after = useProjectStore.getState()
+  assert(Math.abs(resolveFeatureInstance(after.project, 'subject')!.sketch.profile.segments[0].to.x - 7) < ε, `${face}: opposite-face construction supplies the intersection`)
+  assert(JSON.stringify(resolveFeatureInstance(after.project, 'reference')) === referenceSnapshot, 'locked reference stays byte-for-byte unchanged')
+  assert(after.history.past.length === 1 && after.dirty, 'applying the edit makes one undo step')
+  after.undo()
+  assert(JSON.stringify(useProjectStore.getState().project.features) === JSON.stringify(before.features), 'one undo restores both instance rows')
+  assert(JSON.stringify(useProjectStore.getState().project.featureDefinitions) === JSON.stringify(before.featureDefinitions), 'one undo restores both definitions')
+  useProjectStore.getState().redo()
+  assert(JSON.stringify(resolveFeatureInstance(useProjectStore.getState().project, 'reference')) === referenceSnapshot, 'redo leaves the reference unchanged')
+  // A stale direct-id subject call bypasses the picker but still must refuse.
+  const foreign = structuredClone(before)
+  foreign.features[0].authoringFace = face === 'top' ? 'bottom' : 'top'
+  useProjectStore.setState({ project: foreign, dirty: false, history: { past: [], future: [], transactionStart: null } })
+  const staleSnapshot = JSON.stringify(foreign)
+  useProjectStore.getState().trimFeatureSegment(subject, reference)
+  assert(JSON.stringify(useProjectStore.getState().project) === staleSnapshot, 'a stale foreign subject cannot write geometry')
+  assert(useProjectStore.getState().history.past.length === 0 && !useProjectStore.getState().dirty, 'a stale foreign subject cannot write history or dirty state')
 }

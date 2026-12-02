@@ -18,8 +18,9 @@ import type { SketchControlRef } from '../../store/types'
 import type { Point, SketchProfile } from '../../types/project'
 import { formatLength } from '../../utils/units'
 import { arcControlPoint, anchorPointForIndex } from './profilePrimitives'
-import { worldToCanvas } from './viewTransform'
+import { viewIsMirrored, worldAngleToCanvas, worldToCanvas } from './viewTransform'
 import type { ViewTransform } from './viewTransform'
+import { canvasColors, canvasRgba } from './canvasPalette'
 
 function lineLength(start: Point, end: Point): number {
   return Math.hypot(end.x - start.x, end.y - start.y)
@@ -46,14 +47,14 @@ export function drawMeasurementLabel(
   const metrics = ctx.measureText(text)
   const width = metrics.width + 12
   const height = 18
-  ctx.fillStyle = 'rgba(15, 21, 29, 0.92)'
-  ctx.strokeStyle = 'rgba(239, 188, 122, 0.42)'
+  ctx.fillStyle = canvasColors().measurementBackdrop
+  ctx.strokeStyle = canvasRgba('draft', 0.42)
   ctx.lineWidth = 1
   ctx.beginPath()
   ctx.roundRect(-width / 2, -height / 2, width, height, 5)
   ctx.fill()
   ctx.stroke()
-  ctx.fillStyle = 'rgba(245, 216, 183, 0.96)'
+  ctx.fillStyle = canvasColors().measurementText
   ctx.fillText(text, 0, 0)
   ctx.restore()
 }
@@ -185,7 +186,7 @@ export function drawAngleMeasurement(
   }
 
   const originCanvas = worldToCanvas(origin, vt)
-  const angleMid = startAngle + ((delta * Math.PI) / 180) / 2
+  const angleMid = worldAngleToCanvas(startAngle + ((delta * Math.PI) / 180) / 2, vt)
   const radius =
     Math.min(
       Math.max(
@@ -195,9 +196,12 @@ export function drawAngleMeasurement(
       56,
     )
 
+  // The label reads the turn as it is seen: a mirrored view (a Bottom setup)
+  // reverses it, the same way the typed rotate field does (issue #945).
+  const shown = viewIsMirrored(vt) ? -delta : delta
   drawMeasurementLabel(
     ctx,
-    `${delta >= 0 ? '+' : ''}${delta.toFixed(1).replace(/\.0$/, '')}°`,
+    `${shown >= 0 ? '+' : ''}${shown.toFixed(1).replace(/\.0$/, '')}°`,
     originCanvas.cx + Math.cos(angleMid) * radius,
     originCanvas.cy + Math.sin(angleMid) * radius,
   )

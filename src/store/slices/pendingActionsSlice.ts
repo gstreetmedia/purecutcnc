@@ -15,11 +15,21 @@
  */
 
 import type { StateCreator } from 'zustand'
-import type { Clamp, Project, SketchFeature, Tab } from '../../types/project'
+import type { Clamp, Project, Tab } from '../../types/project'
 import { largestConnectedOverlapGroup } from '../helpers/clipping'
 import { selectedClosedFeaturesFromIds } from '../helpers/derivedFeatures'
 import { nextPlacementSession } from '../helpers/ids'
+import { selectionQualifiesAsCutCutter, selectionQualifiesForImmediateJoin } from '../helpers/shapeActionEligibility'
 import type { ProjectStore } from '../types'
+import { resolveFeatureInstance, resolveFeatureInstances, type ResolvedSketchFeature } from '../helpers/resolveFeatures'
+import { isCannedFeature } from '../../cannedShapes'
+import { cannedShapeTransformRefusal } from '../helpers/cannedShapeActions'
+import { getStockBounds } from '../../types/project'
+import { cloneProject } from '../helpers/normalize'
+import {
+  centerModelInstancesZ, footprintCenter, modelMoveDelta, modelPlacementBounds, modelPlacementFeatures,
+  modelPlacementOverhang, placeModelInstances,
+} from '../helpers/modelPlacement'
 
 export type PendingActionsSlice = Pick<
   ProjectStore,
@@ -28,6 +38,8 @@ export type PendingActionsSlice = Pick<
   | 'pendingOffset'
   | 'pendingShapeAction'
   | 'startMoveFeature'
+  | 'startModelPlacement'
+  | 'applyModelLayFlat'
   | 'startCopyFeature'
   | 'startResizeFeature'
   | 'startRotateFeature'
@@ -55,8 +67,8 @@ export type PendingActionsSlice = Pick<
   | 'setPendingTransformReferenceEnd'
 >
 
-function featureById(project: Project, id: string): SketchFeature | null {
-  return project.features.find((feature) => feature.id === id) ?? null
+function featureById(project: Project, id: string): ResolvedSketchFeature | null {
+  return resolveFeatureInstance(project, id)
 }
 
 function clampById(project: Project, id: string): Clamp | null {
@@ -69,12 +81,92 @@ function tabById(project: Project, id: string): Tab | null {
 
 export function createPendingActionsSlice(
   set: Parameters<StateCreator<ProjectStore>>[0],
+  get: Parameters<StateCreator<ProjectStore>>[1],
 ): PendingActionsSlice {
   return {
     pendingMove: null,
     pendingTransform: null,
     pendingOffset: null,
     pendingShapeAction: null,
+
+    applyModelLayFlat: (source, draft, confirmIndependence) => {
+      const state = get()
+      if (state.project !== source || (draft.needsIndependentCopies && !confirmIndependence)) return false
+      if (draft.project === source) return true
+      set({
+        project: { ...draft.project, meta: { ...source.meta, modified: new Date().toISOString() } },
+        history: {
+          past: [...state.history.past, cloneProject(source)].slice(-100),
+          future: [],
+          transactionStart: null,
+        },
+      })
+      return true
+    },
+
+    startModelPlacement: (ids, action) => {
+      const featureIds = [...new Set(ids)]
+      const state = get()
+      const features = modelPlacementFeatures(state.project, featureIds)
+      if (!features || features.some((feature) => feature.locked)) return 'unavailable'
+      if (action === 'centerZ') {
+        const centered = centerModelInstancesZ(state.project, features)
+        if (!centered) return 'unavailable'
+        if (centered.project !== state.project) {
+          set({
+            project: centered.project,
+            history: {
+              past: [...state.history.past, cloneProject(state.project)].slice(-100),
+              future: [],
+              transactionStart: null,
+            },
+          })
+        }
+        return centered.overhang ? 'overhangZ' : 'fits'
+      }
+      const bounds = modelPlacementBounds(state.project, features)
+      if (!bounds) return 'unavailable'
+
+      if (action === 'center') {
+        const delta = modelMoveDelta(footprintCenter(bounds), footprintCenter(getStockBounds(state.project.stock)))
+        // Loaded mesh coordinates use Float32. A sub-ULP center correction would
+        // write a new pose without moving the rendered or machined footprint.
+        const tolerance = 1e-7 * Math.max(1, ...Object.values(bounds).map(Math.abs))
+        const project = Math.hypot(delta.e, delta.f) > tolerance
+          ? placeModelInstances(state.project, featureIds, delta)
+          : state.project
+        if (project !== state.project) {
+          set({
+            project,
+            history: {
+              past: [...state.history.past, cloneProject(state.project)].slice(-100),
+              future: [],
+              transactionStart: null,
+            },
+          })
+        }
+        return modelPlacementOverhang(state.project, features, delta) ? 'overhang' : 'fits'
+      }
+
+      const session = nextPlacementSession()
+      set({
+        pendingAdd: null,
+        sketchEditSession: null,
+        pendingOffset: null,
+        pendingShapeAction: null,
+        pendingMove: action === 'position' ? {
+          mode: 'move', entityType: 'feature', entityIds: featureIds,
+          fromPoint: footprintCenter(bounds), toPoint: null, session,
+          modelPlacementBounds: bounds,
+        } : null,
+        pendingTransform: action === 'align' ? {
+          mode: 'rotate', entityType: 'feature', entityIds: featureIds,
+          referenceStart: null, referenceEnd: null, keepOriginals: false, session,
+          modelAlignment: true,
+        } : null,
+      })
+      return 'fits'
+    },
 
     startMoveFeature: (featureId) =>
       set((s) => {
@@ -83,7 +175,7 @@ export function createPendingActionsSlice(
           : [featureId]
         const features = featureIds
           .map((id) => featureById(s.project, id))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (features.length !== featureIds.length || features.some((feature) => feature.locked)) {
           return {}
         }
@@ -114,7 +206,7 @@ export function createPendingActionsSlice(
           : [featureId]
         const features = featureIds
           .map((id) => featureById(s.project, id))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (features.length !== featureIds.length) {
           return {}
         }
@@ -145,8 +237,15 @@ export function createPendingActionsSlice(
           : [featureId]
         const features = featureIds
           .map((id) => featureById(s.project, id))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (features.length !== featureIds.length || features.some((feature) => feature.locked)) {
+          return {}
+        }
+        // A rotary canned shape's size and orientation live in its parameters,
+        // not in a 2D transform, so the action is refused here as well as in
+        // the menu and the toolbar: no entry point can start a transform the
+        // menu would not offer (issue #1112 rt7-f).
+        if (cannedShapeTransformRefusal(features, 'resize')) {
           return {}
         }
 
@@ -176,8 +275,15 @@ export function createPendingActionsSlice(
           : [featureId]
         const features = featureIds
           .map((id) => featureById(s.project, id))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (features.length !== featureIds.length || features.some((feature) => feature.locked)) {
+          return {}
+        }
+        // A rotary canned shape's size and orientation live in its parameters,
+        // not in a 2D transform, so the action is refused here as well as in
+        // the menu and the toolbar: no entry point can start a transform the
+        // menu would not offer (issue #1112 rt7-f).
+        if (cannedShapeTransformRefusal(features, 'rotate')) {
           return {}
         }
 
@@ -207,8 +313,15 @@ export function createPendingActionsSlice(
           : [featureId]
         const features = featureIds
           .map((id) => featureById(s.project, id))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (features.length !== featureIds.length || features.some((feature) => feature.locked)) {
+          return {}
+        }
+        // A rotary canned shape's size and orientation live in its parameters,
+        // not in a 2D transform, so the action is refused here as well as in
+        // the menu and the toolbar: no entry point can start a transform the
+        // menu would not offer (issue #1112 rt7-f).
+        if (cannedShapeTransformRefusal(features, 'mirror')) {
           return {}
         }
 
@@ -306,7 +419,28 @@ export function createPendingActionsSlice(
         }
       }),
 
-    startJoinSelectedFeatures: () =>
+    // Issue #522: a selection that already qualifies has answered the panel's
+    // only question, so join it outright. The panel still opens for everything
+    // else — including a selection that only *partially* qualifies, where the
+    // grouping below would quietly drop the members that don't fit.
+    startJoinSelectedFeatures: () => {
+      const state = get()
+      // A union would freeze generated outlines and lose the parameters. The
+      // panel would only be a dead end, so refuse the whole interactive start
+      // here, exactly as `mergeSelectedFeatures` refuses the write (#1112 A2).
+      if (resolveFeatureInstances(state.project, state.selection.selectedFeatureIds).some(isCannedFeature)) {
+        return
+      }
+      if (selectionQualifiesForImmediateJoin(state.project, state.selection.selectedFeatureIds)) {
+        set({ pendingAdd: null, sketchEditSession: null })
+        // mergeSelectedFeatures returns [] *before* it touches state when the
+        // union can't be rebuilt into a profile, so falling through to the
+        // panel leaves the user with a live workflow rather than a dead click.
+        if (get().mergeSelectedFeatures(false).length > 0) {
+          return
+        }
+      }
+
       set((s) => {
         const allClosed = selectedClosedFeaturesFromIds(s.project, s.selection.selectedFeatureIds)
         const connectedGroup = largestConnectedOverlapGroup(allClosed)
@@ -329,19 +463,30 @@ export function createPendingActionsSlice(
             activeControl: null,
           },
         }
-      }),
+      })
+    },
 
+    // Issue #522: one selected feature is an unambiguous cutter, so open on
+    // target selection rather than re-asking for the cutter. The cut itself is
+    // never skipped — targets can't be inferred from the cutter's selection.
     startCutSelectedFeatures: () =>
       set((s) => {
+        // A cut would freeze the cutter's generated outlines into a plain
+        // result. Refuse the interactive start, like `cutSelectedFeatures`
+        // refuses the direct write (#1112 A2).
+        if (resolveFeatureInstances(s.project, s.selection.selectedFeatureIds).some(isCannedFeature)) {
+          return {}
+        }
         const cutterIds = s.selection.selectedFeatureIds
           .filter((id) => s.project.features.some((f) => f.id === id))
+        const phase = selectionQualifiesAsCutCutter(s.project, cutterIds) ? 'targets' : 'cutters'
 
         return {
           pendingAdd: null,
           pendingMove: null,
           pendingTransform: null,
           pendingOffset: null,
-          pendingShapeAction: { kind: 'cut', cutterIds, targetIds: [], phase: 'cutters', keepOriginals: false, session: nextPlacementSession() },
+          pendingShapeAction: { kind: 'cut', cutterIds, targetIds: [], phase, keepOriginals: false, session: nextPlacementSession() },
           sketchEditSession: null,
           selection: {
             ...s.selection,
@@ -359,7 +504,11 @@ export function createPendingActionsSlice(
       set((s) => {
         const featureIds = s.selection.selectedFeatureIds
         const features = selectedClosedFeaturesFromIds(s.project, featureIds)
-        if (features.length === 0 || features.some((feature) => feature.locked || feature.kind === 'text')) {
+        // An offset would freeze generated outlines into a plain shape. The
+        // direct action refuses the same selection (#1112 A2).
+        if (features.length === 0 || features.some((feature) => (
+          feature.locked || feature.kind === 'text' || isCannedFeature(feature)
+        ))) {
           return {}
         }
 
@@ -398,6 +547,8 @@ export function createPendingActionsSlice(
             ...s.selection,
             selectedFeatureId: null,
             selectedFeatureIds: [],
+            selectedTabIds: [],
+            selectedClampIds: [clampId],
             selectedNode: { type: 'clamp', clampId },
             mode: 'feature',
             hoveredFeatureId: null,
@@ -422,6 +573,8 @@ export function createPendingActionsSlice(
             ...s.selection,
             selectedFeatureId: null,
             selectedFeatureIds: [],
+            selectedTabIds: [],
+            selectedClampIds: [clampId],
             selectedNode: { type: 'clamp', clampId },
             mode: 'feature',
             hoveredFeatureId: null,
@@ -446,6 +599,8 @@ export function createPendingActionsSlice(
             ...s.selection,
             selectedFeatureId: null,
             selectedFeatureIds: [],
+            selectedTabIds: [tabId],
+            selectedClampIds: [],
             selectedNode: { type: 'tab', tabId },
             mode: 'feature',
             hoveredFeatureId: null,
@@ -470,6 +625,8 @@ export function createPendingActionsSlice(
             ...s.selection,
             selectedFeatureId: null,
             selectedFeatureIds: [],
+            selectedTabIds: [tabId],
+            selectedClampIds: [],
             selectedNode: { type: 'tab', tabId },
             mode: 'feature',
             hoveredFeatureId: null,

@@ -24,13 +24,15 @@
 
 import {
   getProfileBounds,
+  IDENTITY_MATRIX,
   newProject,
   rectProfile,
   type FeatureDefinition,
+  type FeatureInstance,
   type Project,
-  type SketchFeature,
 } from '../types/project'
 import { useProjectStore } from './projectStore'
+import { resolveFeatureInstance } from './helpers/resolveFeatures'
 import type { ProjectStore } from './types'
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -58,14 +60,14 @@ function test(name: string, fn: () => void): void {
 function resetStore(): void {
   useProjectStore.setState({
     project: newProject(),
-    selection: { selectedFeatureIds: [] },
+    selection: { selectedFeatureIds: [], selectedTabIds: [], selectedClampIds: [] },
     pendingShapeAction: null,
     history: { past: [], future: [], transactionStart: null },
   } as unknown as Partial<ProjectStore>)
 }
 
-/** Add a rect feature with a definition to the project via direct state mutation. */
-function addRectFeature(id: string, name: string, x: number, y: number, w: number, h: number): SketchFeature {
+/** Add a strict instance and its canonical definition via direct state mutation. */
+function addRectFeature(id: string, name: string, x: number, y: number, w: number, h: number): void {
   const profile = rectProfile(x, y, w, h)
   const definition: FeatureDefinition = {
     id: `def-${id}`,
@@ -76,25 +78,19 @@ function addRectFeature(id: string, name: string, x: number, y: number, w: numbe
     stl: null,
     operation: 'add',
   }
-  const feature = {
+  const feature: FeatureInstance = {
     id,
     name,
-    kind: 'rect' as const,
+    definitionId: `def-${id}`,
+    transform: { ...IDENTITY_MATRIX },
+    constraints: [],
     folderId: null,
-    sketch: {
-      profile,
-      origin: { x: 0, y: 0 },
-      orientationAngle: 0,
-      dimensions: [],
-      constraints: [],
-    },
-    operation: 'add' as const,
     z_top: 5,
     z_bottom: 0,
+    authoringFace: 'top',
     visible: true,
     locked: false,
-    definitionId: `def-${id}`,
-  } as SketchFeature
+  }
 
   const state = useProjectStore.getState()
   useProjectStore.setState({
@@ -107,8 +103,6 @@ function addRectFeature(id: string, name: string, x: number, y: number, w: numbe
       },
     },
   } as unknown as Partial<ProjectStore>)
-
-  return feature
 }
 
 /** Set the selected feature IDs in the store. */
@@ -138,11 +132,16 @@ function joinEntityIds(): string[] {
 
 console.log('\nJoin — closed features sharing a line segment (issue #271)')
 
+// Since issue #522 a selection of only these two would join outright, so the
+// grouping and panel-confirmation tests below carry a disconnected `far` rect
+// to keep the panel in play. `far` never joins the group, so every assertion
+// about the a+b union is unchanged.
 test('startJoinSelectedFeatures groups edge-adjacent rects', () => {
   resetStore()
   addRectFeature('a', 'Left', 0, 0, 10, 10)
   addRectFeature('b', 'Right', 10, 0, 10, 10)
-  selectFeatures(['a', 'b'])
+  addRectFeature('far', 'Far', 100, 100, 10, 10)
+  selectFeatures(['a', 'b', 'far'])
 
   useProjectStore.getState().startJoinSelectedFeatures()
 
@@ -154,7 +153,8 @@ test('completePendingShapeAction merges edge-adjacent rects into one feature', (
   resetStore()
   addRectFeature('a', 'Left', 0, 0, 10, 10)
   addRectFeature('b', 'Right', 10, 0, 10, 10)
-  selectFeatures(['a', 'b'])
+  addRectFeature('far', 'Far', 100, 100, 10, 10)
+  selectFeatures(['a', 'b', 'far'])
 
   useProjectStore.getState().startJoinSelectedFeatures()
   const createdIds = useProjectStore.getState().completePendingShapeAction()
@@ -163,10 +163,34 @@ test('completePendingShapeAction merges edge-adjacent rects into one feature', (
   const project = getProject()
   assert(!project.features.find((feature) => feature.id === 'a'), 'original a must be consumed')
   assert(!project.features.find((feature) => feature.id === 'b'), 'original b must be consumed')
+  assert(project.features.find((feature) => feature.id === 'far'), 'a feature outside the group must be untouched')
 
-  const merged = project.features.find((feature) => feature.id === createdIds[0])
+  const merged = resolveFeatureInstance(project, createdIds[0])
   assert(merged, 'merged feature must exist in the project')
   assert(merged.sketch.profile.closed, 'merged profile must be closed')
+  const bounds = getProfileBounds(merged.sketch.profile)
+  assert(
+    bounds.minX === 0 && bounds.minY === 0 && bounds.maxX === 20 && bounds.maxY === 10,
+    `merged outline must span the combined rect, got ${JSON.stringify(bounds)}`,
+  )
+})
+
+// The same #271 geometry on the path that is now the default: shared-edge
+// adjacency counts as connected, so the pair qualifies and joins with no panel.
+test('edge-adjacent rects join outright when both are selected', () => {
+  resetStore()
+  addRectFeature('a', 'Left', 0, 0, 10, 10)
+  addRectFeature('b', 'Right', 10, 0, 10, 10)
+  selectFeatures(['a', 'b'])
+
+  useProjectStore.getState().startJoinSelectedFeatures()
+
+  assert(useProjectStore.getState().pendingShapeAction === null, 'no join panel may be left pending')
+  const project = getProject()
+  assert(project.features.length === 1, `originals must be replaced by one feature, got ${project.features.length}`)
+
+  const merged = resolveFeatureInstance(project, project.features[0].id)
+  assert(merged, 'merged feature must exist in the project')
   const bounds = getProfileBounds(merged.sketch.profile)
   assert(
     bounds.minX === 0 && bounds.minY === 0 && bounds.maxX === 20 && bounds.maxY === 10,

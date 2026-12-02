@@ -15,9 +15,25 @@
  */
 
 import type { ToolpathResult } from '../../engine/toolpaths/types'
-import type { ToolpathVisibility } from '../toolpathVisibility'
-import { getFeatureGeometryBounds, getFeatureGeometryProfiles } from '../../text'
+import { toolpathHasEngagementTelemetry, type ToolpathVisibility } from '../toolpathVisibility'
 import {
+  buildToolpathOverlayLayers,
+} from '../viewport3d/toolpathOverlay'
+import { toolpathArrowPlacements } from './toolpathArrows'
+import { toolpathCollisionAlpha, toolpathLayerStyles, toolpathStrokeAlpha, toolpathStrokeWidth } from './toolpathStyles'
+import {
+  canvasDisplayViewport,
+  expandDisplayViewport,
+  toolpathDisplayGeometry,
+  visibleDisplaySegments,
+  visiblePackedSegmentOffsets,
+  type DisplaySegment,
+} from './toolpathDisplay'
+import { getFeatureGeometryBounds } from '../../text'
+import { featureDisplayProfiles } from './aroundFeatureDisplay'
+import type { AroundWrapWindow } from './aroundDisplayWrap'
+import {
+  circleProfile,
   getProfileBounds,
   splineProfile,
   slotProfile,
@@ -32,9 +48,72 @@ import {
 } from './measurements'
 import { appendSplineDraftSegment } from './draftGeometry'
 import { pointsEqual } from './hitTest'
-import { traceProfilePath } from './profilePrimitives'
-import { worldToCanvas } from './viewTransform'
+import { appendProfilePath, traceProfilePath } from './profilePrimitives'
+import { worldArcToCanvas, worldToCanvas } from './viewTransform'
 import type { ViewTransform } from './viewTransform'
+import { flippedZRange } from '../../store/helpers/activeFace'
+import { canvasColors, canvasRgba, parseRgb } from './canvasPalette'
+import { canvasFeedColour, feedColourStep } from '../../theme/palette'
+import { zMatchesToolpathLevel } from '../toolpathLevels'
+
+export function featureUsesSketchFill(operation: SketchFeature['operation']): boolean {
+  return operation !== 'line' && operation !== 'construction'
+}
+
+export function drawLineFeatureBatch(
+  ctx: CanvasRenderingContext2D,
+  features: SketchFeature[],
+  vt: ViewTransform,
+  sheet?: AroundWrapWindow | null,
+): void {
+  if (features.length === 0) return
+  const batchSize = 128
+  ctx.strokeStyle = canvasColors().featureCutStroke
+  ctx.lineWidth = 1.8
+  ctx.setLineDash([])
+  for (let start = 0; start < features.length; start += batchSize) {
+    ctx.beginPath()
+    const end = Math.min(start + batchSize, features.length)
+    for (let index = start; index < end; index += 1) {
+      for (const profile of featureDisplayProfiles(features[index], sheet)) {
+        appendProfilePath(ctx, profile, vt)
+      }
+    }
+    ctx.stroke()
+  }
+}
+
+export function drawFeatureInfo(
+  ctx: CanvasRenderingContext2D,
+  feature: SketchFeature,
+  vt: ViewTransform,
+  units: 'mm' | 'inch',
+  stockThickness?: number,
+): void {
+  const stockTop = typeof feature.z_top === 'number' ? feature.z_top : 5
+  const stockBottom = typeof feature.z_bottom === 'number' ? feature.z_bottom : 0
+  // A Bottom feature is labelled the way its Z range is edited: as the stock
+  // sits flipped, so it reads like the same feature on Top (issue #945).
+  const flipped = feature.authoringFace === 'bottom' && stockThickness !== undefined
+    ? flippedZRange({ z_top: stockTop, z_bottom: stockBottom }, { thickness: stockThickness })
+    : null
+  const zTop = flipped ? flipped.top : stockTop
+  const zBottom = flipped ? flipped.bottom : stockBottom
+  const bounds = getFeatureGeometryBounds(feature)
+  const center = worldToCanvas(
+    { x: bounds.minX + (bounds.maxX - bounds.minX) / 2, y: bounds.minY + (bounds.maxY - bounds.minY) / 2 },
+    vt,
+  )
+
+  ctx.fillStyle = canvasColors().featureInfoText
+  ctx.font = '11px "IBM Plex Mono", "SFMono-Regular", Consolas, monospace'
+  ctx.textAlign = 'center'
+  ctx.fillText(feature.name, center.cx, center.cy - 5)
+  if (feature.operation !== 'construction') {
+    ctx.fillStyle = canvasColors().featureInfoSubText
+    ctx.fillText(`z ${formatLength(zTop, units)} → ${formatLength(zBottom, units)}`, center.cx, center.cy + 10)
+  }
+}
 
 export function translateProfile(profile: SketchProfile, dx: number, dy: number): SketchProfile {
   return {
@@ -76,6 +155,8 @@ export function drawFeature(
   hovered: boolean,
   editing: boolean,
   groupSelected: boolean,
+  stockThickness?: number,
+  sheet?: AroundWrapWindow | null,
 ): void {
   const zTop = typeof feature.z_top === 'number' ? feature.z_top : 5
   const zBottom = typeof feature.z_bottom === 'number' ? feature.z_bottom : 0
@@ -83,62 +164,66 @@ export function drawFeature(
   // Construction geometry reads as reference marks: muted grey-blue, dashed,
   // thinner, never filled — visibly "not material" next to regular features.
   const construction = feature.operation === 'construction'
+  const p = canvasColors()
 
-  let fill = 'rgba(78, 126, 170, 0.42)'
-  let stroke = '#4e8dc1'
+  let fill = p.featureCutFill
+  let stroke = p.featureCutStroke
   let lineDash: number[] = []
 
   if (feature.operation === 'add') {
-    fill = 'rgba(92, 165, 115, 0.43)'
-    stroke = '#63b176'
+    fill = p.featureAddFill
+    stroke = p.featureAddStroke
   }
 
   if (feature.operation === 'model') {
-    fill = 'rgba(188, 200, 212, 0.35)'
-    stroke = '#bcc8d4'
+    fill = p.featureModelFill
+    stroke = p.featureModelStroke
   }
 
   if (feature.operation === 'region') {
     const excludeRegion = feature.regionMaskMode === 'exclude'
-    fill = excludeRegion ? 'rgba(153, 102, 204, 0.10)' : 'rgba(153, 102, 204, 0.30)'
-    stroke = excludeRegion ? '#b58adf' : '#9966cc'
+    fill = excludeRegion ? canvasRgba('featureRegionStroke', 0.10) : p.featureRegionFill
+    stroke = excludeRegion ? p.featureRegionExcludeStroke : p.featureRegionStroke
     lineDash = excludeRegion ? [7, 5] : []
   }
 
   if (construction) {
-    stroke = '#8a9aab'
+    stroke = p.featureConstructionStroke
   }
 
   if (groupSelected) {
-    fill = 'rgba(94, 196, 196, 0.30)'
-    stroke = '#5ec4c4'
+    fill = p.featureGroupFill
+    stroke = p.featureGroupStroke
   }
 
   if (hovered) {
-    fill = 'rgba(203, 148, 86, 0.35)'
-    stroke = '#d2a064'
+    fill = hexToRgba(p.draft, 0.35)
+    stroke = p.draft
   }
 
   if (selected) {
-    fill = 'rgba(234, 170, 97, 0.45)'
-    stroke = '#efbc7a'
+    fill = hexToRgba(p.active, 0.45)
+    stroke = p.active
   }
 
   if (editing) {
-    fill = 'rgba(247, 201, 132, 0.30)'
-    stroke = '#f7cd87'
+    fill = hexToRgba(p.activeStrong, 0.30)
+    stroke = p.activeStrong
   }
 
   if (feature.operation === 'subtract' && !selected && !hovered && !editing) {
-    const g = Math.round(126 - 45 * depthWeight)
-    const b = Math.round(170 + 35 * depthWeight)
-    fill = `rgba(78, ${g}, ${b}, 0.44)`
+    // Base RGB mirrors featureCutFill (78, 126, 170); vary G/B by depth.
+    // Deepen the cut fill with depth, shifted from the themed base colour.
+    const base = parseRgb(p.featureCutFill)
+    const g = Math.round(base.g - 45 * depthWeight)
+    const b = Math.round(base.b + 35 * depthWeight)
+    fill = `rgba(${base.r}, ${g}, ${b}, 0.44)`
   }
 
-  const profiles = getFeatureGeometryProfiles(feature)
+  const profiles = featureDisplayProfiles(feature, sheet)
   for (const profile of profiles) {
     traceProfilePath(ctx, profile, vt)
-    if (profile.closed && !construction) {
+    if (profile.closed && featureUsesSketchFill(feature.operation)) {
       ctx.fillStyle = fill
       ctx.fill()
     }
@@ -153,20 +238,7 @@ export function drawFeature(
   }
 
   if (showInfo) {
-    const bounds = getFeatureGeometryBounds(feature)
-    const center = worldToCanvas(
-      { x: bounds.minX + (bounds.maxX - bounds.minX) / 2, y: bounds.minY + (bounds.maxY - bounds.minY) / 2 },
-      vt,
-    )
-
-    ctx.fillStyle = 'rgba(228, 236, 244, 0.9)'
-    ctx.font = '11px "IBM Plex Mono", "SFMono-Regular", Consolas, monospace'
-    ctx.textAlign = 'center'
-    ctx.fillText(feature.name, center.cx, center.cy - 5)
-    if (!construction) {
-      ctx.fillStyle = 'rgba(171, 194, 213, 0.9)'
-      ctx.fillText(`z ${formatLength(zTop, units)} → ${formatLength(zBottom, units)}`, center.cx, center.cy + 10)
-    }
+    drawFeatureInfo(ctx, feature, vt, units, stockThickness)
   }
 }
 
@@ -178,11 +250,11 @@ export function drawPreviewProfile(
 ): void {
   traceProfilePath(ctx, profile, vt)
   if (profile.closed) {
-    ctx.fillStyle = 'rgba(236, 184, 122, 0.18)'
+    ctx.fillStyle = hexToRgba(canvasColors().draft, 0.18)
     ctx.fill()
   }
   ctx.setLineDash([8, 5])
-  ctx.strokeStyle = '#efbc7a'
+  ctx.strokeStyle = canvasColors().draft
   ctx.lineWidth = 2
   ctx.stroke()
   ctx.setLineDash([])
@@ -196,7 +268,7 @@ export function drawPreviewProfile(
     vt,
   )
 
-  ctx.fillStyle = 'rgba(245, 216, 183, 0.95)'
+  ctx.fillStyle = hexToRgba(canvasColors().draftStrong, 0.95)
   ctx.font = '11px "IBM Plex Mono", "SFMono-Regular", Consolas, monospace'
   ctx.textAlign = 'center'
   if (label) {
@@ -211,9 +283,10 @@ export function drawPendingPoint(
   highlighted = false,
 ): void {
   const { cx, cy } = worldToCanvas(point, vt)
-  const strokeColor = highlighted ? '#8fd6ff' : '#efbc7a'
-  const fillColor = highlighted ? 'rgba(143, 214, 255, 0.28)' : 'rgba(239, 188, 122, 0.25)'
-  const crossColor = highlighted ? 'rgba(170, 233, 255, 0.95)' : 'rgba(239, 188, 122, 0.9)'
+  const p = canvasColors()
+  const strokeColor = highlighted ? p.activeStrong : p.draft
+  const fillColor = highlighted ? canvasRgba('activeStrong', 0.28) : hexToRgba(p.draft, 0.25)
+  const crossColor = highlighted ? canvasRgba('draftStrong', 0.95) : hexToRgba(p.draft, 0.9)
 
   ctx.beginPath()
   ctx.arc(cx, cy, 6, 0, Math.PI * 2)
@@ -238,7 +311,7 @@ export function drawMoveGuide(
   fromPoint: Point,
   toPoint: Point,
   vt: ViewTransform,
-  color = 'rgba(239, 188, 122, 0.75)',
+  color = hexToRgba(canvasColors().draft, 0.75),
 ): void {
   const start = worldToCanvas(fromPoint, vt)
   const end = worldToCanvas(toPoint, vt)
@@ -302,10 +375,10 @@ export function traceDraftSegments(
     const radius = Math.hypot(current.x - segment.center.x, current.y - segment.center.y) * vt.scale
     const startAngle = Math.atan2(current.y - segment.center.y, current.x - segment.center.x)
     if (segment.type === 'circle') {
-      ctx.arc(center.cx, center.cy, radius, startAngle, startAngle + Math.PI * 2, segment.clockwise)
+      ctx.arc(center.cx, center.cy, radius, ...worldArcToCanvas(startAngle, startAngle + Math.PI * 2, segment.clockwise, vt))
     } else {
       const endAngle = Math.atan2(segment.to.y - segment.center.y, segment.to.x - segment.center.x)
-      ctx.arc(center.cx, center.cy, radius, startAngle, endAngle, segment.clockwise)
+      ctx.arc(center.cx, center.cy, radius, ...worldArcToCanvas(startAngle, endAngle, segment.clockwise, vt))
     }
     current = segment.to
   }
@@ -321,7 +394,7 @@ export function drawPendingPathLoop(
   label: string,
   units: 'mm' | 'inch',
   previewHighlighted = false,
-  strokeColor = '#efbc7a',
+  strokeColor = canvasColors().draft,
 ): void {
   if (points.length === 0) return
 
@@ -371,9 +444,9 @@ export function drawPendingPathLoop(
     const isCloseTarget = isStart && points.length >= 3 && closePreview
     ctx.beginPath()
     ctx.arc(vertex.cx, vertex.cy, isCloseTarget ? 7 : 5, 0, Math.PI * 2)
-    ctx.fillStyle = isStart ? 'rgba(239, 188, 122, 0.32)' : 'rgba(210, 221, 230, 0.22)'
+    ctx.fillStyle = isStart ? hexToRgba(canvasColors().draft, 0.32) : canvasColors().vertexFill
     ctx.fill()
-    ctx.strokeStyle = isCloseTarget ? '#ffd095' : isStart ? '#efbc7a' : '#d2dde6'
+    ctx.strokeStyle = isCloseTarget ? canvasColors().draftStrong : isStart ? canvasColors().draft : canvasColors().vertexStroke
     ctx.lineWidth = 2
     ctx.stroke()
   }
@@ -387,7 +460,7 @@ export function drawPendingSplineLoop(
   closePreview: boolean,
   units: 'mm' | 'inch',
   previewHighlighted = false,
-  strokeColor = '#efbc7a',
+  strokeColor = canvasColors().draft,
 ): void {
   if (points.length === 0) return
 
@@ -426,26 +499,26 @@ export function drawPendingSplineLoop(
     const isCloseTarget = isStart && points.length >= 3 && closePreview
     ctx.beginPath()
     ctx.arc(vertex.cx, vertex.cy, isCloseTarget ? 7 : 5, 0, Math.PI * 2)
-    ctx.fillStyle = isStart ? 'rgba(239, 188, 122, 0.32)' : 'rgba(210, 221, 230, 0.22)'
+    ctx.fillStyle = isStart ? hexToRgba(canvasColors().draft, 0.32) : canvasColors().vertexFill
     ctx.fill()
-    ctx.strokeStyle = isCloseTarget ? '#ffd095' : isStart ? '#efbc7a' : '#d2dde6'
+    ctx.strokeStyle = isCloseTarget ? canvasColors().draftStrong : isStart ? canvasColors().draft : canvasColors().vertexStroke
     ctx.lineWidth = 2
     ctx.stroke()
   }
 }
 
-/** Map a DIAG source tag to a fill colour. */
+/** Map a DIAG source tag to a fill colour. Allowlisted diagnostics — not themeable. */
 function sourceMarkerColor(source: string): string {
-  if (source.includes('tryDirectLink'))   return '#ff6b35'   // orange
-  if (source.includes('bridgeSplitArms'))  return '#ff6b6b'  // red
-  if (source.includes('siblingBridge'))   return '#ffd93d'   // yellow
-  if (source.includes('sameChildBridge')) return '#00f2ff'   // cyan
-  if (source.includes('bootstrap'))       return '#6bcb77'   // green
-  if (source.includes('stepArms'))        return '#4d96ff'   // blue
-  if (source.includes('intCornerBridge')) return '#ff8fab'   // pink
-  if (source.includes('contour'))         return '#c084fc'   // purple
-  if (source.includes('microContour'))    return '#a8a8a8'   // gray
-  return '#ffffff'  // white (fallback)
+  if (source.includes('tryDirectLink'))   return '#ff6b35'   // theme-exempt: debug legend
+  if (source.includes('bridgeSplitArms'))  return '#ff6b6b'  // theme-exempt: debug legend
+  if (source.includes('siblingBridge'))   return '#ffd93d'   // theme-exempt: debug legend
+  if (source.includes('sameChildBridge')) return '#00f2ff'   // theme-exempt: debug legend
+  if (source.includes('bootstrap'))       return '#6bcb77'   // theme-exempt: debug legend
+  if (source.includes('stepArms'))        return '#4d96ff'   // theme-exempt: debug legend
+  if (source.includes('intCornerBridge')) return '#ff8fab'   // theme-exempt: debug legend
+  if (source.includes('contour'))         return '#c084fc'   // theme-exempt: debug legend
+  if (source.includes('microContour'))    return '#a8a8a8'   // theme-exempt: debug legend
+  return '#ffffff'  // theme-exempt: debug legend fallback
 }
 
 /**
@@ -533,80 +606,129 @@ function drawSourceMarker(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   ctx.restore()
 }
 
+export interface ToolpathDisplayRenderOptions {
+  /** Transient navigation detail only; never write this into saved visibility. */
+  deferArrows?: boolean
+  /** False keeps every emitted move instead of merging runs for display. The
+   *  booklet snapshot uses the merge too (issue #924). */
+  simplifyForDisplay?: boolean
+  /** Selected planar Z level, or All when null. Display-only (issue #752). */
+  selectedLevel?: number | null
+  /** Cut in a setup the workspace is not on: drawn faint (issue #947). */
+  muted?: boolean
+}
+
 export function drawToolpath(
   ctx: CanvasRenderingContext2D,
   toolpath: ToolpathResult,
   vt: ViewTransform,
   emphasized: boolean,
   visibility: ToolpathVisibility,
+  // Fraction of full feed at full-slot engagement for this toolpath's
+  // operation (issue #498 S5). Optional for un-threaded callers, which keep
+  // the pre-S5 40% ladder; the renderers pass the operation's real slot feed.
+  slotScale = 0.4,
+  { deferArrows = false, simplifyForDisplay = true, selectedLevel = null, muted = false }: ToolpathDisplayRenderOptions = {},
 ): void {
-  const layers: Array<{
-    kinds: ToolpathResult['moves'][number]['kind'][]
-    stroke: string
-    lineWidth: number
-    dash: number[]
-    visible: boolean
-    horizontalOnly?: boolean
-    retractOnly?: boolean
-  }> = [
-    { kinds: ['cut', 'lead_in', 'lead_out'], stroke: 'rgba(255, 115, 92, 0.96)', lineWidth: 2.1, dash: [], visible: visibility.cuts },
-    { kinds: ['rapid'], stroke: 'rgba(124, 184, 222, 0.8)', lineWidth: 1.3, dash: [8, 6], visible: visibility.rapids, horizontalOnly: true },
-    { kinds: ['plunge'], stroke: 'rgba(213, 131, 223, 0.95)', lineWidth: 1.5, dash: [3, 4], visible: visibility.plunges },
-    { kinds: ['rapid'], stroke: 'rgba(124, 184, 222, 0.8)', lineWidth: 1.3, dash: [8, 6], visible: visibility.retractions, retractOnly: true },
-  ]
+  // Layer membership comes from the shared declaration both renderers use; only
+  // the styling below is 2D's own. This file used to re-declare the five layers
+  // inline, which is how the 3D and 2D views drifted apart in issue #482.
+  const styleFor = toolpathLayerStyles(canvasColors())
+  // Feed colours are on when the toggle says so, or by default for the
+  // selected engagement-mode operation (issue #498 S4). A move whose
+  // feedScale is absent or 1 maps to step 0, which is toolpathCut exactly.
+  // The ladder is derived from the toolpath's own slot feed (S5), so the
+  // thresholds match what the engine emitted for this toolpath.
+  const feedColoursOn = visibility.feedColours ?? (emphasized && toolpathHasEngagementTelemetry(toolpath))
 
-  for (const layer of layers) {
-    if (!layer.visible) continue
+  // Scale-specific display geometry is cached by toolpath identity. The cache
+  // uses pan-independent scaled-world coordinates, so a pan is only a viewport
+  // query instead of a walk over every emitted move (issue #679).
+  const display = toolpathDisplayGeometry(toolpath, vt.scale, simplifyForDisplay)
+  // The margin preserves strokes, arrowheads, and debug markers that extend a
+  // few canvas pixels past a segment whose centre line is just off-canvas.
+  const viewport = expandDisplayViewport(canvasDisplayViewport(ctx.canvas, vt), 12)
 
-    let moves = toolpath.moves.filter((move) => layer.kinds.includes(move.kind))
+  for (const schemaLayer of buildToolpathOverlayLayers(visibility)) {
+    if (!schemaLayer.visible) continue
 
-    if (layer.horizontalOnly) {
-      moves = moves.filter((move) => Math.abs(move.from.z - move.to.z) < 1e-9)
-    }
-    if (layer.retractOnly) {
-      moves = moves.filter((move) => move.to.z > move.from.z + 1e-9)
-    }
+    const layer = styleFor[schemaLayer.key]
+    const visibleMoves = visibleDisplaySegments(display.layers[schemaLayer.key], viewport)
+    const moves = emphasized && selectedLevel !== null
+      ? visibleMoves.filter((move) => zMatchesToolpathLevel(move.fromZ, move.toZ, selectedLevel))
+      : visibleMoves
 
     if (moves.length === 0) {
       continue
     }
 
-    ctx.beginPath()
-    for (const move of moves) {
-      const from = worldToCanvas({ x: move.from.x, y: move.from.y }, vt)
-      const to = worldToCanvas({ x: move.to.x, y: move.to.y }, vt)
-      ctx.moveTo(from.cx, from.cy)
-      ctx.lineTo(to.cx, to.cy)
+    const strokePath = (layerMoves: readonly DisplaySegment[], stroke: string): void => {
+      ctx.beginPath()
+      for (const move of layerMoves) {
+        ctx.moveTo(move.fromX + vt.offsetX, move.fromY + vt.offsetY)
+        ctx.lineTo(move.toX + vt.offsetX, move.toY + vt.offsetY)
+      }
+      ctx.strokeStyle = stroke
+      ctx.globalAlpha = toolpathStrokeAlpha(emphasized, muted)
+      ctx.lineWidth = toolpathStrokeWidth(layer.lineWidth, emphasized)
+      ctx.setLineDash(layer.dash)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.globalAlpha = 1
     }
-    ctx.strokeStyle = layer.stroke
-    ctx.globalAlpha = emphasized ? 1 : 0.34
-    ctx.lineWidth = emphasized ? layer.lineWidth + 0.35 : Math.max(1, layer.lineWidth - 0.35)
-    ctx.setLineDash(layer.dash)
-    ctx.stroke()
-    ctx.setLineDash([])
-    ctx.globalAlpha = 1
+
+    if (schemaLayer.key === 'cuts' && feedColoursOn) {
+      // One stroke per emitted feed bucket. Cuts only — lead-ins, rapids,
+      // plunges and retractions keep their existing tokens.
+      const byStep = new Map<number, DisplaySegment[]>()
+      for (const move of moves) {
+        const step = feedColourStep(move.feedScale, slotScale)
+        const stepMoves = byStep.get(step)
+        if (stepMoves) {
+          stepMoves.push(move)
+        } else {
+          byStep.set(step, [move])
+        }
+      }
+      for (const [step, stepMoves] of byStep) {
+        strokePath(stepMoves, canvasFeedColour(step, canvasColors()))
+      }
+      continue
+    }
+
+    strokePath(moves, layer.stroke)
   }
 
   // Collision warning overlay: segments that cross a clamp zone below required
-  // clearance are re-drawn in amber on top, regardless of layer visibility.
-  if (toolpath.collidingMoveIndices && toolpath.collidingMoveIndices.length > 0) {
+  // clearance are re-drawn in red on top, regardless of layer visibility.
+  const collisions = visibleDisplaySegments(display.collisions, viewport)
+  if (collisions.length > 0) {
     ctx.beginPath()
-    for (const index of toolpath.collidingMoveIndices) {
-      const move = toolpath.moves[index]
-      if (!move) continue
-      const from = worldToCanvas({ x: move.from.x, y: move.from.y }, vt)
-      const to = worldToCanvas({ x: move.to.x, y: move.to.y }, vt)
-      ctx.moveTo(from.cx, from.cy)
-      ctx.lineTo(to.cx, to.cy)
+    for (const move of collisions) {
+      ctx.moveTo(move.fromX + vt.offsetX, move.fromY + vt.offsetY)
+      ctx.lineTo(move.toX + vt.offsetX, move.toY + vt.offsetY)
     }
-    ctx.strokeStyle = 'rgba(255, 180, 60, 0.95)'
-    ctx.globalAlpha = emphasized ? 1 : 0.55
+    ctx.strokeStyle = canvasColors().toolpathCollision
+    ctx.globalAlpha = toolpathCollisionAlpha(emphasized, muted)
     ctx.lineWidth = emphasized ? 3 : 2.2
     ctx.setLineDash([])
     ctx.stroke()
     ctx.globalAlpha = 1
   }
 
+  drawToolpathAnnotations(ctx, toolpath, vt, emphasized, visibility, { deferArrows, simplifyForDisplay, selectedLevel })
+}
+
+/** Shared annotation rules: direct Canvas output or an ordered GPU texture. */
+export function drawToolpathAnnotations(
+  ctx: CanvasRenderingContext2D,
+  toolpath: ToolpathResult,
+  vt: ViewTransform,
+  emphasized: boolean,
+  visibility: ToolpathVisibility,
+  { deferArrows = false, simplifyForDisplay = true, selectedLevel = null }: ToolpathDisplayRenderOptions = {},
+): void {
+  const viewport = expandDisplayViewport(canvasDisplayViewport(ctx.canvas, vt), 12)
   if (!emphasized || !toolpath.bounds || !visibility.directions) {
     return
   }
@@ -616,140 +738,91 @@ export function drawToolpath(
     toolpath.bounds.maxY - toolpath.bounds.minY,
     toolpath.bounds.maxZ - toolpath.bounds.minZ,
   )
-  const preferredSpacing = Math.max(12, Math.min(40, span * vt.scale * 0.09))
-  const preferredArrowLength = Math.max(8.5, Math.min(18, span * vt.scale * 0.03))
-  const distanceSinceLastArrowByKind: Record<'cut' | 'rapid', number> = {
-    cut: 0,
-    rapid: 0,
-  }
+  if (!deferArrows) {
+    const preferredArrowLength = Math.max(8.5, Math.min(18, span * vt.scale * 0.03))
 
-  function drawDirectionArrow(fromX: number, fromY: number, toX: number, toY: number, color: string) {
-    const dx = toX - fromX
-    const dy = toY - fromY
-    const length = Math.hypot(dx, dy)
-    if (length <= 0.001) {
-      return
+    // Which moves earn an arrow is decided once per (toolpath, scale) and cached
+    // — that pass measured 93.7 ms per frame on the 249,663-move fixture against
+    // 26.7 ms to draw the arrows it chose (issue #664). Placements come back in
+    // scaled-world space, so panning only shifts them by the view offset and the
+    // cache still hits.
+    const placements = toolpathArrowPlacements(toolpath, vt.scale, visibility, selectedLevel)
+
+    const drawArrowSet = (packed: Float32Array, offsets: readonly number[] | null, color: string): void => {
+      if (packed.length === 0 || (offsets !== null && offsets.length === 0)) return
+
+      // Style is constant across the set, so it is set once rather than per
+      // arrow — the save/restore and four assignments the old per-arrow helper
+      // repeated were a real share of its cost.
+      ctx.save()
+      ctx.strokeStyle = color
+      ctx.fillStyle = color
+      ctx.lineWidth = 1.4
+      ctx.globalAlpha = 0.95
+      ctx.setLineDash([])
+
+      const drawArrow = (i: number): void => {
+        const fromX = packed[i] + vt.offsetX
+        const fromY = packed[i + 1] + vt.offsetY
+        const toX = packed[i + 2] + vt.offsetX
+        const toY = packed[i + 3] + vt.offsetY
+        const dx = toX - fromX
+        const dy = toY - fromY
+        const length = Math.sqrt(dx * dx + dy * dy)
+        if (length <= 0.001) return
+
+        const ux = dx / length
+        const uy = dy / length
+        const markerLength = Math.max(6.5, Math.min(preferredArrowLength, Math.max(length * 0.6, preferredArrowLength * 0.58)))
+        const headLength = markerLength * 0.52
+        const headWidth = markerLength * 0.28
+        const centerX = (fromX + toX) / 2
+        const centerY = (fromY + toY) / 2
+        const tailX = centerX - ux * markerLength * 0.5
+        const tailY = centerY - uy * markerLength * 0.5
+        const tipX = centerX + ux * markerLength * 0.5
+        const tipY = centerY + uy * markerLength * 0.5
+        const leftX = tipX - ux * headLength - uy * headWidth
+        const leftY = tipY - uy * headLength + ux * headWidth
+        const rightX = tipX - ux * headLength + uy * headWidth
+        const rightY = tipY - uy * headLength - ux * headWidth
+
+        ctx.beginPath()
+        ctx.moveTo(tailX, tailY)
+        ctx.lineTo(tipX, tipY)
+        ctx.stroke()
+        ctx.beginPath()
+        ctx.moveTo(tipX, tipY)
+        ctx.lineTo(leftX, leftY)
+        ctx.lineTo(rightX, rightY)
+        ctx.closePath()
+        ctx.fill()
+      }
+
+      if (offsets === null) {
+        for (let i = 0; i < packed.length; i += 4) drawArrow(i)
+      } else {
+        for (const offset of offsets) drawArrow(offset)
+      }
+
+      ctx.globalAlpha = 1
+      ctx.restore()
     }
 
-    const ux = dx / length
-    const uy = dy / length
-    const markerLength = Math.max(6.5, Math.min(preferredArrowLength, Math.max(length * 0.6, preferredArrowLength * 0.58)))
-    const headLength = markerLength * 0.52
-    const headWidth = markerLength * 0.28
-    const centerX = (fromX + toX) / 2
-    const centerY = (fromY + toY) / 2
-    const tailX = centerX - ux * markerLength * 0.5
-    const tailY = centerY - uy * markerLength * 0.5
-    const tipX = centerX + ux * markerLength * 0.5
-    const tipY = centerY + uy * markerLength * 0.5
-    const leftX = tipX - ux * headLength - uy * headWidth
-    const leftY = tipY - uy * headLength + ux * headWidth
-    const rightX = tipX - ux * headLength + uy * headWidth
-    const rightY = tipY - uy * headLength - ux * headWidth
-
-    ctx.save()
-    ctx.strokeStyle = color
-    ctx.fillStyle = color
-    ctx.lineWidth = 1.4
-    ctx.globalAlpha = 0.95
-    ctx.beginPath()
-    ctx.moveTo(tailX, tailY)
-    ctx.lineTo(tipX, tipY)
-    ctx.stroke()
-    ctx.beginPath()
-    ctx.moveTo(tipX, tipY)
-    ctx.lineTo(leftX, leftY)
-    ctx.lineTo(rightX, rightY)
-    ctx.closePath()
-    ctx.fill()
-    ctx.restore()
-  }
-
-  function moveCanvasDelta(move: ToolpathResult['moves'][number]) {
-    const from = worldToCanvas({ x: move.from.x, y: move.from.y }, vt)
-    const to = worldToCanvas({ x: move.to.x, y: move.to.y }, vt)
-    return {
-      from,
-      to,
-      dx: to.cx - from.cx,
-      dy: to.cy - from.cy,
-      length: Math.hypot(to.cx - from.cx, to.cy - from.cy),
-    }
-  }
-
-  function normalizedMoveDirection(move: ToolpathResult['moves'][number] | undefined): { x: number; y: number } | null {
-    if (!move || (move.kind !== 'cut' && move.kind !== 'rapid')) {
-      return null
-    }
-
-    const delta = moveCanvasDelta(move)
-    if (delta.length <= 0.001) {
-      return null
-    }
-
-    return { x: delta.dx / delta.length, y: delta.dy / delta.length }
-  }
-
-  for (let moveIndex = 0; moveIndex < toolpath.moves.length; moveIndex += 1) {
-    const move = toolpath.moves[moveIndex]
-    if (move.kind !== 'cut' && move.kind !== 'rapid') {
-      continue
-    }
-
-    // Respect visibility toggles
-    if (move.kind === 'cut' && !visibility.cuts) continue
-    if (move.kind === 'rapid') {
-      const isRetraction = move.to.z > move.from.z + 1e-9
-      if (isRetraction && !visibility.retractions) continue
-      if (!isRetraction && !visibility.rapids) continue
-    }
-
-    const delta = moveCanvasDelta(move)
-    if (delta.length < 0.5) {
-      continue
-    }
-
-    distanceSinceLastArrowByKind[move.kind] += delta.length
-    const previousDirection = normalizedMoveDirection(toolpath.moves[moveIndex - 1])
-    const nextDirection = normalizedMoveDirection(toolpath.moves[moveIndex + 1])
-    const direction = { x: delta.dx / delta.length, y: delta.dy / delta.length }
-    const directionTurn = previousDirection && nextDirection
-      ? Math.min(
-        Math.acos(Math.max(-1, Math.min(1, direction.x * previousDirection.x + direction.y * previousDirection.y))),
-        Math.acos(Math.max(-1, Math.min(1, direction.x * nextDirection.x + direction.y * nextDirection.y))),
-      )
-      : null
-    const isConnectorCut =
-      move.kind === 'cut'
-      && delta.length <= preferredSpacing * 0.8
-      && directionTurn !== null
-      && directionTurn >= Math.PI / 10
-    const shouldForceArrow = delta.length >= preferredArrowLength * 1.1
-    const shouldPlaceBySpacing = distanceSinceLastArrowByKind[move.kind] >= preferredSpacing
-
-    if (!shouldForceArrow && !shouldPlaceBySpacing && !isConnectorCut) {
-      continue
-    }
-
-    drawDirectionArrow(
-      delta.from.cx,
-      delta.from.cy,
-      delta.to.cx,
-      delta.to.cy,
-      move.kind === 'rapid' ? 'rgba(124, 184, 222, 0.95)' : 'rgba(255, 115, 92, 0.98)',
-    )
-    distanceSinceLastArrowByKind[move.kind] = 0
+    const arrowViewport = expandDisplayViewport(viewport, preferredArrowLength * 0.2)
+    drawArrowSet(placements.cut, visiblePackedSegmentOffsets(placements.cut, arrowViewport), canvasRgba('toolpathCut', 0.98))
+    drawArrowSet(placements.rapid, visiblePackedSegmentOffsets(placements.rapid, arrowViewport), canvasRgba('toolpathRapid', 0.95))
   }
 
   // --- Debug source-tag markers (shown when the operation has debugToolpath enabled) ---
   if (toolpath.debugToolpath) {
+    const display = toolpathDisplayGeometry(toolpath, vt.scale, simplifyForDisplay)
     const markerR = Math.max(3.5, Math.min(9, span * vt.scale * 0.025))
-    for (const move of toolpath.moves) {
-      if (move.kind !== 'cut' || !move.source) continue
-      const from = worldToCanvas({ x: move.from.x, y: move.from.y }, vt)
-      const to = worldToCanvas({ x: move.to.x, y: move.to.y }, vt)
-      const mx = (from.cx + to.cx) / 2
-      const my = (from.cy + to.cy) / 2
+    for (const move of visibleDisplaySegments(display.debug, viewport)) {
+      if (!zMatchesToolpathLevel(move.fromZ, move.toZ, selectedLevel)) continue
+      if (!move.source) continue
+      const mx = (move.fromX + move.toX) / 2 + vt.offsetX
+      const my = (move.fromY + move.toY) / 2 + vt.offsetY
       let shape = 'dot'
       if (move.source.includes('bridgeSplitArms'))   shape = 'circle'
       else if (move.source.includes('siblingBridge')) shape = 'diamond'
@@ -767,7 +840,7 @@ export function drawToolpath(
 
 export function hexToRgba(hex: string, alpha: number): string {
   const normalized = hex.replace('#', '')
-  if (normalized.length !== 6) return `rgba(136, 153, 170, ${alpha})`
+  if (normalized.length !== 6) return `rgba(136, 153, 170, ${alpha})` // theme-exempt: fallback for a malformed colour string
 
   const r = Number.parseInt(normalized.slice(0, 2), 16)
   const g = Number.parseInt(normalized.slice(2, 4), 16)
@@ -838,10 +911,34 @@ export function drawPendingGear(
       outsideRadius,
     })
     drawPreviewProfile(ctx, profile, vt, `OD R = ${formatLength(outsideRadius, units)}`)
+    // The bore is never part of the outline `buildGearProfile` returns — the
+    // canned gear emits it as its own nested Subtract outline — so the pending
+    // preview has to draw it here. Without this a bore typed while creating the
+    // gear could not show up on the canvas at all (issue #1112 R2 item 12).
+    if (Number.isFinite(params.boreDiameter) && params.boreDiameter > 0) {
+      drawPreviewHole(ctx, circleProfile(anchor.x, anchor.y, params.boreDiameter / 2), vt)
+    }
   } catch {
     // Invalid parameter combinations are surfaced in the workflow panel.
   }
   drawLineLengthMeasurement(ctx, anchor, cursorPoint, vt, units)
+}
+
+/**
+ * A hole inside a draft profile: filled with the canvas background so the draft
+ * wash around it reads as material, then outlined in the same dashed draft
+ * stroke as the shape itself. Mirrors how a nested Subtract child is painted
+ * rather than erasing what is already on the canvas.
+ */
+function drawPreviewHole(ctx: CanvasRenderingContext2D, profile: SketchProfile, vt: ViewTransform): void {
+  traceProfilePath(ctx, profile, vt)
+  ctx.fillStyle = canvasRgba('background', 1)
+  ctx.fill()
+  ctx.setLineDash([8, 5])
+  ctx.strokeStyle = canvasColors().draft
+  ctx.lineWidth = 2
+  ctx.stroke()
+  ctx.setLineDash([])
 }
 
 export function drawPendingRoundRect(

@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
-import type { SketchProfile, Point, Project, ProjectMeta, GridSettings, Stock, MachineOrigin, SketchFeature } from '../../types/project'
+import { newProject, type SketchProfile, type Point, type Project } from '../../types/project'
 import { useProjectStore } from '../projectStore'
+import { DEFAULT_SETUP_ID } from '../../types/project'
+import { BOTTOM_SETUP_ID, withBottomSetup, projectWithFeatures } from '../../test/projectFixtures'
+import { resolveFeatureInstance } from '../helpers/resolveFeatures'
 
 const ε = 1e-6
 
@@ -35,18 +38,7 @@ function makeMockProject(
     locked?: boolean
   }>,
 ): Project {
-  return {
-    version: '1.0',
-    meta: { name: 'test', unit: 'mm', modified: new Date().toISOString() } as unknown as ProjectMeta,
-    grid: { sizeX: 100, sizeY: 100, originX: 0, originY: 0 } as unknown as GridSettings,
-    stock: { x: 0, y: 0, w: 500, h: 500, thickness: 10 } as unknown as Stock,
-    origin: { x: 0, y: 0 } as unknown as MachineOrigin,
-    backdrop: null,
-    dimensions: {},
-    annotations: [],
-    modelAssets: {},
-    featureDefinitions: {},
-    features: features.map((f) => ({
+  return projectWithFeatures(newProject('extend-feature-test', 'mm'), features.map((f) => ({
       id: f.id,
       name: f.id,
       kind: 'polygon' as const,
@@ -63,18 +55,7 @@ function makeMockProject(
       z_bottom: -5,
       visible: f.visible ?? true,
       locked: f.locked ?? false,
-    }) as unknown as SketchFeature[]),
-    featureFolders: [],
-    featureTree: [
-      ...features.map((f) => ({ type: 'feature' as const, featureId: f.id })),
-    ],
-    global_constraints: [],
-    tools: [],
-    operations: [],
-    tabs: [],
-    clamps: [],
-    ai_history: [],
-  } as unknown as Project
+    })))
 }
 
 function makeProfile(
@@ -114,7 +95,7 @@ function testExtendLineToVerticalLine() {
   useProjectStore.getState().extendFeatureEndpoint(subject, target)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   assert(updatedFeature !== undefined, 'subject feature should exist')
 
   const updatedProfile = updatedFeature!.sketch.profile
@@ -155,7 +136,7 @@ function testExtendApparentIntersection() {
   useProjectStore.getState().extendFeatureEndpoint(subject, target)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   const endPoint = updatedProfile.segments[0].to
 
@@ -196,7 +177,7 @@ function testExtendNoOpOnClosedProfile() {
 
   // Verify profile is unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   assert(updatedProfile.closed === true, 'closed profile should remain closed')
   assert(
@@ -235,7 +216,7 @@ function testExtendNoOpOnMiddleSegment() {
 
   // Profile unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   assert(updatedFeature!.sketch.profile.segments.length === 3, 'profile should be unchanged')
 
   console.log('  no-op on middle segment: PASSED')
@@ -273,7 +254,7 @@ function testExtendArcEndToLine() {
   useProjectStore.getState().extendFeatureEndpoint(subject, target)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   const endPoint = updatedProfile.segments[0].to
 
@@ -318,7 +299,7 @@ function testExtendParallelNoOp() {
 
   // Profile should be unchanged
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
   assert(
     Math.abs(updatedProfile.segments[0].to.x - 5) < ε,
@@ -356,7 +337,7 @@ function testExtendFromStart() {
   useProjectStore.getState().extendFeatureEndpoint(subject, target)
 
   const updatedProject = useProjectStore.getState().project
-  const updatedFeature = updatedProject.features.find((f: SketchFeature) => f.id === 'subj')
+  const updatedFeature = resolveFeatureInstance(updatedProject, 'subj')
   const updatedProfile = updatedFeature!.sketch.profile
 
   assert(
@@ -396,4 +377,39 @@ console.log(`\n${passed} passed, ${failed} failed`)
 
 if (failed > 0) {
   process.exit(1)
+}
+
+// #994: an opposite-face construction is a read-only reference, never a subject.
+for (const face of ['top', 'bottom'] as const) {
+  const project = withBottomSetup(makeMockProject([
+    { id: 'subject', profile: makeProfile(pt(0, 10), [{ type: 'line', to: pt(5, 10) }]) },
+    { id: 'reference', profile: makeProfile(pt(10, 0), [{ type: 'line', to: pt(10, 20) }]), locked: true },
+  ]))
+  project.features[0].authoringFace = face
+  project.features[1].authoringFace = face === 'top' ? 'bottom' : 'top'
+  project.featureDefinitions[project.features[1].definitionId].operation = 'construction'
+  project.activeSetupId = face === 'top' ? DEFAULT_SETUP_ID : BOTTOM_SETUP_ID
+  const before = structuredClone(project)
+  const referenceSnapshot = JSON.stringify(resolveFeatureInstance(project, 'reference'))
+  useProjectStore.setState({ project, dirty: false, history: { past: [], future: [], transactionStart: null }, pendingSketchEdit: null, sketchEditSession: null })
+  const subject = { featureId: 'subject', segmentIndex: 0, point: pt(5 * 0.8, 10), t: 0.8 }
+  const reference = { featureId: 'reference', segmentIndex: 0, point: pt(10, 10), t: 0.5 }
+  useProjectStore.getState().extendFeatureEndpoint(subject, reference)
+  const after = useProjectStore.getState()
+  assert(Math.abs(resolveFeatureInstance(after.project, 'subject')!.sketch.profile.segments[0].to.x - 10) < ε, `${face}: opposite-face construction supplies the intersection`)
+  assert(JSON.stringify(resolveFeatureInstance(after.project, 'reference')) === referenceSnapshot, 'locked reference stays byte-for-byte unchanged')
+  assert(after.history.past.length === 1 && after.dirty, 'applying the edit makes one undo step')
+  after.undo()
+  assert(JSON.stringify(useProjectStore.getState().project.features) === JSON.stringify(before.features), 'one undo restores both instance rows')
+  assert(JSON.stringify(useProjectStore.getState().project.featureDefinitions) === JSON.stringify(before.featureDefinitions), 'one undo restores both definitions')
+  useProjectStore.getState().redo()
+  assert(JSON.stringify(resolveFeatureInstance(useProjectStore.getState().project, 'reference')) === referenceSnapshot, 'redo leaves the reference unchanged')
+  // A stale direct-id subject call bypasses the picker but still must refuse.
+  const foreign = structuredClone(before)
+  foreign.features[0].authoringFace = face === 'top' ? 'bottom' : 'top'
+  useProjectStore.setState({ project: foreign, dirty: false, history: { past: [], future: [], transactionStart: null } })
+  const staleSnapshot = JSON.stringify(foreign)
+  useProjectStore.getState().extendFeatureEndpoint(subject, reference)
+  assert(JSON.stringify(useProjectStore.getState().project) === staleSnapshot, 'a stale foreign subject cannot write geometry')
+  assert(useProjectStore.getState().history.past.length === 0 && !useProjectStore.getState().dirty, 'a stale foreign subject cannot write history or dirty state')
 }

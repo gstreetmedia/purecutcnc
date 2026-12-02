@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 
+import { offsetPathsWithCurves } from './curveChordEvidence'
+import { findOperationTool } from '../../toolPolicy'
 import ClipperLib from 'clipper-lib'
+import type { ToolpathWarning } from './warningCodes'
 import {
+  isTrochoidalPocket,
   polygonProfile,
   type Operation,
   type Point,
@@ -32,11 +36,15 @@ import {
   toClipperPath,
 } from './geometry'
 import { buildInsetRegions } from './pocket'
+import { resolveTrochoidalGeometry } from './trochoidalPath'
 import { differenceClipperPaths, intersectClipperPaths, unionClipperPaths, clipperPathsToPointContours } from './modelProtection'
 import { applyRegionMaskToPaths, buildRegionMask, type RegionMask, splitFeatureTargets } from './regions'
+import { resolveRegionDomainCentre } from './regionDomain'
 import { resolveInsideEdgeRegions, resolvePocketRegions } from './resolver'
+import { operationFace, withoutUnreachableSubtracts } from '../setupTargets'
 import { significantSilhouettePaths } from './silhouette'
-import type { ClipperPath, ResolvedPocketRegion, ResolvedPocketResult } from './types'
+import type { ClipperPath, ClipperPoint, ResolvedPocketRegion, ResolvedPocketResult } from './types'
+import { appendAll } from './appendAll'
 
 export interface RestRegionDraft {
   profile: SketchFeature['sketch']['profile']
@@ -46,7 +54,7 @@ export interface RestRegionDraft {
 
 export interface RestRegionDraftResult {
   drafts: RestRegionDraft[]
-  warnings: string[]
+  warnings: ToolpathWarning[]
 }
 
 function pocketRegionToAreaPaths(region: ResolvedPocketRegion): ClipperPath[] {
@@ -66,11 +74,7 @@ function offsetClosedPaths(paths: ClipperPath[], delta: number, joinType: number
   if (paths.length === 0) return []
   if (Math.abs(delta) <= 1e-9) return paths
 
-  const offset = new ClipperLib.ClipperOffset()
-  offset.AddPaths(paths, joinType, ClipperLib.EndType.etClosedPolygon)
-  const solution = new ClipperLib.Paths()
-  offset.Execute(solution, Math.round(delta * DEFAULT_CLIPPER_SCALE))
-  return solution as ClipperPath[]
+  return offsetPathsWithCurves(paths, Math.round(delta * DEFAULT_CLIPPER_SCALE), joinType)
 }
 
 function splitNarrowConnections(paths: ClipperPath[], clearance: number): ClipperPath[] {
@@ -133,7 +137,7 @@ function rebuildOriginalRestComponents(restPaths: ClipperPath[], splitPaths: Cli
     const bounds = clipperPathBounds(path)
     if (!bounds) continue
     const localRest = intersectClipperPaths(restPaths, [rectanglePath(bounds, expansion)])
-    rebuilt.push(...localRest)
+    appendAll(rebuilt, localRest)
   }
 
   const rebuiltUnion = unionClipperPaths(rebuilt)
@@ -378,14 +382,6 @@ function cornerCuspTriangles(
   return triangles
 }
 
-/** Morphological open: drop anything thinner than 2·clearance, keep fatter blobs. */
-function removeThinSlivers(paths: ClipperPath[], clearance: number): ClipperPath[] {
-  if (paths.length === 0 || clearance <= 0) return paths
-  const eroded = offsetClosedPaths(paths, -clearance, ClipperLib.JoinType.jtMiter)
-  if (eroded.length === 0) return []
-  return offsetClosedPaths(eroded, clearance, ClipperLib.JoinType.jtMiter)
-}
-
 function signedContourArea(contour: Point[]): number {
   let area = 0
   for (let index = 0; index < contour.length; index += 1) {
@@ -396,20 +392,13 @@ function signedContourArea(contour: Point[]): number {
   return area / 2
 }
 
-function pointInContour(point: Point, contour: Point[]): boolean {
-  const clipperPoint = {
-    X: Math.round(point.x * DEFAULT_CLIPPER_SCALE),
-    Y: Math.round(point.y * DEFAULT_CLIPPER_SCALE),
-  }
-  const clipperContour = toClipperPath(contour, DEFAULT_CLIPPER_SCALE)
-  return (ClipperLib.Clipper as unknown as {
-    PointInPolygon(point: { X: number; Y: number }, path: ClipperPath): number
-  }).PointInPolygon(clipperPoint, clipperContour) > 0
-}
-
-function areaPathsToDrafts(paths: ClipperPath[], toolRadius: number, operation: Operation): RestRegionDraft[] {
+function areaPathsToDrafts(
+  paths: ClipperPath[],
+  toolRadius: number,
+  operation: Operation,
+  simplifyTolerance = Math.max(5 / DEFAULT_CLIPPER_SCALE, toolRadius * 0.04),
+): RestRegionDraft[] {
   const minArea = Math.max((100 / DEFAULT_CLIPPER_SCALE) ** 2, toolRadius * toolRadius * 0.0004)
-  const simplifyTolerance = Math.max(5 / DEFAULT_CLIPPER_SCALE, toolRadius * 0.04)
   const contours = clipperPathsToPointContours(paths)
     .filter((contour) => contour.length >= 3)
     .map((contour) => simplifyClosedContour(contour, simplifyTolerance))
@@ -417,11 +406,27 @@ function areaPathsToDrafts(paths: ClipperPath[], toolRadius: number, operation: 
     .filter((contour) => contour.length >= 3)
     .filter((contour) => pathArea(toClipperPath(contour, DEFAULT_CLIPPER_SCALE)) >= minArea)
 
+  // Precompute clipper representations once so the nested point-in-contour
+  // test below is O(N) per comparison instead of O(N×M) per contour rebuild.
+  const clipperPaths: ClipperPath[] = contours.map(
+    (c) => toClipperPath(c, DEFAULT_CLIPPER_SCALE),
+  )
+  const firstClipperPoints: ClipperPoint[] = contours.map((c) => ({
+    X: Math.round(c[0].x * DEFAULT_CLIPPER_SCALE),
+    Y: Math.round(c[0].y * DEFAULT_CLIPPER_SCALE),
+  }))
+  const pointIn = (ClipperLib.Clipper as unknown as {
+    PointInPolygon(point: ClipperPoint, path: ClipperPath): number
+  }).PointInPolygon
+
   return contours
     .map((contour, index) => {
-      const depth = contours.reduce((count, other, otherIndex) => (
-        otherIndex !== index && pointInContour(contour[0], other) ? count + 1 : count
-      ), 0)
+      const depth = contours.reduce((count, _other, otherIndex) => {
+        if (otherIndex === index) return count
+        return pointIn(firstClipperPoints[index], clipperPaths[otherIndex]) > 0
+          ? count + 1
+          : count
+      }, 0)
       return {
         contour,
         depth,
@@ -445,16 +450,20 @@ function generateAreaRestRegionDrafts(
 ): RestRegionDraft[] {
   const sourceAreaPaths: ClipperPath[] = []
   const reachableAreaPaths: ClipperPath[] = []
+  const islandPaths: ClipperPath[] = []
   const radialLeave = Math.max(0, operation.stockToLeaveRadial)
   const centerInset = toolRadius + radialLeave
 
   for (const band of resolved.bands) {
     for (const region of band.regions) {
-      sourceAreaPaths.push(...pocketRegionToAreaPaths(region))
+      appendAll(sourceAreaPaths, pocketRegionToAreaPaths(region))
+      appendAll(islandPaths, region.islands
+        .filter((island) => island.length >= 3)
+        .map((island) => toClipperPath(normalizeWinding(island, false), DEFAULT_CLIPPER_SCALE)))
 
       const centerRegions = buildInsetRegions(region, centerInset)
       const centerAreaPaths = centerRegions.flatMap(pocketRegionToAreaPaths)
-      reachableAreaPaths.push(...offsetClosedPaths(centerAreaPaths, toolRadius, ClipperLib.JoinType.jtRound))
+      appendAll(reachableAreaPaths, offsetClosedPaths(centerAreaPaths, toolRadius, ClipperLib.JoinType.jtRound))
     }
   }
 
@@ -464,11 +473,26 @@ function generateAreaRestRegionDrafts(
   }
   if (sourceUnion.length === 0) return []
 
+  // Clipper rounds each boundary to the integer grid. When a rest contour is
+  // converted back into a feature, a boundary vertex can otherwise round one
+  // grid unit into an additive island. Keep a two-grid-unit clearance from
+  // those islands so the generated include mask never asks a later operation
+  // to machine protected material.
+  const protectedIslandPaths = islandPaths.length > 0
+    ? offsetClosedPaths(unionClipperPaths(islandPaths), 2 / DEFAULT_CLIPPER_SCALE, ClipperLib.JoinType.jtRound)
+    : []
+  const safeSourceUnion = protectedIslandPaths.length > 0
+    ? differenceClipperPaths(sourceUnion, protectedIslandPaths)
+    : sourceUnion
+
   let reachableUnion = unionClipperPaths(reachableAreaPaths)
   if (sourceMask) {
     reachableUnion = applyRegionMaskToPaths(reachableUnion, sourceMask)
   }
-  const restPaths = unionClipperPaths(differenceClipperPaths(sourceUnion, reachableUnion))
+  const rawRestPaths = unionClipperPaths(differenceClipperPaths(sourceUnion, reachableUnion))
+  const restPaths = protectedIslandPaths.length > 0
+    ? differenceClipperPaths(rawRestPaths, protectedIslandPaths)
+    : rawRestPaths
   if (restPaths.length === 0) return []
 
   // Build one analytical cusp triangle per convex corner of every pocket
@@ -483,7 +507,7 @@ function generateAreaRestRegionDrafts(
     for (const region of band.regions) {
       for (const loop of [region.outer, ...region.islands]) {
         if (loop.length >= 3) {
-          cornerTriangles.push(...cornerCuspTriangles(loop, sourceUnion, centerInset, backExtension))
+          appendAll(cornerTriangles, cornerCuspTriangles(loop, sourceUnion, centerInset, backExtension))
         }
       }
     }
@@ -502,47 +526,94 @@ function generateAreaRestRegionDrafts(
     const remainingArea = remaining.reduce((sum, path) => sum + pathArea(path), 0)
     if (remainingArea < gateArea) continue
 
-    cornerRegions.push(...intersectClipperPaths([triangle], sourceUnion))
+    appendAll(cornerRegions, intersectClipperPaths([triangle], safeSourceUnion))
   }
 
   // Corners alone don't cover unreachable material away from a convex corner —
-  // e.g. a channel narrower than the tool, or a pocket the tool can't enter at
-  // all. Emit that residual too, but first open it to shed the thin corner-cusp
-  // remnants, the sub-grid slivers that run along walls, and the small crumbs a
-  // round tool leaves at a concave corner (all minor and visually noisy). A real
-  // unreachable channel or pocket is wider than this and survives.
+  // e.g. a channel narrower than the tool, or the narrow root wedges around a
+  // non-circular island. Keep that residual at its original Clipper resolution:
+  // a tool-relative sliver filter or contour simplification can erase legitimate
+  // wedges in inch-scale projects.
   const cornerUnion = unionClipperPaths(cornerRegions)
   const residual = cornerUnion.length > 0
     ? differenceClipperPaths(restPaths, cornerUnion)
     : restPaths
-  const residualBlobs = removeThinSlivers(residual, Math.max(3 / DEFAULT_CLIPPER_SCALE, toolRadius * 0.4))
+  // Give a smaller rest tool half of the roughing-tool radius of overlap with
+  // the prior clearing pass. This avoids an exact-edge handoff at narrow island
+  // roots, while the safe source union keeps the extra coverage out of additive
+  // islands and inside the target pocket. Limit that growth to residuals next
+  // to an additive island: pocket-corner crumbs use their analytical regions
+  // and must not become additional masks. Full-area residuals can contain hole
+  // contours, so they retain their exact topology rather than being offset.
+  const residualOverlap = toolRadius * 0.5
+  const maxIslandWedgeArea = toolRadius * toolRadius * 4
+  const islandInfluencePaths = protectedIslandPaths.length > 0
+    ? offsetClosedPaths(protectedIslandPaths, toolRadius, ClipperLib.JoinType.jtRound)
+    : []
+  const residualBlobs = residual.flatMap((path) => {
+    const touchesIsland = pathArea(path) <= maxIslandWedgeArea
+      && islandInfluencePaths.length > 0
+      && intersectClipperPaths([path], islandInfluencePaths).length > 0
+    if (!touchesIsland) return [path]
+    return intersectClipperPaths(
+      offsetClosedPaths([path], residualOverlap, ClipperLib.JoinType.jtRound),
+      safeSourceUnion,
+    )
+  })
 
-  return areaPathsToDrafts([...cornerRegions, ...residualBlobs], toolRadius, operation)
+  return [
+    ...areaPathsToDrafts(cornerRegions, toolRadius, operation),
+    ...areaPathsToDrafts(residualBlobs, toolRadius, operation, 0),
+  ]
 }
 
 export function generatePocketRestRegionDrafts(project: Project, operation: Operation): RestRegionDraftResult {
   if (operation.kind !== 'pocket') {
     return {
       drafts: [],
-      warnings: ['Rest regions can only be generated for pocket operations'],
+      warnings: [{ code: 'restOnlyPocket' }],
     }
   }
 
-  const resolved = resolvePocketRegions(project, operation)
-  const toolRecord = operation.toolRef
-    ? project.tools.find((tool) => tool.id === operation.toolRef) ?? null
-    : null
+  // A rest pass is derived from a source operation in a setup, and it is a
+  // public entry: the store, CAM Plan and its rest reconciler call it directly,
+  // never through `computeOperationToolpath`'s gate. So it applies the same
+  // face rule itself (issue #1079): a rest pass over a Top pocket must not see
+  // a Bottom blind notch's own band as leftover material. A single-face project
+  // comes back as the same object, so its regions are untouched.
+  const gated = withoutUnreachableSubtracts(project, operationFace(project, operation))
+  const resolved = resolvePocketRegions(gated, operation)
+  const toolRecord = findOperationTool(gated, operation)
 
   if (!toolRecord) {
-    return { drafts: [], warnings: [...resolved.warnings, 'No tool assigned to this operation'] }
+    return { drafts: [], warnings: [...resolved.warnings, { code: 'noToolAssigned' }] }
   }
 
-  const tool = normalizeToolForProject(toolRecord, project)
+  const tool = normalizeToolForProject(toolRecord, gated)
   if (!(tool.diameter > 0)) {
-    return { drafts: [], warnings: [...resolved.warnings, 'Tool diameter must be greater than zero'] }
+    return { drafts: [], warnings: [...resolved.warnings, { code: 'toolDiameterPositive' }] }
   }
 
-  const toolRadius = tool.radius
+  // What a rest pass has to know is how wide the previous operation actually
+  // cut, not which cutter it held. A trochoidal pass clears a CHANNEL wider than
+  // its cutter, and the ring layout it produces is the ring layout a plain
+  // contour pocket produces with a cutter the width of that channel — measured
+  // on work/trochoidal-pocket-test2.camj, the two paths agree to 0.007 in with
+  // nothing beyond one orbit diameter. So the leftover is the leftover of that
+  // virtual tool, and the rest computation is fed its radius.
+  //
+  // Plus the guide allowance, which is where the guide actually sits: the ring
+  // tree is inset `W / 2 + 0.01 x D`, so the channel reaches exactly as far as a
+  // cutter of that radius would and no further. Using the bare `W / 2` models a
+  // tool that reaches slightly deeper into every corner than the orbit does, and
+  // so reports less stock remaining than there is — the wrong direction to be
+  // wrong in, since the rest pass is what removes it.
+  const toolRadius = isTrochoidalPocket(operation)
+    ? Math.max(
+      tool.radius,
+      resolveTrochoidalGeometry(operation, tool.diameter).cutWidth / 2 + tool.diameter * 0.01,
+    )
+    : tool.radius
   const drafts = generateAreaRestRegionDrafts(resolved, operation, toolRadius)
 
   return {
@@ -577,7 +648,7 @@ function generateOutsideEdgeRestRegionDrafts(project: Project, operation: Operat
     : []
 
   if (sourceFeatures.length === 0) {
-    return { drafts: [], warnings: ['No valid add/model features were found for this outside edge-route operation'] }
+    return { drafts: [], warnings: [{ code: 'restNoValidOutsideTargets' }] }
   }
 
   const radialLeave = Math.max(0, operation.stockToLeaveRadial)
@@ -589,10 +660,13 @@ function generateOutsideEdgeRestRegionDrafts(project: Project, operation: Operat
   const sweptInner = offsetClosedPaths(centerPaths, -toolRadius, ClipperLib.JoinType.jtRound)
   let reachableBand = differenceClipperPaths(sweptOuter, sweptInner)
 
-  if (regionMask) {
-    sourceBand = applyRegionMaskToPaths(sourceBand, regionMask)
-    reachableBand = applyRegionMaskToPaths(reachableBand, regionMask)
-  }
+  // Bands are tool-centre domains (no downstream centreInset erosion), so the
+  // resolver must provide its own clearance: resolveRegionDomainCentre dilates
+  // both polarities by centreInset.  resolveRegionDomainArea would pre-dilate
+  // includes expecting the generator to erode, which never happens here.
+  const centreInset = toolRadius + radialLeave
+  sourceBand = resolveRegionDomainCentre(sourceBand, regionMask, centreInset)
+  reachableBand = resolveRegionDomainCentre(reachableBand, regionMask, centreInset)
 
   const restPaths = unionClipperPaths(differenceClipperPaths(sourceBand, reachableBand))
   const splitClearance = Math.max(3 / DEFAULT_CLIPPER_SCALE, toolRadius * 0.08)
@@ -602,7 +676,7 @@ function generateOutsideEdgeRestRegionDrafts(project: Project, operation: Operat
   return {
     drafts: restPathsToDrafts(outputRestPaths, toolRadius * 2, operation),
     warnings: splitTargets && splitTargets.missingFeatureIds.length > 0
-      ? ['Some selected target features are missing or are not add/model/region features']
+      ? [{ code: 'targetsMissingOrWrongRole' as const, params: { roles: 'add/model/region' } }]
       : [],
   }
 }
@@ -611,30 +685,31 @@ export function generateEdgeRestRegionDrafts(project: Project, operation: Operat
   if (operation.kind !== 'edge_route_inside' && operation.kind !== 'edge_route_outside') {
     return {
       drafts: [],
-      warnings: ['Rest regions can only be generated for edge-route operations'],
+      warnings: [{ code: 'restOnlyEdgeRoute' }],
     }
   }
 
-  const toolRecord = operation.toolRef
-    ? project.tools.find((tool) => tool.id === operation.toolRef) ?? null
-    : null
+  // Same face gate as the pocket entry above: an inside route's rest pass reads
+  // the operation's related subtracts directly (issue #1079).
+  const gated = withoutUnreachableSubtracts(project, operationFace(project, operation))
+  const toolRecord = findOperationTool(gated, operation)
 
   if (!toolRecord) {
-    return { drafts: [], warnings: ['No tool assigned to this operation'] }
+    return { drafts: [], warnings: [{ code: 'noToolAssigned' }] }
   }
 
-  const tool = normalizeToolForProject(toolRecord, project)
+  const tool = normalizeToolForProject(toolRecord, gated)
   if (!(tool.diameter > 0)) {
-    return { drafts: [], warnings: ['Tool diameter must be greater than zero'] }
+    return { drafts: [], warnings: [{ code: 'toolDiameterPositive' }] }
   }
 
   if (operation.kind === 'edge_route_outside') {
-    return generateOutsideEdgeRestRegionDrafts(project, operation, tool.radius)
+    return generateOutsideEdgeRestRegionDrafts(gated, operation, tool.radius)
   }
 
-  const resolved = resolveInsideEdgeRegions(project, operation)
+  const resolved = resolveInsideEdgeRegions(gated, operation)
   const splitTargets = operation.target.source === 'features'
-    ? splitFeatureTargets(project, operation.target.featureIds)
+    ? splitFeatureTargets(gated, operation.target.featureIds)
     : null
   const regionMask = splitTargets ? buildRegionMask(splitTargets.regionFeatures) : null
   const drafts = generateAreaRestRegionDrafts(resolved, operation, tool.radius, regionMask)

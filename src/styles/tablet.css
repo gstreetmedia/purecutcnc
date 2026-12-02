@@ -37,6 +37,16 @@
   }
 }
 
+[data-shell-mode="tablet"] .appearance-control__trigger,
+[data-shell-mode="tablet-compact"] .appearance-control__trigger,
+[data-shell-mode="tablet"] .language-control__trigger,
+[data-shell-mode="tablet-compact"] .language-control__trigger {
+  width: var(--touch-target, 44px);
+  height: var(--touch-target, 44px);
+  min-width: var(--touch-target, 44px);
+  min-height: var(--touch-target, 44px);
+}
+
 /* ── Tablet layout: right panel becomes a slide-in drawer ─── */
 
 @media (pointer: coarse), (max-width: 960px) {
@@ -52,7 +62,7 @@
     flex-direction: column;
     background: var(--bg-elev-1);
     border-left: 1px solid var(--line);
-    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.45);
+    box-shadow: -8px 0 32px var(--shadow-strong);
     transform: translateX(100%);
     transition: transform 0.22s ease;
     /* Override the grid-area assignment from the narrow desktop breakpoint */
@@ -70,7 +80,7 @@
     position: fixed;
     inset: 0;
     z-index: 49;
-    background: rgba(0, 0, 0, 0.45);
+    background: var(--shadow-strong);
   }
 
   /* The main body no longer needs to reserve a column for the right panel */
@@ -173,12 +183,17 @@
   }
 }
 
-/* ── Touch targets: panel tabs ───────────────────────────── */
+/* ── Touch targets: panel tabs & pull-out handles ─────────── */
 
 @media (pointer: coarse) {
-  .panel-tab {
+  .panel-tab,
+  .panel-handle {
     min-height: var(--touch-target, 44px);
     font-size: 13px;
+  }
+
+  .panel-handle {
+    min-width: var(--touch-target, 44px);
   }
 }
 
@@ -220,11 +235,24 @@
   }
 }
 
+/* ── Touch target: Add-menu "not available" disclosure (#732) ── */
+
+@media (pointer: coarse) {
+  .cam-add-menu__unavailable .disclosure-section__header {
+    min-height: var(--touch-target, 44px);
+    font-size: 12px;
+  }
+}
+
 /* ── Touch targets: tree context menu + quick-op submenu ── */
 
 @media (pointer: coarse) {
   .feature-context-menu {
     min-width: 220px;
+    /* The same width cap the desktop menu has: a long refusal wraps in the
+       item instead of stretching the touch menu wider than the screen
+       (issue #1112 F2). */
+    max-width: 280px;
   }
 
   .feature-context-menu__item {
@@ -235,6 +263,126 @@
 
   .feature-context-menu__submenu-caret {
     font-size: 18px;
+  }
+
+  /* Heading, not a target — no 44px min-height, just a legible size. */
+  .feature-context-menu__group-label {
+    font-size: 12px;
+  }
+
+  /* A refused item's reason is a second line inside the item, so the item's
+     own 44px floor is not enough: `layout.css` gives `--reason` a 26px
+     min-height of its own, and that rule is later in the cascade (the sheet is
+     imported twice — once from `index.css`, once by `AppShell.tsx`), so the
+     reason rows landed at 39px. These rows are the ones a finger has to read
+     (#1112 F2), and the extra class carries the specificity to win. */
+  .feature-context-menu .feature-context-menu__item--reason {
+    min-height: var(--touch-target, 44px);
+  }
+
+  /* The tree's ⋮ is the touch route to that menu (right-click has no touch
+     equivalent). `.app-shell .tree-action-btn` floors it at 32px, which is
+     also the width it shrank to in a narrow drawer row. */
+  .app-shell .tree-row .tree-action-btn--more {
+    width: var(--touch-target, 44px);
+    min-width: var(--touch-target, 44px);
+    height: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
+  }
+}
+
+/* ── Touch targets: canvas workflow panels ──────────────────
+   A page-level workflow panel (every canned shape's creation and edit form,
+   the Turn/Polygon one included) is portalled to <body>, outside `.app-shell`,
+   so the shell's `.app-shell button/input` touch floor never reaches it and
+   every control keeps its desktop size. The rotary forms are the tallest of
+   these and the ones a tablet user fills in field by field (#1112 rt4-a). */
+
+@media (pointer: coarse) {
+  .canvas-workflow-panel__actions .tablet-cmd-btn {
+    height: var(--touch-target, 44px);
+  }
+
+  /* Icon-only actions (the Cancel ✕ / Create ✓ pair) stay square. */
+  .canvas-workflow-panel__actions .tablet-cmd-btn--icon {
+    width: var(--touch-target, 44px);
+  }
+
+  .canvas-workflow-panel--rotary .canvas-workflow-panel__field input,
+  .canvas-workflow-panel--rotary .ui-select__trigger,
+  .rotary-panel__profile-refresh {
+    height: var(--touch-target, 44px);
+  }
+}
+
+/* ── Touch targets: custom-select rows ──────────────────────
+   A picker's options are the list a finger picks from, so they are targets in
+   their own right: at the desktop 5px padding a one-line option is 24px. The
+   plain dropdown clips its overflow, so the taller rows also need the scroll
+   cap the detailed variant already has, or a long list (the chuck sizes) runs
+   past the bottom of the screen. */
+
+@media (pointer: coarse) {
+  .ui-select__dropdown {
+    max-height: min(48vh, 520px);
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .ui-select__option {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: var(--touch-target, 44px);
+  }
+}
+
+/* ── Touch targets: Properties and the simulation toolbar ──
+   These are shell chrome rather than a portalled panel, so their size comes
+   from `.app-shell button/input`'s `--control-hit-target` floor — which the
+   tablet override of that variable is meant to raise to 44px. It does not: the
+   same later `layout.css` import that costs the context menu its min-height
+   re-sets the variable to 40px at an equal specificity, so on a tablet these
+   controls are 40px, not 44. Setting the sizes here is the narrow fix; the
+   cascade itself is left alone (#1112 rt4-a). */
+
+@media (pointer: coarse) {
+  .properties-panel .properties-field input,
+  .properties-panel .properties-field .ui-select__trigger {
+    height: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
+  }
+
+  /* The Properties actions ("Edit turn…", "Edit sketch", "Delete clamp") are
+     40px: `.feat-btn` declares 28px and the shell floor lifts them to 40. */
+  .properties-panel .properties-actions .feat-btn,
+  .properties-panel .feat-btn {
+    height: auto;
+    min-height: var(--touch-target, 44px);
+  }
+
+  /* The simulation toolbar: its mode buttons and view-preset trigger are 40px
+     (and 34px inside the toggle), so they follow the token too. */
+  .viewport-presets .simulation-mode-toggle {
+    height: auto;
+    min-height: var(--touch-target, 44px);
+  }
+
+  .viewport-presets .simulation-mode-toggle__btn,
+  .viewport-presets .preset-btn {
+    height: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
+    min-width: var(--touch-target, 44px);
+  }
+
+  /* The command bar's Operations entry is a tablet's stand-in for the desktop
+     `»` panel handle — the tablet shell draws no panel handle at all — so it
+     is a surface control in its own right and follows the touch token instead
+     of the bar's 40px `.top-cmd-btn` height. The label already keeps its width
+     above the token; only the height had to be raised (#1112 rt4-a review F2). */
+  .top-command-bar .top-cmd-btn--operations {
+    height: var(--touch-target, 44px);
+    min-height: var(--touch-target, 44px);
   }
 }
 
@@ -282,7 +430,7 @@
   flex-direction: column;
   background: var(--bg-elev-1);
   border-left: 1px solid var(--line);
-  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.45);
+  box-shadow: -8px 0 32px var(--shadow-strong);
   transform: translateX(100%);
   transition: transform 0.22s ease;
   pointer-events: none;
@@ -378,8 +526,8 @@
   font-size: 10px;
   padding: 2px 6px;
   border-radius: 4px;
-  background: rgba(255, 165, 0, 0.2);
-  color: orange;
+  background: color-mix(in srgb, var(--warning-text) 20%, transparent);
+  color: var(--warning-text);
   font-family: monospace;
   margin-left: auto;
 }
@@ -400,7 +548,7 @@
   gap: 6px;
   padding: 6px;
   border-radius: 10px;
-  background: rgba(16, 24, 33, 0.88);
+  background: var(--surface-raised);
   border: 1px solid var(--line);
   backdrop-filter: blur(8px);
   pointer-events: auto;
@@ -428,25 +576,32 @@
 }
 
 .tablet-cmd-btn:active {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-sheen-strong);
 }
 
 .tablet-cmd-btn--active {
-  background: rgba(220, 165, 106, 0.18);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
   border-color: var(--accent);
   color: var(--accent-strong);
 }
 
 .tablet-cmd-btn--confirm {
-  background: rgba(60, 180, 60, 0.15);
-  border-color: rgba(60, 180, 60, 0.4);
-  color: #7ddf7d;
+  background: color-mix(in oklab, var(--add) 18%, var(--surface-raised));
+  border-color: color-mix(in oklab, var(--add) 72%, var(--line-strong));
+  color: var(--add);
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--add) 12%, transparent);
+}
+
+.tablet-cmd-btn--confirm:hover {
+  background: color-mix(in oklab, var(--add) 24%, var(--surface-raised));
+  border-color: var(--add);
 }
 
 .tablet-cmd-btn--cancel {
-  background: rgba(220, 60, 60, 0.12);
-  border-color: rgba(220, 60, 60, 0.35);
-  color: #df8080;
+  background: color-mix(in srgb, var(--danger-text) 12%, transparent);
+  border-color: color-mix(in srgb, var(--danger-text) 35%, transparent);
+  color: var(--danger-text);
 }
 
 .tablet-cmd-btn:disabled {
@@ -500,7 +655,7 @@
 }
 
 .top-command-bar__name:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-hover);
 }
 
 .top-command-bar__save-state {
@@ -538,7 +693,7 @@
 }
 
 .top-cmd-group--tabs {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-sheen);
   border-radius: 8px;
   padding: 2px;
 }
@@ -557,7 +712,7 @@
 }
 
 .top-cmd-btn:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
@@ -567,7 +722,7 @@
 }
 
 .top-cmd-btn--active {
-  background: rgba(220, 165, 106, 0.25);
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
   color: var(--accent-strong);
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
@@ -590,6 +745,39 @@
   height: 20px;
 }
 
+/* The bar also carries the workspace face control since issue #1112 rt5-a
+   (44 × 44, directly after the view switch), and at the tablet landscape widths
+   that matter — 1024 and 1180 — there is no slack left in it. What gives way is
+   only what was already giving way there: the spacing, and the project title,
+   which truncates anyway. No control loses its target, and the bar never grows
+   a second row for the face. Measured on a coarse-pointer layout (44px buttons):
+   1180 keeps every control inside the window; at 1024 the bar's content is
+   still wider than the window, as it already was before the face control
+   existed — the answer at that one width is the swipeable centre below, not a
+   new row, and the face control itself stays fully inside and unscrolled. */
+@media (max-width: 1200px) {
+  .top-command-bar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
+
+  .top-command-bar__center {
+    gap: 4px;
+  }
+
+  .top-command-bar__right {
+    gap: 4px;
+  }
+
+  .top-cmd-group--tabs {
+    padding: 1px;
+  }
+
+  .top-command-bar__name {
+    max-width: 72px;
+  }
+}
+
 /* On the narrowest tablet widths, compact the command bar instead of
    dropping buttons — a touch-only tablet has no Cmd/Ctrl+P or desktop menu,
    so every command (incl. Print Design) must stay reachable. Buttons keep
@@ -598,12 +786,7 @@
    swipe-scrollable ("safe center" keeps the left edge reachable) as a
    no-overlap safety net when 44px coarse-pointer targets overflow it. */
 @media (max-width: 1080px) {
-  .top-command-bar {
-    gap: 6px;
-  }
-
   .top-command-bar__center {
-    gap: 6px;
     justify-content: flex-start;
     justify-content: safe center;
     overflow-x: auto;
@@ -617,10 +800,6 @@
   .top-cmd-btn--operations {
     width: auto;
     padding: 0 8px;
-  }
-
-  .top-command-bar__name {
-    max-width: 90px;
   }
 }
 
@@ -645,9 +824,9 @@
 }
 
 .top-cmd-tab--active {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--surface-sheen-strong);
   color: var(--text);
-  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.25);
+  box-shadow: inset 0 0 0 1.5px var(--surface-sheen-strong);
 }
 
 /* ── Tool Rail (tablet) ────────────────────────────────── */
@@ -674,7 +853,7 @@
   align-items: center;
   gap: 2px;
   padding-bottom: 4px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid var(--surface-hover);
   width: 100%;
 }
 
@@ -704,12 +883,12 @@
 }
 
 .tool-rail__btn:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 .tool-rail__btn--active {
-  background: rgba(220, 165, 106, 0.28);
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
   color: var(--accent-strong);
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
@@ -756,7 +935,7 @@
   gap: 2px;
   padding: 2px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-sheen);
 }
 
 .tool-rail__target-btn {
@@ -773,21 +952,27 @@
 }
 
 .tool-rail__target-btn--active {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--surface-sheen-strong);
   color: var(--text);
-  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.3);
+  box-shadow: inset 0 0 0 1.5px var(--surface-sheen-strong);
+}
+
+.tool-rail__target-btn--line.tool-rail__target-btn--active {
+  background: color-mix(in srgb, var(--role-line) 20%, transparent);
+  color: var(--role-line-text);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--role-line) 40%, transparent);
 }
 
 .tool-rail__target-btn--region.tool-rail__target-btn--active {
-  background: rgba(100, 180, 255, 0.2);
-  color: #7ec4ff;
-  box-shadow: inset 0 0 0 1.5px rgba(100, 180, 255, 0.4);
+  background: color-mix(in srgb, var(--role-region) 20%, transparent);
+  color: var(--role-region-text);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--role-region) 40%, transparent);
 }
 
 .tool-rail__target-btn--construction.tool-rail__target-btn--active {
-  background: rgba(138, 154, 171, 0.2);
-  color: #a9b6c4;
-  box-shadow: inset 0 0 0 1.5px rgba(138, 154, 171, 0.4);
+  background: color-mix(in srgb, var(--role-construction) 20%, transparent);
+  color: var(--role-construction-text);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--role-construction) 40%, transparent);
 }
 
 .tool-rail__target-btn .icon-sprite {
@@ -807,7 +992,7 @@
   border-radius: 8px;
   background: var(--bg-elev-2);
   border: 1px solid var(--line);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 8px 24px var(--shadow-strong);
   z-index: 100;
 }
 
@@ -834,12 +1019,12 @@
 }
 
 .tool-rail__popover button:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 .tool-rail__popover button.tool-rail__popover-btn--active {
-  background: rgba(220, 165, 106, 0.22);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent-strong);
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
@@ -867,7 +1052,7 @@
   padding: 0 3px;
   border-radius: 7px;
   background: var(--accent);
-  color: #1a1a1a;
+  color: var(--on-accent);
   font-size: 9px;
   font-weight: 700;
   line-height: 14px;
@@ -884,7 +1069,7 @@
   border-radius: 10px;
   background: var(--bg-elev-2);
   border: 1px solid var(--line);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 28px var(--shadow-strong);
   z-index: 100;
   min-width: 180px;
 }
@@ -912,9 +1097,9 @@
 }
 
 .snap-popover-enable-btn--active {
-  background: rgba(60, 180, 60, 0.12);
-  border-color: rgba(60, 180, 60, 0.4);
-  color: #7ddf7d;
+  background: color-mix(in oklab, var(--add) 14%, var(--surface-raised));
+  border-color: color-mix(in oklab, var(--add) 62%, var(--line-strong));
+  color: var(--add);
 }
 
 .snap-popover-grid {
@@ -940,13 +1125,13 @@
 }
 
 .snap-popover-item:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 .snap-popover-item--active,
 .snap-popover-item--active:hover {
-  background: rgba(220, 165, 106, 0.18);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent-strong);
 }
 
@@ -981,7 +1166,7 @@
   flex-direction: column;
   background: var(--bg-elev-1);
   border-right: 1px solid var(--line);
-  box-shadow: 8px 0 32px rgba(0, 0, 0, 0.45);
+  box-shadow: 8px 0 32px var(--shadow-strong);
   transform: translateX(-100%);
   transition: transform 0.22s ease;
   pointer-events: none;
@@ -1033,17 +1218,15 @@
   display: inline-flex;
 }
 
-/* Hide centre workspace tabs header on tablet (view tabs are in the top command bar) */
-[data-shell-mode="tablet"] .centre-workspace > .panel-tabs-header,
-[data-shell-mode="tablet-compact"] .centre-workspace > .panel-tabs-header {
-  display: none;
-}
-
-/* With the tabs header hidden, the workspace grid (auto 1fr) would put the stage
-   in the auto row and collapse it.  Switch to a single-row stretch layout. */
+/* The tablet shell draws no workspace header row at all: its view tabs and its
+   face control both live in the top command bar (issue #1112 rt5-a, item 37), so
+   the centre panel starts at the stage and nothing is left behind above it.
+   `.panel`'s two-row grid would otherwise put the stage in the `auto` row, which
+   has no content of its own to size by (the views are absolutely positioned) —
+   the tablet keeps one fixed row instead of an empty one. */
 [data-shell-mode="tablet"] .centre-workspace,
 [data-shell-mode="tablet-compact"] .centre-workspace {
-  grid-template-rows: 1fr;
+  grid-template-rows: minmax(0, 1fr);
 }
 
 /* ── Drag grip handle (tablet only) ──────────────────────── */
@@ -1108,8 +1291,42 @@
   font-size: 11px;
 }
 
-.app-statusbar--tablet-expanded {
+[data-shell-mode="tablet"] .app-statusbar--tablet-expanded,
+[data-shell-mode="tablet-compact"] .app-statusbar--tablet-expanded {
+  position: relative;
+  z-index: 6;
+  height: max-content;
+  min-height: var(--touch-target, 44px);
+  max-height: none;
+  align-content: flex-start;
   flex-wrap: wrap;
+  overflow: visible;
+  white-space: normal;
+}
+
+[data-shell-mode="tablet"] .app-statusbar--tablet-expanded .statusbar-visibility,
+[data-shell-mode="tablet-compact"] .app-statusbar--tablet-expanded .statusbar-visibility {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+[data-shell-mode="tablet"] .app-statusbar--tablet-expanded .statusbar-toggle,
+[data-shell-mode="tablet-compact"] .app-statusbar--tablet-expanded .statusbar-toggle {
+  height: var(--touch-target, 44px);
+  min-height: var(--touch-target, 44px);
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+[data-shell-mode="tablet"] .app-statusbar--tablet-expanded .statusbar-units,
+[data-shell-mode="tablet-compact"] .app-statusbar--tablet-expanded .statusbar-units,
+[data-shell-mode="tablet"] .app-statusbar--tablet-expanded .statusbar-stock-dimensions,
+[data-shell-mode="tablet-compact"] .app-statusbar--tablet-expanded .statusbar-stock-dimensions {
+  height: var(--touch-target, 44px);
+  min-height: var(--touch-target, 44px);
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .app-statusbar--tablet-compact .statusbar-expand-btn,
@@ -1122,14 +1339,14 @@
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--status-text);
   cursor: pointer;
   font-size: 10px;
   flex-shrink: 0;
 }
 
 .statusbar-expand-btn:active {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--surface-sheen-strong);
 }
 
 .statusbar-visibility--hidden {
@@ -1155,7 +1372,7 @@
   height: 22px;
   padding: 0 6px;
   border-radius: 11px;
-  background: rgba(220, 165, 106, 0.2);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
   color: var(--accent-strong);
   font-size: 11px;
   font-weight: 700;
@@ -1208,7 +1425,7 @@
   .dialog {
     max-width: min(560px, 92vw);
     max-height: 88vh;
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   /* Machine editor needs room for its two-column layout (form + JSON/help). */
@@ -1260,6 +1477,56 @@
   }
 }
 
+/* ── Tool Library import dialog ──────────────────────────── */
+
+@media (pointer: coarse) {
+  .tl-row {
+    min-height: 52px;
+    padding: 10px 16px;
+  }
+
+  .tl-row__check {
+    width: 24px;
+    height: 24px;
+  }
+
+  .tl-search-input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .tl-filter-selects .ui-select__trigger {
+    height: 44px;
+    font-size: 15px;
+  }
+}
+
+[data-shell-mode="tablet"] .dialog--tool-library,
+[data-shell-mode="tablet-compact"] .dialog--tool-library {
+  max-width: 100%;
+  max-height: 100vh;
+  border-radius: 0;
+  border: none;
+}
+
+[data-shell-mode="tablet"] .tl-filters,
+[data-shell-mode="tablet-compact"] .tl-filters {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 14px 16px;
+}
+
+[data-shell-mode="tablet"] .tl-filter-selects,
+[data-shell-mode="tablet-compact"] .tl-filter-selects {
+  flex-wrap: wrap;
+}
+
+[data-shell-mode="tablet"] .tl-filter-selects .ui-select,
+[data-shell-mode="tablet-compact"] .tl-filter-selects .ui-select {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ── Tablet portrait rotate overlay ─────────────────────── */
 
 .tablet-rotate-overlay {
@@ -1277,7 +1544,7 @@
     position: fixed;
     inset: 0;
     z-index: 99999;
-    background: #0b1219;
+    background: var(--surface-subtle);
     color: var(--text-dim);
     font-size: 18px;
     text-align: center;

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import { snapModelPlacementTarget } from '../../store/helpers/modelPlacement'
+import { getStockBounds } from '../../types/project'
 import { useEffect, useRef, type MutableRefObject } from 'react'
 import type { SnapMode, SnapSettings } from '../../sketch/snapping'
 import type {
@@ -29,11 +31,15 @@ import { resolveSketchSnap } from './snappingHelpers'
 import type { ResolvedSnap } from './snappingHelpers'
 import { pointsEqual } from './hitTest'
 import type { ViewTransform } from './viewTransform'
+import { referenceProjectFeatures } from '../../store/helpers/referenceFeatures'
+import type { ReferencePickIntent } from './referencePickIntent'
 
 const SNAP_LABEL_VISIBLE_MS = 2500
 
 export interface SnapPreviewCtx {
   snapSettingsRef: MutableRefObject<SnapSettings>
+  getReferencePickIntent: () => ReferencePickIntent
+  showOtherSide: () => boolean
   projectRef: MutableRefObject<Project>
   selectionRef: MutableRefObject<SelectionState>
   pendingMoveRef: MutableRefObject<PendingMoveTool | null>
@@ -62,6 +68,8 @@ export function useSnapPreview(ctx: SnapPreviewCtx): UseSnapPreviewReturn {
   const {
     snapSettingsRef,
     projectRef,
+    getReferencePickIntent,
+    showOtherSide,
     selectionRef,
     pendingMoveRef,
     pendingTransformRef,
@@ -177,11 +185,18 @@ export function useSnapPreview(ctx: SnapPreviewCtx): UseSnapPreviewReturn {
         ? selection.selectedNode.clampId
         : null
 
+    const modelBounds = pendingMoveRef.current?.modelPlacementBounds
+    if (modelBounds) {
+      const target = snapModelPlacementTarget(getStockBounds(projectRef.current.stock), modelBounds, rawPoint, snapSettingsRef.current, vt.scale)
+      if (target) return { ...target, rawPoint }
+    }
     return resolveSketchSnap({
       rawPoint,
       vt,
       snapSettings: snapSettingsRef.current,
       project: projectRef.current,
+      referenceFeatures: getReferencePickIntent()
+        ? referenceProjectFeatures(projectRef.current, showOtherSide()) : undefined,
       referencePoint: currentSnapReferencePoint(),
       excludeFeatureId,
       excludeTabId,

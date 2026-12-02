@@ -28,6 +28,7 @@ import type { SelectionState, SketchEditTool } from '../../store/types'
 import { chamferDistanceFromPoint, filletRadiusFromPoint } from '../../store/helpers/referenceTransforms'
 import type { Point, Project } from '../../types/project'
 import { formatLength, parseLengthInput } from '../../utils/units'
+import { resolveFeatureInstance } from '../../store/helpers/resolveFeatures'
 
 export interface FilletWorkflowCtx {
   projectRef: MutableRefObject<Project>
@@ -50,6 +51,12 @@ export interface FilletWorkflow {
   enterFilletRadiusEdit: () => void
   commitFilletDimension: () => void
   cancelFilletDimension: () => void
+  /**
+   * Close the radius editor and keep the picked corner (issue #556): Escape
+   * leaves the narrowest scope, so the corner pick survives and the preview
+   * falls back to the pointer-derived radius.
+   */
+  dismissFilletDimension: () => void
 }
 
 export function useFilletWorkflow(ctx: FilletWorkflowCtx): FilletWorkflow {
@@ -115,7 +122,7 @@ export function useFilletWorkflow(ctx: FilletWorkflowCtx): FilletWorkflow {
     if (!pending || !preview) return
     const featureId = selectionRef.current.selectedFeatureId
     if (!featureId) return
-    const feature = projectRef.current.features.find((f) => f.id === featureId) ?? null
+    const feature = resolveFeatureInstance(projectRef.current, featureId)
     if (!feature) return
     const units = projectRef.current.meta.units
     const radius = selectionRef.current.sketchEditTool === 'chamfer'
@@ -156,6 +163,14 @@ export function useFilletWorkflow(ctx: FilletWorkflowCtx): FilletWorkflow {
     scheduleDraw()
   }
 
+  function dismissFilletDimension() {
+    // Keep pendingSketchFilletRef so the picked corner stays active; the next
+    // pointer move recomputes sketchEditPreviewRef from the live pointer.
+    sketchEditPreviewRef.current = null
+    setFilletDimensionEdit(null)
+    scheduleDraw()
+  }
+
   return {
     filletDimensionEdit,
     setFilletDimensionEdit,
@@ -167,5 +182,6 @@ export function useFilletWorkflow(ctx: FilletWorkflowCtx): FilletWorkflow {
     enterFilletRadiusEdit,
     commitFilletDimension,
     cancelFilletDimension,
+    dismissFilletDimension,
   }
 }

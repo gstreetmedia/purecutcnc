@@ -15,6 +15,8 @@
  */
 
 import { parseFontJson } from './fontData'
+import { cleanOutlineContour } from './outlineContours'
+import { arcBaseline, bendShapesToBaseline, pathBaseline, type BendResult, type TextTemplateBounds } from './baseline'
 import helvetikerRegular from 'three/examples/fonts/helvetiker_regular.typeface.json'
 import helvetikerBold from 'three/examples/fonts/helvetiker_bold.typeface.json'
 import optimerRegular from 'three/examples/fonts/optimer_regular.typeface.json'
@@ -36,7 +38,10 @@ import {
   type SketchProfile,
   type TextFontId,
   type TextFontStyle,
+  type TextLayout,
 } from '../types/project'
+import { clonePoint, cloneProfile, transformProfile, translateProfile } from '../geometry/profile'
+import { isCannedFeature, resolveCannedShapeProfiles, resolveCannedShapeShapes } from '../cannedShapes'
 
 export interface TextToolConfig {
   text: string
@@ -44,6 +49,19 @@ export interface TextToolConfig {
   fontId: TextFontId
   size: number
   operation: FeatureOperation
+  /** Curved baseline. Absent/null is the straight horizontal run. */
+  layout?: TextLayout | null
+}
+
+/**
+ * What a layout did to the run, for the workflow panel to report: the uniform
+ * scale `fit: 'fill'` applied, and whether a `natural` run outgrew its span.
+ */
+export interface TextLayoutMeasure {
+  scale: number
+  runLength: number
+  span: number
+  overflows: boolean
 }
 
 export interface GeneratedTextShape {
@@ -72,14 +90,8 @@ interface TextFontDefinition {
 
 interface TextTemplate {
   shapes: GeneratedTextShape[]
-  bounds: {
-    minX: number
-    maxX: number
-    minY: number
-    maxY: number
-    width: number
-    height: number
-  }
+  bounds: TextTemplateBounds
+  layoutMeasure: TextLayoutMeasure | null
 }
 
 const DEFAULT_TEXT = 'TEXT'
@@ -209,6 +221,7 @@ export function defaultTextToolConfig(units: 'mm' | 'inch'): TextToolConfig {
     fontId: 'simple_stroke',
     size: units === 'inch' ? 0.4 : 10,
     operation: 'subtract',
+    layout: null,
   }
 }
 
@@ -230,10 +243,6 @@ export function defaultFontIdForStyle(style: TextFontStyle): TextFontId {
     return 'helvetiker_bold'
   }
   return 'simple_stroke'
-}
-
-function clonePoint(point: Point): Point {
-  return { x: point.x, y: point.y }
 }
 
 function lineProfile(points: Point[]): SketchProfile | null {
@@ -267,16 +276,6 @@ function closedProfile(points: Point[]): SketchProfile | null {
     segments: [...unique.slice(1).map((point) => ({ type: 'line' as const, to: clonePoint(point) })), { type: 'line' as const, to: clonePoint(unique[0]) }],
     closed: true,
   }
-}
-
-function signedArea(points: Point[]): number {
-  let area = 0
-  for (let index = 0; index < points.length; index += 1) {
-    const current = points[index]
-    const next = points[(index + 1) % points.length]
-    area += current.x * next.y - next.x * current.y
-  }
-  return area * 0.5
 }
 
 function normalizeClosedPoints(points: Point[]): Point[] {
@@ -408,7 +407,14 @@ function outlineProfilesFromFont(text: string, size: number, fontId: TextFontId)
       glyphIndex: gIdx,
       glyphChar,
     }))
-    .filter(({ profile }) => Math.abs(signedArea(profileVertices(profile))) > size * size * 0.001)
+    .flatMap(({ profile, depth, glyphIndex: gIdx, glyphChar }) =>
+      cleanOutlineContour(profileVertices(profile), size).flatMap((points) => {
+        const cleanedProfile = closedProfile(points)
+        return cleanedProfile
+          ? [{ profile: cleanedProfile, depth, glyphIndex: gIdx, glyphChar }]
+          : []
+      }),
+    )
 }
 
 function normalizeText(text: string): string {
@@ -444,24 +450,6 @@ interface PositionedGlyph {
 
 const textShapeCache = new Map<string, TextTemplate>()
 
-function cloneProfile(profile: SketchProfile): SketchProfile {
-  return {
-    ...profile,
-    start: clonePoint(profile.start),
-    segments: profile.segments.map((segment) => ({
-      ...segment,
-      to: clonePoint(segment.to),
-      ...(segment.type === 'arc' ? { center: clonePoint(segment.center) } : {}),
-      ...(segment.type === 'bezier'
-        ? {
-          control1: clonePoint(segment.control1),
-          control2: clonePoint(segment.control2),
-        }
-        : {}),
-    })),
-  }
-}
-
 function layoutGlyphs(text: string, size: number, anchor: Point): PositionedGlyph[] {
   const normalized = normalizeText(text)
   const lines = normalized.split('\n')
@@ -489,44 +477,6 @@ function layoutGlyphs(text: string, size: number, anchor: Point): PositionedGlyp
 function displayLabelForText(text: string): string {
   const normalized = normalizeText(text).replace(/\s+/g, ' ').trim()
   return normalized.length > 24 ? `${normalized.slice(0, 24)}…` : normalized
-}
-
-function translateProfile(profile: SketchProfile, dx: number, dy: number): SketchProfile {
-  return {
-    ...profile,
-    start: { x: profile.start.x + dx, y: profile.start.y + dy },
-    segments: profile.segments.map((segment) => ({
-      ...segment,
-      to: { x: segment.to.x + dx, y: segment.to.y + dy },
-      ...(segment.type === 'arc'
-        ? { center: { x: segment.center.x + dx, y: segment.center.y + dy } }
-        : {}),
-      ...(segment.type === 'bezier'
-        ? {
-          control1: { x: segment.control1.x + dx, y: segment.control1.y + dy },
-          control2: { x: segment.control2.x + dx, y: segment.control2.y + dy },
-        }
-        : {}),
-    })),
-  }
-}
-
-function transformProfile(profile: SketchProfile, mapPoint: (point: Point) => Point): SketchProfile {
-  return {
-    ...profile,
-    start: mapPoint(profile.start),
-    segments: profile.segments.map((segment) => ({
-      ...segment,
-      to: mapPoint(segment.to),
-      ...(segment.type === 'arc' ? { center: mapPoint(segment.center) } : {}),
-      ...(segment.type === 'bezier'
-        ? {
-          control1: mapPoint(segment.control1),
-          control2: mapPoint(segment.control2),
-        }
-        : {}),
-    })),
-  }
 }
 
 function buildTextTemplate(config: TextToolConfig): TextTemplate {
@@ -570,39 +520,82 @@ function buildTextTemplate(config: TextToolConfig): TextTemplate {
           })
         })()
 
-  const profiles = shapes.map((shape) => shape.profile)
-  const bounds =
-    profiles.length > 0
-      ? profiles
-        .map((profile) => getProfileBounds(profile))
-        .reduce(
-          (acc, next) => ({
-            minX: Math.min(acc.minX, next.minX),
-            maxX: Math.max(acc.maxX, next.maxX),
-            minY: Math.min(acc.minY, next.minY),
-            maxY: Math.max(acc.maxY, next.maxY),
-          }),
-          { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity },
-        )
-      : { minX: 0, maxX: config.size, minY: 0, maxY: config.size }
+  const straightBounds = templateBounds(shapes, config.size)
+  const bent = bendToLayout(shapes, straightBounds, config.layout)
 
   return {
-    shapes: shapes.map((shape) => ({ ...shape, profile: cloneProfile(shape.profile) })),
-    bounds: {
-      ...bounds,
-      width: Math.max(bounds.maxX - bounds.minX, config.size * 0.1),
-      height: Math.max(bounds.maxY - bounds.minY, config.size * 0.1),
-    },
+    shapes: (bent?.shapes ?? shapes).map((shape) => ({ ...shape, profile: cloneProfile(shape.profile) })),
+    bounds: bent ? templateBounds(bent.shapes, config.size) : straightBounds,
+    layoutMeasure: bent
+      ? { scale: bent.scale, runLength: bent.runLength, span: bent.span, overflows: bent.overflows }
+      : null,
   }
 }
 
+function templateBounds(shapes: GeneratedTextShape[], size: number): TextTemplateBounds {
+  const bounds = shapes.length > 0
+    ? shapes
+      .map((shape) => getProfileBounds(shape.profile))
+      .reduce((acc, next) => ({
+        minX: Math.min(acc.minX, next.minX),
+        maxX: Math.max(acc.maxX, next.maxX),
+        minY: Math.min(acc.minY, next.minY),
+        maxY: Math.max(acc.maxY, next.maxY),
+      }))
+    : { minX: 0, maxX: size, minY: 0, maxY: size }
+
+  return {
+    ...bounds,
+    width: Math.max(bounds.maxX - bounds.minX, size * 0.1),
+    height: Math.max(bounds.maxY - bounds.minY, size * 0.1),
+  }
+}
+
+/**
+ * Bend a straight run onto the configured baseline. Returns null for the
+ * straight case and for a layout that cannot produce a usable curve (zero
+ * radius, an empty guide, crossed offsets) — the caller then keeps the straight
+ * run rather than emitting NaN geometry.
+ */
+function bendToLayout(
+  shapes: GeneratedTextShape[],
+  bounds: TextTemplateBounds,
+  layout: TextLayout | null | undefined,
+): (BendResult<GeneratedTextShape> & { span: number }) | null {
+  if (!layout) return null
+
+  const baseline = layout.kind === 'arc'
+    ? arcBaseline(layout.center, layout.radius, layout.angleDegrees, layout.sweepDegrees, layout.direction)
+    : pathBaseline(layout.path, layout.startOffset, layout.endOffset, layout.anchor, layout.reversed)
+  if (!baseline) return null
+
+  // The run always sits on the outside of the curve. Which edge that is flips
+  // with the direction of travel, so `cw` lands the run's bottom on the arc
+  // (text over the top of a circle) and `ccw` lands its top (text under the
+  // bottom, hanging below the curve rather than sitting inside the ring).
+  const attach = (layout.kind === 'arc' ? layout.direction === 'ccw' : layout.reversed)
+    ? 'top'
+    : 'bottom'
+
+  const bent = bendShapesToBaseline(shapes, bounds, baseline, layout.anchor, layout.fit, layout.orientation, attach)
+  return { ...bent, span: baseline.span }
+}
+
 function getTextTemplate(config: TextToolConfig): TextTemplate {
-  const cacheKey = `${config.style}|${config.fontId}|${config.operation}|${config.size}|${normalizeText(config.text)}`
+  const cacheKey = [
+    config.style,
+    config.fontId,
+    config.operation,
+    config.size,
+    layoutCacheKey(config.layout),
+    normalizeText(config.text),
+  ].join('|')
   const cached = textShapeCache.get(cacheKey)
   if (cached) {
     return {
       shapes: cached.shapes.map((shape) => ({ ...shape, profile: cloneProfile(shape.profile) })),
       bounds: { ...cached.bounds },
+      layoutMeasure: cached.layoutMeasure ? { ...cached.layoutMeasure } : null,
     }
   }
 
@@ -611,12 +604,137 @@ function getTextTemplate(config: TextToolConfig): TextTemplate {
   return {
     shapes: template.shapes.map((shape) => ({ ...shape, profile: cloneProfile(shape.profile) })),
     bounds: { ...template.bounds },
+    layoutMeasure: template.layoutMeasure ? { ...template.layoutMeasure } : null,
   }
+}
+
+/**
+ * A layout has to take part in the cache key, or two runs that differ only in
+ * their curve would collide and render each other's geometry. A baked path is
+ * summarised by its measurable shape rather than every control point, which is
+ * enough to separate distinct guides without building a huge key.
+ */
+/**
+ * Cache key for a laid-out template.
+ *
+ * Every value the bend actually reads has to appear here. The arc's `center`
+ * was missing, and because a template is built in the layout's own space rather
+ * than normalised to the origin, two arcs differing only in centre collided:
+ * the second run silently reused the first one's geometry and then got shifted
+ * again by its frame, so applying an arc landed the text somewhere else
+ * entirely. The path's geometry is fingerprinted point by point for the same
+ * reason — a length-and-count summary let two different guides collide.
+ */
+function layoutCacheKey(layout: TextLayout | null | undefined): string {
+  if (!layout) return 'straight'
+  const shared = `${layout.anchor}|${layout.fit}|${layout.orientation}`
+  if (layout.kind === 'arc') {
+    return [
+      'arc',
+      layout.center.x,
+      layout.center.y,
+      layout.radius,
+      layout.angleDegrees,
+      layout.sweepDegrees,
+      layout.direction,
+      shared,
+    ].join('|')
+  }
+  const { start, segments, closed } = layout.path
+  return [
+    'path',
+    layout.startOffset,
+    layout.endOffset,
+    layout.reversed,
+    shared,
+    closed,
+    start.x,
+    start.y,
+    ...segments.flatMap((segment) => (
+      segment.type === 'line'
+        ? ['l', segment.to.x, segment.to.y]
+        : segment.type === 'bezier'
+          ? ['b', segment.to.x, segment.to.y, segment.control1.x, segment.control1.y, segment.control2.x, segment.control2.y]
+          : ['a', segment.to.x, segment.to.y, segment.center.x, segment.center.y, segment.clockwise]
+    )),
+  ].join('|')
+}
+
+/**
+ * Width of the run laid out straight, before any baseline bends it. The
+ * workflow panel needs it to propose a radius and a sweep that make the first
+ * preview look like an arc rather than a hairline or a full ring.
+ */
+export function straightTextRunWidth(config: TextToolConfig): number {
+  return getTextTemplate({ ...config, layout: null }).bounds.width
+}
+
+/** What the configured layout did to the run — for the workflow panel to report. */
+export function measureTextLayout(config: TextToolConfig): TextLayoutMeasure | null {
+  return getTextTemplate(config).layoutMeasure
 }
 
 export function getTextFrameProfile(config: TextToolConfig, anchor: Point): SketchProfile {
   const template = getTextTemplate(config)
   return rectProfile(anchor.x + template.bounds.minX, anchor.y + template.bounds.minY, template.bounds.width, template.bounds.height)
+}
+
+/**
+ * Re-fit a text frame after the run's own metrics changed.
+ *
+ * The frame is the only thing setting a run's proportions — `resolveTextFeatureShapes`
+ * maps the template's bbox onto it — so a frame left over from the previous string
+ * squeezes or smears the new glyphs (#722). Height is the invariant, because a text
+ * size *is* a height: the frame keeps its height and its width is solved from the
+ * new template's natural aspect.
+ *
+ * A frame someone deliberately stretched has to keep that stretch, so the factor is
+ * the ratio of the two *natural* aspects and nothing else. That leaves the frame's
+ * own aspect-to-natural ratio untouched: an untouched frame lands exactly on
+ * natural, and one stretched 1.3x wide stays 1.3x wide across the edit.
+ *
+ * The resize runs in the frame's own basis — the same `profileVertices()` corners
+ * `resolveTextFeatureShapes` maps the template through — anchored at the local
+ * origin, so the run grows to the right the way typing does and a linked instance's
+ * placement and rotation are untouched.
+ *
+ * Both configs are measured straight, since a stored frame is always the straight
+ * run's: a curved instance derives its frame from the bent template in
+ * `resolveFeatureRow` rather than reading this one.
+ */
+export function refitTextFrameProfile(
+  profile: SketchProfile,
+  before: TextToolConfig,
+  after: TextToolConfig,
+): SketchProfile {
+  const previous = getTextTemplate({ ...before, layout: null }).bounds
+  const next = getTextTemplate({ ...after, layout: null }).bounds
+  const scale = (next.width * previous.height) / (next.height * previous.width)
+  if (!Number.isFinite(scale) || Math.abs(scale - 1) < 1e-9) {
+    return profile
+  }
+
+  const vertices = profileVertices(profile)
+  if (vertices.length < 4) {
+    return profile
+  }
+  const origin = vertices[0]
+  const xAxis = { x: vertices[1].x - origin.x, y: vertices[1].y - origin.y }
+  const yAxis = { x: vertices[3].x - origin.x, y: vertices[3].y - origin.y }
+  const det = xAxis.x * yAxis.y - xAxis.y * yAxis.x
+  if (Math.abs(det) < 1e-12) {
+    return profile
+  }
+
+  // Scale the frame's own u coordinate and leave v alone, so a corner at
+  // `origin + u * xAxis + v * yAxis` lands at `origin + u * scale * xAxis + v * yAxis`.
+  return transformProfile(profile, (point) => {
+    const u = ((point.x - origin.x) * yAxis.y - (point.y - origin.y) * yAxis.x) / det
+    return {
+      x: point.x + xAxis.x * u * (scale - 1),
+      y: point.y + xAxis.y * u * (scale - 1),
+    }
+  })
 }
 
 export function generateTextShapes(config: TextToolConfig, anchor: Point): GeneratedTextShape[] {
@@ -647,6 +765,7 @@ export function resolveTextFeatureShapes(feature: SketchFeature): GeneratedTextS
     fontId: feature.text.fontId,
     size: feature.text.size,
     operation: feature.operation,
+    layout: feature.textLayout ?? null,
   }
   const template = getTextTemplate(config)
   const origin = frameVertices[0]
@@ -676,9 +795,62 @@ export function resolveTextFeatureShapes(feature: SketchFeature): GeneratedTextS
 }
 
 export function getFeatureGeometryProfiles(feature: SketchFeature): SketchProfile[] {
-  return isTextFeature(feature)
-    ? resolveTextFeatureShapes(feature).map((shape) => shape.profile)
-    : [feature.sketch.profile]
+  if (isTextFeature(feature)) {
+    return resolveTextFeatureShapes(feature).map((shape) => shape.profile)
+  }
+  if (isCannedFeature(feature)) {
+    const profiles = resolveCannedShapeProfiles(feature)
+    // An unregistered kind (a file from a later build) keeps its stored frame
+    // visible instead of vanishing; the parameters still round-trip untouched.
+    return profiles.length > 0 ? profiles : [feature.sketch.profile]
+  }
+  return [feature.sketch.profile]
+}
+
+/**
+ * A feature's generated pieces, each with its resolved operation. Plain
+ * features are one shape; Text and canned shapes resolve into several, and
+ * their holes carry the inverse of the feature's operation (issue #861/#1112).
+ */
+export interface FeatureGeometryShape {
+  profile: SketchProfile
+  operation: SketchFeature['operation']
+  name?: string
+}
+
+export function resolveFeatureGeometryShapes(feature: SketchFeature): FeatureGeometryShape[] {
+  if (isTextFeature(feature)) {
+    return resolveTextFeatureShapes(feature).map((shape) => ({
+      profile: shape.profile,
+      operation: shape.operation,
+      name: shape.name,
+    }))
+  }
+  if (isCannedFeature(feature)) {
+    return resolveCannedShapeShapes(feature).map((shape) => ({
+      profile: shape.profile,
+      operation: shape.operation,
+      name: shape.name,
+    }))
+  }
+  return [{ profile: feature.sketch.profile, operation: feature.operation }]
+}
+
+/**
+ * Whether any shape this feature resolves into has `operation`. A plain feature
+ * is its own single shape; a text feature resolves into glyph outlines carrying
+ * its operation and counters carrying the inverse — so an add text's counters
+ * are subtracts an inside route or pocket can target (issue #861). Canned
+ * shapes follow the same nesting rule (issue #1112).
+ */
+export function featureHasShapeWithOperation(feature: SketchFeature, operation: SketchFeature['operation']): boolean {
+  if (isTextFeature(feature)) {
+    return resolveTextFeatureShapes(feature).some((shape) => shape.operation === operation)
+  }
+  if (isCannedFeature(feature)) {
+    return resolveCannedShapeShapes(feature).some((shape) => shape.operation === operation)
+  }
+  return feature.operation === operation
 }
 
 export function featureHasClosedGeometry(feature: SketchFeature): boolean {
@@ -711,6 +883,21 @@ export function expandFeatureGeometry(feature: SketchFeature, includeSynthetic =
       name: feature.name,
       kind: 'composite',
       text: null,
+      sketch: {
+        ...feature.sketch,
+        profile: shape.profile,
+      },
+      operation: shape.operation,
+    }))
+  }
+
+  if (isCannedFeature(feature)) {
+    return resolveCannedShapeShapes(feature).map((shape, index) => ({
+      ...feature,
+      id: `${feature.id}:canned:${index}`,
+      name: feature.name,
+      kind: 'composite',
+      canned: null,
       sketch: {
         ...feature.sketch,
         profile: shape.profile,

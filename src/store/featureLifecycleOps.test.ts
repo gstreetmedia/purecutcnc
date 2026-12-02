@@ -30,10 +30,15 @@ import {
   type Project,
   type SketchFeature,
   type Stock,
+  type Tab,
 } from '../types/project'
 import { useProjectStore } from './projectStore'
+import { resolveFeatureInstance, resolvedProjectFeatures } from './helpers/resolveFeatures'
 import type { ProjectStore } from './types'
 import { getProfileBounds } from '../types/project'
+import { flattenProfile } from '../engine/toolpaths/geometry'
+import { tabLayoutFreeFraction, toolCentreContours } from '../engine/toolpaths/tabs'
+import { defaultFontIdForStyle, defaultTextToolConfig, resolveTextFeatureShapes } from '../text'
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -51,6 +56,8 @@ function resetStore(project?: Project): void {
     selection: {
       selectedFeatureIds: [],
       selectedFeatureId: null,
+      selectedTabIds: [],
+      selectedClampIds: [],
       selectedNode: null,
       mode: 'feature' as const,
       sketchEditTool: null,
@@ -73,7 +80,7 @@ function getProject(): Project {
 }
 
 function getFeatures(): SketchFeature[] {
-  return getProject().features
+  return resolvedProjectFeatures(getProject())
 }
 
 // ── Test runner ──────────────────────────────────────────────────────
@@ -246,6 +253,41 @@ test('setStockSourceFeature: sets feature as stock source, removes from tree', (
   assert(getFeatures().length === 0, 'feature should be removed from feature list when set as stock source')
 })
 
+test('linked definition edits refresh feature-based stock geometry', () => {
+  resetStore()
+  const store = useProjectStore.getState()
+  store.addRectFeature('StockSource', 0, 0, 250, 150, 30)
+
+  const project = getProject()
+  const source = project.features[0]
+  const sibling = {
+    ...source,
+    id: 'linked-stock-editor',
+    name: 'Linked stock editor',
+  }
+  useProjectStore.setState({
+    project: {
+      ...project,
+      features: [...project.features, sibling],
+      featureTree: [...project.featureTree, { type: 'feature' as const, featureId: sibling.id }],
+    },
+  } as unknown as Partial<ProjectStore>)
+
+  store.setStockSourceFeature(source.id)
+  const resolvedSibling = resolveFeatureInstance(getProject(), sibling.id)
+  assert(resolvedSibling !== null, 'linked sibling should resolve')
+  store.updateFeature(sibling.id, {
+    sketch: {
+      ...resolvedSibling.sketch,
+      profile: rectProfile(0, 0, 320, 180),
+    },
+  })
+
+  const bounds = getProfileBounds(getProject().stock.profile)
+  assert(approx(bounds.maxX - bounds.minX, 320), 'stock width should follow the shared definition edit')
+  assert(approx(bounds.maxY - bounds.minY, 180), 'stock height should follow the shared definition edit')
+})
+
 test('setStockSourceFeature(null): restores feature and resets to rect stock', () => {
   resetStore()
   const store = useProjectStore.getState()
@@ -331,6 +373,223 @@ test('autoPlaceTabsForOperation creates tabs for edge_route_outside', () => {
   for (const tab of tabs) {
     assert(tab.w > 0 && tab.h > 0, `tab should have positive dimensions, got w=${tab.w}, h=${tab.h}`)
   }
+})
+
+test('autoPlaceTabsForOperation commits the entire tab set as one undo step', () => {
+  resetStore()
+  const store = useProjectStore.getState()
+  store.addRectFeature('Part', 10, 10, 50, 40, 5)
+  const feature = getFeatures()[0]
+  const tool = { ...defaultTool('mm', 1), id: 't1', name: '6mm endmill', diameter: 6 }
+  useProjectStore.setState({
+    project: { ...getProject(), tools: [tool] },
+  } as unknown as Partial<ProjectStore>)
+  const operationId = store.addOperation('edge_route_outside', 'rough', {
+    source: 'features',
+    featureIds: [feature.id],
+  })
+  assert(operationId !== null, 'edge route operation should be created')
+
+  const existingTab: Tab = {
+    id: 'tb-existing', name: 'Existing', x: 200, y: 200, w: 6, h: 6,
+    z_top: 3, z_bottom: 0, visible: true, shape: 'rect',
+  }
+  useProjectStore.setState({
+    project: { ...getProject(), tabs: [existingTab] },
+  } as unknown as Partial<ProjectStore>)
+  const historyBefore = useProjectStore.getState().history.past.length
+  const tabsBefore = JSON.stringify(getProject().tabs)
+
+  store.autoPlaceTabsForOperation(operationId)
+  const tabsAfter = JSON.stringify(getProject().tabs)
+  assert(getProject().tabs.length > 2, 'one click should generate multiple tabs')
+  assert(useProjectStore.getState().history.past.length === historyBefore + 1,
+    'the complete generated set should add exactly one undo step')
+
+  store.undo()
+  assert(JSON.stringify(getProject().tabs) === tabsBefore, 'undo should restore only the pre-existing tab')
+  assert(getProject().operations.some((operation) => operation.id === operationId),
+    'undo should preserve the edge route operation')
+
+  const futureBefore = useProjectStore.getState().history.future.length
+  store.autoPlaceTabsForOperation('missing-operation')
+  assert(JSON.stringify(getProject().tabs) === tabsBefore, 'failed placement should leave tabs unchanged')
+  assert(useProjectStore.getState().history.future.length === futureBefore,
+    'failed placement should preserve the redo step')
+
+  store.redo()
+  assert(JSON.stringify(getProject().tabs) === tabsAfter,
+    'redo should restore the entire generated set with the same IDs and geometry')
+})
+
+// Issue #445: tab spacing has to be judged against the tool-centre path, not the
+// feature's bounding box. A circle's inside path is pi/4 of the box perimeter and
+// each tab consumes arc rather than chord, so four tabs that leave a same-sized
+// square well open can swallow the circle's final pass whole.
+test('autoPlaceTabsForOperation measures a circle against its real toolpath', () => {
+  function placeOn(shape: 'circle' | 'square'): { count: number; size: number; free: number } {
+    resetStore()
+    const base = newProject()
+    useProjectStore.setState({
+      project: { ...base, meta: { ...base.meta, units: 'mm' }, stock: { ...base.stock, thickness: 12 } },
+    } as unknown as Partial<ProjectStore>)
+
+    const store = useProjectStore.getState()
+    if (shape === 'circle') store.addCircleFeature('C', 60, 60, 12.7, 12)
+    else store.addRectFeature('C', 47.3, 47.3, 25.4, 25.4, 12)
+    const feat = getFeatures()[0]
+
+    const tool = { ...defaultTool('mm', 1), id: 't1', name: '6.35mm endmill', diameter: 6.35 }
+    const withTool = getProject()
+    useProjectStore.setState({
+      project: {
+        ...withTool,
+        tools: [tool],
+        featureDefinitions: Object.fromEntries(
+          Object.entries(withTool.featureDefinitions).map(([key, value]) => [key, { ...value, operation: 'subtract' }]),
+        ),
+      },
+    } as unknown as Partial<ProjectStore>)
+
+    const opId = useProjectStore.getState().addOperation('edge_route_inside', 'rough', {
+      source: 'features',
+      featureIds: [feat.id],
+    })
+    const withOp = getProject()
+    useProjectStore.setState({
+      project: {
+        ...withOp,
+        operations: withOp.operations.map((op) => (op.id === opId ? { ...op, toolRef: 't1', stepdown: 4 } : op)),
+      },
+    } as unknown as Partial<ProjectStore>)
+
+    useProjectStore.getState().autoPlaceTabsForOperation(opId!)
+
+    const project = getProject()
+    const resolved = resolveFeatureInstance(project, feat.id)!
+    const contours = toolCentreContours(flattenProfile(resolved.sketch.profile).points, -6.35 / 2)
+    return {
+      count: project.tabs.length,
+      size: project.tabs[0]?.w ?? 0,
+      free: tabLayoutFreeFraction(contours, project.tabs, 6.35 / 2),
+    }
+  }
+
+  const circle = placeOn('circle')
+  const square = placeOn('square')
+
+  assert(square.count === 4, `square of the same extents still gets 4 tabs, got ${square.count}`)
+  assert(square.free > 0.2, `square keeps real cut-through, free fraction ${square.free.toFixed(3)}`)
+  assert(circle.count === 2, `circle drops to 2 tabs, got ${circle.count}`)
+  assert(circle.free > 0.15, `circle keeps real cut-through, free fraction ${circle.free.toFixed(3)}`)
+})
+
+test('autoPlaceTabsForOperation anchors every tab to a triangular edge route', () => {
+  resetStore()
+  const store = useProjectStore.getState()
+  store.addPolygonFeature('Triangle', [{ x: 40, y: 10 }, { x: 70, y: 70 }, { x: 10, y: 70 }], 12)
+  const feature = getFeatures()[0]
+  const tool = { ...defaultTool('mm', 1), id: 't1', name: '6.35mm endmill', diameter: 6.35 }
+  useProjectStore.setState({
+    project: { ...getProject(), tools: [tool] },
+  } as unknown as Partial<ProjectStore>)
+
+  const operationId = useProjectStore.getState().addOperation('edge_route_outside', 'rough', {
+    source: 'features',
+    featureIds: [feature.id],
+  })
+  const withOperation = getProject()
+  useProjectStore.setState({
+    project: {
+      ...withOperation,
+      operations: withOperation.operations.map((operation) => (
+        operation.id === operationId ? { ...operation, toolRef: tool.id, stepdown: 4 } : operation
+      )),
+    },
+  } as unknown as Partial<ProjectStore>)
+
+  useProjectStore.getState().autoPlaceTabsForOperation(operationId!)
+
+  const project = getProject()
+  const resolved = resolveFeatureInstance(project, feature.id)!
+  const toolRadius = tool.diameter / 2
+  const contours = toolCentreContours(flattenProfile(resolved.sketch.profile).points, toolRadius)
+  assert(project.tabs.length > 0, 'the triangular profile receives tabs')
+  assert(
+    project.tabs.every((tab) => 1 - tabLayoutFreeFraction(contours, [tab], toolRadius) > 1e-6),
+    'every automatic tab intersects the triangular tool-centre route',
+  )
+  assert(
+    tabLayoutFreeFraction(contours, project.tabs, toolRadius) >= 0.15,
+    'the triangular layout retains the minimum cut-through fraction',
+  )
+})
+
+// Issue #872: a text feature's own profile is its frame rectangle. Auto-tabs
+// have to land on the glyph shapes the edge route actually cuts, one set per
+// shape: the outlines on an outside route, the counters on an inside route.
+function autoTabsOnAddText(kind: 'edge_route_outside' | 'edge_route_inside'): void {
+  resetStore()
+  const base = newProject()
+  useProjectStore.setState({
+    project: { ...base, meta: { ...base.meta, units: 'mm' }, stock: { ...base.stock, thickness: 12 } },
+  } as unknown as Partial<ProjectStore>)
+  useProjectStore.getState().startAddTextPlacement({
+    ...defaultTextToolConfig('mm'),
+    text: 'Xo',
+    style: 'outline',
+    fontId: defaultFontIdForStyle('outline'),
+    size: 60,
+    operation: 'add',
+  })
+  const [featureId] = useProjectStore.getState().placePendingTextAt({ x: 10, y: 10 })
+  assert(featureId, 'the text feature is placed')
+  const tool = { ...defaultTool('mm', 1), id: 't1', name: '6.35mm endmill', diameter: 6.35 }
+  useProjectStore.setState({
+    project: { ...getProject(), tools: [tool] },
+  } as unknown as Partial<ProjectStore>)
+
+  const operationId = useProjectStore.getState().addOperation(kind, 'rough', {
+    source: 'features',
+    featureIds: [featureId],
+  })
+  assert(operationId !== null, `${kind} accepts the add text`)
+  const withOperation = getProject()
+  useProjectStore.setState({
+    project: {
+      ...withOperation,
+      operations: withOperation.operations.map((operation) => (
+        operation.id === operationId ? { ...operation, toolRef: tool.id, stepdown: 4 } : operation
+      )),
+    },
+  } as unknown as Partial<ProjectStore>)
+
+  useProjectStore.getState().autoPlaceTabsForOperation(operationId)
+
+  const project = getProject()
+  const inside = kind === 'edge_route_inside'
+  const toolRadius = tool.diameter / 2
+  const routed = resolveTextFeatureShapes(resolveFeatureInstance(project, featureId)!)
+    .filter((shape) => shape.operation === (inside ? 'subtract' : 'add'))
+  const expected = inside ? 1 : 2
+  assert(routed.length === expected, `"Xo" resolves to ${expected} routed shape(s), got ${routed.length}`)
+  for (const [index, shape] of routed.entries()) {
+    const contours = toolCentreContours(flattenProfile(shape.profile).points, inside ? -toolRadius : toolRadius)
+    const onShape = project.tabs.filter((tab) => 1 - tabLayoutFreeFraction(contours, [tab], toolRadius) > 1e-6)
+    assert(onShape.length >= 2, `shape ${index} gets its own tabs, got ${onShape.length}`)
+    assert(
+      tabLayoutFreeFraction(contours, onShape, toolRadius) >= 0.15,
+      `shape ${index} keeps the minimum cut-through fraction`,
+    )
+  }
+}
+
+test('autoPlaceTabsForOperation places tabs on each glyph of a text feature', () => {
+  autoTabsOnAddText('edge_route_outside')
+})
+
+test('autoPlaceTabsForOperation places tabs on the counters of an add text on an inside route', () => {
+  autoTabsOnAddText('edge_route_inside')
 })
 
 test('updateTab modifies tab geometry', () => {

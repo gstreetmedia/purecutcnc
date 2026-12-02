@@ -18,23 +18,20 @@ import type { StateCreator } from 'zustand'
 import type {
   FeatureDefinition,
   FeatureFolder,
-  FeatureOperation,
+  FeatureInstance,
   FeatureTreeEntry,
-  Matrix2D,
   Project,
-  RegionMaskMode,
   SketchFeature,
 } from '../../types/project'
+import { activeFace, aroundSheetAuthoringRefused, featureOperation } from '../helpers/activeFace'
 import type { ProjectStore } from '../types'
 import { nextUniqueGeneratedId } from '../helpers/ids'
 import {
   cloneProject,
-  enforceFirstMachinableAdd,
   normalizeFeatureZRange,
   projectsEqual,
-  sanitizeOperationPatch,
   syncFeatureTreeProject,
-  syncStockFromSourceFeature,
+  syncFeatureBasedStock,
 } from '../helpers/normalize'
 import {
   getStockBounds,
@@ -49,11 +46,17 @@ import {
   IDENTITY_MATRIX,
 } from '../../types/project'
 import { roundedRectProfile, chamferedRectProfile } from '../helpers/cannedRectProfiles'
-import { translateProfile } from '../../components/canvas/previewPrimitives'
+import { multiplyMatrix, rotateMatrix, translateMatrix } from '../helpers/instanceTransforms'
+import { addCannedShapeFeature } from '../helpers/cannedShapeCreation'
+import { CHAMFER_RECT_CANNED_KIND, ELLIPSE_CANNED_KIND, NGON_CANNED_KIND, ROUND_RECT_CANNED_KIND, SLOT_CANNED_KIND } from '../../cannedShapes/generators/kinds'
+import { toBlockStock } from '../helpers/stockShape'
 import { uniqueName } from '../../import'
 import { buildShapeFeature } from '../helpers/buildShapeFeature'
 import { createAddGearFeatureAction } from '../helpers/gearFeature'
-import { commonSectionOfIds, isMachinable, sectionForOperation } from '../helpers/featureRoles'
+import { createAddRotaryPatternAction } from '../helpers/rotaryPatterns'
+import { createAddRotarySolidAction } from '../helpers/rotarySolids'
+import { commonSectionOfIds, isMachinable, isSolid, sectionForOperation } from '../helpers/featureRoles'
+import { barSeedsModel } from '../helpers/projectType'
 import {
   normalizeDerivedFeatureNameStem,
   insertDerivedFeaturesAfterSources,
@@ -63,24 +66,23 @@ import {
   previewOffsetFeatures,
   type DerivedFeatureGroup,
 } from '../helpers/derivedFeatures'
-import { createDefinitionForFeature, gcOrphanedDefinitions, getDefinitionId, getInstanceIdsForDefinition, propagateOperationToLinkedInstances } from '../helpers/featureDefinitions'
-import { resolveFeatureInstances } from '../helpers/resolveFeatures'
+import { createDefinitionForFeature, createFeatureInstance, gcOrphanedDefinitions } from '../helpers/featureDefinitions'
+import { resolveFeatureInstance, resolveFeatureInstances, resolvedFeatureMap, resolvedProjectFeatures } from '../helpers/resolveFeatures'
 import { expandTextFeature } from '../helpers/textExpansion'
+import { expandCannedFeature } from '../helpers/cannedExpansion'
+import { cannedShapeIsExpandable, isCannedFeature } from '../../cannedShapes'
+import { cannedModelZTop, rebuildCannedShapeModelDefinitions } from '../../cannedShapes/model'
 import {
   buildSegmentAnnotations,
   clipperContourToProfile,
   clipperContourToProfilePreserving,
 } from '../../engine/toolpaths/arcReconstruction'
 import { unionClipperPaths, flattenFeatureToClipperPath } from '../helpers/clipping'
-import { transformProfile } from '../helpers/transform'
-import { moveDelta, multiplyMatrix } from '../helpers/instanceTransforms'
 import { isImportedModelFeature, normalizeImportedModelStorage, pruneUnusedModelAssets } from '../helpers/modelAssets'
-import { folderIdForOperation, resolveFolderAssignments } from '../helpers/operationDefaults'
-import {
-  propagateConstraintsOnTranslate,
-  validateConstraintsOnFeature,
-  type FeatureOffset,
-} from '../../sketch/constraintSolver'
+import { resolveFolderAssignments } from '../helpers/operationDefaults'
+import type { FeatureOffset } from '../../sketch/constraintSolver'
+import { applyFeaturePatch, applyTranslatedFeatureOffsets } from '../helpers/featureMutations'
+import type { ReferencedSketchFeature } from '../helpers/copyFeatures'
 
 export type FeatureSlice = Pick<
   ProjectStore,
@@ -106,6 +108,8 @@ export type FeatureSlice = Pick<
   | 'addSlotFeature'
   | 'addNgonFeature'
   | 'addGearFeature'
+  | 'addRotaryPattern'
+  | 'addRotarySolid'
   | 'addRoundRectFeature'
   | 'addChamferRectFeature'
   | 'alignFeatures'
@@ -114,13 +118,108 @@ export type FeatureSlice = Pick<
   | 'cutSelectedFeatures'
   | 'offsetSelectedFeatures'
   | 'expandTextFeature'
+  | 'expandCannedFeature'
 >
+
+/**
+ * Whether a derived-creation result would author new geometry on a round-only
+ * Around sheet (issue #1016 C2-U1F). A derived feature keeps its source's
+ * {@link SketchFeature.authoringFace} (`derivedFeatures.ts`), and these paths
+ * insert it directly rather than through `addFeature`, so the resulting faces
+ * — not the current workspace face — are what the square blank's policy must
+ * judge. An unset face means Top, so it is never refused here. A derived region
+ * or construction row never cuts the sheet, so it is admitted on a square
+ * blank's Around sheet (issue #1112 decision 17).
+ *
+ * Returns true before any project, selection, history or pending mutation.
+ */
+function derivedAroundAuthoringRefused(project: Project, features: readonly SketchFeature[]): boolean {
+  return features.some((feature) => aroundSheetAuthoringRefused(project, feature.authoringFace ?? 'top', featureOperation(project, feature)))
+}
+
+function referencedFeatureDraft(feature: SketchFeature): ReferencedSketchFeature | null {
+  const raw = feature as unknown as Record<string, unknown>
+  const hasDefinitionId = 'definitionId' in raw
+  const hasTransform = 'transform' in raw
+  if (!hasDefinitionId && !hasTransform) return null
+  const transform = raw.transform as Record<string, unknown> | null
+  if (typeof raw.definitionId !== 'string'
+    || !transform
+    || typeof transform !== 'object'
+    || !['a', 'b', 'c', 'd', 'e', 'f'].every((key) => Number.isFinite(transform[key]))) {
+    throw new Error(`Feature draft ${feature.id} has an invalid definition reference`)
+  }
+  return feature as ReferencedSketchFeature
+}
+
+interface GeneratedFeatureExpansion {
+  folders: FeatureFolder[]
+  features: FeatureInstance[]
+  definitions: Record<string, FeatureDefinition>
+}
+
+/**
+ * Insert a generated expansion (Text's glyph rows or a canned shape's outline
+ * rows) directly after its source row. Both expansion kinds keep the source row
+ * and add one grouped folder each, so the two actions share this state write.
+ */
+function insertGeneratedExpansion(
+  state: ProjectStore,
+  sourceFeatureId: string,
+  result: GeneratedFeatureExpansion,
+): Partial<ProjectStore> {
+  const nextFeatureFolders = [...state.project.featureFolders, ...result.folders]
+  const nextFeatureDefinitions = {
+    ...state.project.featureDefinitions,
+    ...result.definitions,
+  }
+
+  const sourceTreeIndex = state.project.featureTree.findIndex(
+    (entry) => entry.type === 'feature' && entry.featureId === sourceFeatureId,
+  )
+  const newTreeEntries: FeatureTreeEntry[] = result.folders.map((folder) => ({
+    type: 'folder' as const,
+    folderId: folder.id,
+  }))
+  const nextFeatureTree = sourceTreeIndex >= 0
+    ? [
+        ...state.project.featureTree.slice(0, sourceTreeIndex + 1),
+        ...newTreeEntries,
+        ...state.project.featureTree.slice(sourceTreeIndex + 1),
+      ]
+    : [...state.project.featureTree, ...newTreeEntries]
+
+  const nextProject = syncFeatureTreeProject({
+    ...state.project,
+    featureFolders: nextFeatureFolders,
+    featureDefinitions: nextFeatureDefinitions,
+    features: [...state.project.features, ...result.features],
+    featureTree: nextFeatureTree,
+    meta: { ...state.project.meta, modified: new Date().toISOString() },
+  })
+
+  return {
+    project: nextProject,
+    selection: {
+      ...state.selection,
+      selectedFeatureId: null,
+      selectedFeatureIds: [],
+      selectedNode: null,
+      mode: 'feature',
+      activeControl: null,
+    },
+    history: {
+      past: [...state.history.past, cloneProject(state.project)].slice(-100),
+      future: [],
+      transactionStart: null,
+    },
+  }
+}
 
 export function createFeatureSlice(
   set: Parameters<StateCreator<ProjectStore>>[0],
   get: Parameters<StateCreator<ProjectStore>>[1],
 ): FeatureSlice {
-
   return {
     // ── Feature folders ──────────────────────────────────────
 
@@ -130,7 +229,7 @@ export function createFeatureSlice(
       const existingSectionFolders = state.project.featureFolders.filter((folder) => (folder.section ?? 'features') === section)
       const folder: FeatureFolder = {
         id: nextId,
-        name: `${section === 'regions' ? 'Region Folder' : section === 'construction' ? 'Construction Folder' : 'Folder'} ${existingSectionFolders.length + 1}`,
+        name: `${section === 'regions' ? 'Region folder' : section === 'construction' ? 'Construction folder' : 'Folder'} ${existingSectionFolders.length + 1}`,
         collapsed: false,
         section,
       }
@@ -280,7 +379,8 @@ export function createFeatureSlice(
         // (features / regions / construction) — reject cross-section moves.
         if (folderId !== null) {
           const targetFolder = s.project.featureFolders.find((folder) => folder.id === folderId)
-          if ((targetFolder?.section ?? 'features') !== sectionForOperation(sourceFeature.operation)) {
+          const resolvedSource = resolveFeatureInstance(s.project, sourceFeature.id)
+          if (!resolvedSource || (targetFolder?.section ?? 'features') !== sectionForOperation(resolvedSource.operation)) {
             return {}
           }
         }
@@ -438,10 +538,13 @@ export function createFeatureSlice(
 
     setAllFeaturesVisible: (visible) =>
       set((s) => {
+        const resolved = resolvedFeatureMap(s.project)
         const nextProject = {
           ...s.project,
           features: s.project.features.map((feature) => (
-            isMachinable(feature) ? { ...feature, visible } : feature
+            resolved.get(feature.id) && isMachinable(resolved.get(feature.id)!)
+              ? { ...feature, visible }
+              : feature
           )),
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
@@ -467,9 +570,26 @@ export function createFeatureSlice(
         const safeId = s.project.features.some((existing) => existing.id === featureForInsert.id)
           ? nextUniqueGeneratedId(s.project, 'f')
           : featureForInsert.id
-        const isFirstMachiningFeature = isMachinable(featureForInsert)
-          && !s.project.features.some(isMachinable)
-        const preserveImportedModelOperation = isFirstMachiningFeature && isImportedModelFeature(featureForInsert)
+        // A new feature belongs to the face the workspace is on (issue #945);
+        // one that names its face — a copy of derived geometry — keeps it. The
+        // face is known before the base-solid rule runs: an Around feature is
+        // never the base solid, so it must not be forced to Add (#395).
+        const authoringFace = featureForInsert.authoringFace ?? activeFace(s.project)
+        // The Around face is workflow-available on a real square blank, but its
+        // unrolled sheet is round-only (issue #1016 C2-U1): a feature that would
+        // be authored there is refused before any id, asset, tree, history or
+        // selection work. A generated solid (C2-B) lands as an ordinary Top
+        // model through its own action and never comes through here. A region or
+        // a construction row is not a cut, so the sheet takes it (issue #1112
+        // decision 17).
+        if (aroundSheetAuthoringRefused(s.project, authoringFace, featureOperation(s.project, featureForInsert))) return {}
+        // A rotary project's bar is already the material (#1054), so a first
+        // subtract is a cut into the bar, not a base solid waiting to be made
+        // into Add. Block projects keep the base-add rule unchanged.
+        const needsBaseAdd = !barSeedsModel(s.project)
+        const isFirstSolidFeature = needsBaseAdd && isSolid({ ...featureForInsert, authoringFace })
+          && !resolvedProjectFeatures(s.project).some(isSolid)
+        const preserveImportedModelOperation = isFirstSolidFeature && isImportedModelFeature(featureForInsert)
         const selectedNode = s.selection.selectedNode
         let effectiveFolderId: string | null = featureForInsert.folderId ?? null
         let insertAfterFeatureId: string | null = null
@@ -487,11 +607,13 @@ export function createFeatureSlice(
         if (effectiveFolderSection !== sectionForOperation(featureForInsert.operation)) {
           effectiveFolderId = null
         }
-        const safeFeatureBase: SketchFeature = isFirstMachiningFeature && !preserveImportedModelOperation
-          ? normalizeFeatureZRange({ ...featureForInsert, id: safeId, folderId: effectiveFolderId, operation: 'add' })
-          : normalizeFeatureZRange({ ...featureForInsert, id: safeId, folderId: effectiveFolderId })
-        const nextModelAssets = { ...s.project.modelAssets }
-        let safeFeature: SketchFeature = {
+        if ((activeFace(s.project) === 'around' || authoringFace === 'around')
+          && (featureForInsert.kind === 'stl' || featureForInsert.operation === 'model')) return {}
+        const safeFeatureBase: SketchFeature = isFirstSolidFeature && !preserveImportedModelOperation
+          ? normalizeFeatureZRange({ ...featureForInsert, id: safeId, folderId: effectiveFolderId, authoringFace, operation: 'add' })
+          : normalizeFeatureZRange({ ...featureForInsert, id: safeId, folderId: effectiveFolderId, authoringFace })
+        let nextModelAssets = { ...s.project.modelAssets }
+        const safeFeature: SketchFeature = {
           ...safeFeatureBase,
           stl: normalizeImportedModelStorage(safeFeatureBase.id, safeFeatureBase.stl, nextModelAssets),
         }
@@ -499,42 +621,63 @@ export function createFeatureSlice(
         // Mint a FeatureDefinition for features that don't already have one
         // (idempotent — snapshot results and migrated features already carry
         // an explicit definitionId and are left untouched).
-        const featureHasExplicitDefId =
-          (featureForInsert as SketchFeature & { definitionId?: string }).definitionId !== undefined
+        const referenceFields = referencedFeatureDraft(featureForInsert)
+        const featureHasExplicitDefId = referenceFields !== null
         let nextDefinitions = { ...s.project.featureDefinitions }
+        let definitionId: string
 
         if (!featureHasExplicitDefId) {
           const minted = createDefinitionForFeature(s.project, safeFeature)
-          safeFeature = {
-            ...safeFeature,
-            definitionId: minted.definitionId,
-            transform: IDENTITY_MATRIX,
-          } as SketchFeature & { definitionId?: string; transform?: Matrix2D }
+          definitionId = minted.definitionId
           nextDefinitions = { ...nextDefinitions, [minted.definitionId]: minted.definition }
-        } else if (clonedDefinition) {
-          nextDefinitions = { ...nextDefinitions, [clonedDefinition.id]: clonedDefinition }
+        } else {
+          definitionId = referenceFields.definitionId
+          if (clonedDefinition) {
+            nextDefinitions = { ...nextDefinitions, [clonedDefinition.id]: clonedDefinition }
+          }
         }
+        // A canned model is a definition until its mesh exists, so the same
+        // write that mints/uses the definition builds the mesh imported-model
+        // consumers read (#1112 A2). A sketch kind is a no-op.
+        const rebuiltCannedModel = rebuildCannedShapeModelDefinitions(
+          { ...s.project, modelAssets: nextModelAssets, featureDefinitions: nextDefinitions },
+          new Set([definitionId]),
+        )
+        nextDefinitions = rebuiltCannedModel.featureDefinitions
+        nextModelAssets = rebuiltCannedModel.modelAssets
+        // A new model's height comes from its regenerated mesh, not from the
+        // draft's placeholder span, so the first consumer already sees it.
+        const rebuiltModel = rebuiltCannedModel.models.get(definitionId)
+        const instanceDraft = rebuiltModel
+          ? { ...safeFeature, z_top: cannedModelZTop(s.project, safeFeature.z_bottom, rebuiltModel) }
+          : safeFeature
 
-        let nextFeatures: SketchFeature[]
+        const safeInstance = createFeatureInstance(
+          instanceDraft,
+          definitionId,
+          referenceFields?.transform ?? IDENTITY_MATRIX,
+        )
+
+        let nextFeatures: FeatureInstance[]
         let nextTree: FeatureTreeEntry[]
         if (insertAfterFeatureId !== null) {
           const idx = s.project.features.findIndex((f) => f.id === insertAfterFeatureId)
           nextFeatures = idx >= 0
-            ? [...s.project.features.slice(0, idx + 1), safeFeature, ...s.project.features.slice(idx + 1)]
-            : [...s.project.features, safeFeature]
+            ? [...s.project.features.slice(0, idx + 1), safeInstance, ...s.project.features.slice(idx + 1)]
+            : [...s.project.features, safeInstance]
           if (effectiveFolderId === null) {
             const treeIdx = s.project.featureTree.findIndex(
               (e) => e.type === 'feature' && e.featureId === insertAfterFeatureId
             )
             nextTree = treeIdx >= 0
-              ? [...s.project.featureTree.slice(0, treeIdx + 1), { type: 'feature', featureId: safeFeature.id }, ...s.project.featureTree.slice(treeIdx + 1)]
-              : [...s.project.featureTree, { type: 'feature', featureId: safeFeature.id }]
+              ? [...s.project.featureTree.slice(0, treeIdx + 1), { type: 'feature', featureId: safeInstance.id }, ...s.project.featureTree.slice(treeIdx + 1)]
+              : [...s.project.featureTree, { type: 'feature', featureId: safeInstance.id }]
           } else {
-            nextTree = [...s.project.featureTree, { type: 'feature', featureId: safeFeature.id }]
+            nextTree = [...s.project.featureTree, { type: 'feature', featureId: safeInstance.id }]
           }
         } else {
-          nextFeatures = [...s.project.features, safeFeature]
-          nextTree = [...s.project.featureTree, { type: 'feature', featureId: safeFeature.id }]
+          nextFeatures = [...s.project.features, safeInstance]
+          nextTree = [...s.project.featureTree, { type: 'feature', featureId: safeInstance.id }]
         }
         const nextProject = syncFeatureTreeProject({
           ...s.project,
@@ -548,9 +691,9 @@ export function createFeatureSlice(
           project: nextProject,
           selection: {
             ...s.selection,
-            selectedFeatureId: safeFeature.id,
-            selectedFeatureIds: [safeFeature.id],
-            selectedNode: { type: 'feature' as const, featureId: safeFeature.id },
+            selectedFeatureId: safeInstance.id,
+            selectedFeatureIds: [safeInstance.id],
+            selectedNode: { type: 'feature' as const, featureId: safeInstance.id },
             mode: 'feature' as const,
             activeControl: null,
           },
@@ -572,117 +715,19 @@ export function createFeatureSlice(
 
     updateFeature: (id, patch) =>
       set((s) => {
-        const features = s.project.features
-        const existingFeature = features.find((feature) => feature.id === id) ?? null
-        // Base-solid rule against the first MACHINABLE feature (not row 0):
-        // z-strip for region/construction targets + force-add when the edited
-        // row would be the first machinable feature after the patch.
-        const { safePatch, safeOperation } = sanitizeOperationPatch(features, id, patch)
-        const safeRegionMaskMode: RegionMaskMode | undefined = safeOperation === 'region'
-          ? (safePatch.regionMaskMode ?? existingFeature?.regionMaskMode ?? 'include')
-          : undefined
-
-        // P1b: when feature semantics change on a linked instance, propagate to
-        // the definition and all siblings so raw rows agree with the
-        // definition-owned operation/mask mode (resolveFeatures.ts).
-        const defId = (existingFeature as SketchFeature & { definitionId?: string })?.definitionId
-        const opExplicitlyChanged =
-          safePatch.operation !== undefined && safePatch.operation !== existingFeature?.operation
-        const shouldPropagateOp = opExplicitlyChanged && defId !== undefined
-        const regionMaskModeExplicitlyChanged =
-          safePatch.regionMaskMode !== undefined && safePatch.regionMaskMode !== existingFeature?.regionMaskMode
-        const shouldPropagateRegionMaskMode = regionMaskModeExplicitlyChanged && defId !== undefined
-
-        // P1b-text: when a text feature's `text` changes, propagate it to the
-        // shared definition and every linked instance. Text geometry is
-        // rendered from the raw per-instance `feature.text`, so without this a
-        // linked copy edited in isolation would diverge from its siblings
-        // (issue #228). The frame profile is left unchanged. `getDefinitionId`
-        // also covers migrated text features that resolve via the feature-id
-        // fallback rather than an explicit `definitionId`.
-        const textDefId = existingFeature ? getDefinitionId(existingFeature) : undefined
-        const shouldPropagateText =
-          safePatch.text !== undefined &&
-          existingFeature?.kind === 'text' &&
-          textDefId !== undefined &&
-          s.project.featureDefinitions[textDefId] !== undefined
-
-        let nextDefinitions: Record<string, FeatureDefinition> = s.project.featureDefinitions
-        if (shouldPropagateOp || shouldPropagateRegionMaskMode) {
-          nextDefinitions = {
-            ...nextDefinitions,
-            [defId!]: {
-              ...nextDefinitions[defId!],
-              operation: safeOperation as FeatureOperation,
-              regionMaskMode: safeRegionMaskMode,
-            },
-          }
+        if (!s.project.features.some((feature) => feature.id === id)) {
+          return {}
         }
-        if (shouldPropagateText) {
-          nextDefinitions = {
-            ...nextDefinitions,
-            [textDefId!]: {
-              ...nextDefinitions[textDefId!],
-              text: safePatch.text ? { ...safePatch.text } : null,
-            },
-          }
-        }
-
-        const linkedSiblingIds: Set<string> | null = shouldPropagateOp || shouldPropagateRegionMaskMode
-          ? new Set(getInstanceIdsForDefinition(s.project, defId!))
-          : null
-        const textSiblingIds: Set<string> | null = shouldPropagateText
-          ? new Set(getInstanceIdsForDefinition(s.project, textDefId!))
-          : null
-
-        const mappedFeatures = features.map((f) => {
-          const isEdited = f.id === id
-
-          if (isEdited) {
-            return normalizeFeatureZRange({
-              ...f,
-              ...safePatch,
-              folderId: folderIdForOperation(s.project, safePatch.folderId ?? f.folderId, safeOperation),
-            })
-          }
-
-          const isSemanticSibling =
-            (shouldPropagateOp || shouldPropagateRegionMaskMode) && linkedSiblingIds !== null && linkedSiblingIds.has(f.id)
-          const isTextSibling =
-            shouldPropagateText && textSiblingIds !== null && textSiblingIds.has(f.id)
-
-          if (!isSemanticSibling && !isTextSibling) {
-            return f
-          }
-
-          let sibling = f
-          if (isSemanticSibling) {
-            const op = safeOperation as FeatureOperation
-            sibling = normalizeFeatureZRange({
-              ...sibling,
-              operation: op,
-              regionMaskMode: op === 'region' ? safeRegionMaskMode : undefined,
-              folderId: folderIdForOperation(s.project, sibling.folderId, op),
-            })
-          }
-          if (isTextSibling) {
-            sibling = {
-              ...sibling,
-              text: safePatch.text ? { ...safePatch.text } : null,
-            }
-          }
-          return sibling
-        })
-
+        const updated = applyFeaturePatch(s.project, new Set([id]), patch)
         let nextProject: Project = {
           ...s.project,
-          featureDefinitions: nextDefinitions,
-          // Cascade guard (mirrors reorderFeatures): an operation edit must
-          // not leave a non-add feature as the base solid.
-          features: opExplicitlyChanged ? enforceFirstMachinableAdd(mappedFeatures) : mappedFeatures,
+          features: updated.features,
+          featureDefinitions: updated.featureDefinitions,
+          modelAssets: updated.modelAssets,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
-        nextProject = syncStockFromSourceFeature(nextProject, id)
+        nextProject = syncFeatureTreeProject(nextProject)
+        nextProject = syncFeatureBasedStock(nextProject)
         if (projectsEqual(nextProject, s.project)) {
           return {}
         }
@@ -705,43 +750,16 @@ export function createFeatureSlice(
           return {}
         }
 
-        const selectedIds = new Set(ids)
-        const features = s.project.features
-        let mappedFeatures = features.map((feature) => {
-          if (!selectedIds.has(feature.id)) {
-            return feature
-          }
-
-          const { safePatch, safeOperation } = sanitizeOperationPatch(features, feature.id, patch)
-          return normalizeFeatureZRange({
-            ...feature,
-            ...safePatch,
-            folderId: folderIdForOperation(s.project, safePatch.folderId ?? feature.folderId, safeOperation),
-          })
-        })
-
-        // P1b for bulk edits: mirror updateFeature's propagation so an
-        // operation change reaches the shared definitions and any linked
-        // siblings outside the selection, then re-assert the base-solid rule.
-        let nextDefinitions = s.project.featureDefinitions
-        if (patch.operation !== undefined) {
-          const propagated = propagateOperationToLinkedInstances(
-            mappedFeatures,
-            nextDefinitions,
-            selectedIds,
-            (folderId, operation) => folderIdForOperation(s.project, folderId, operation),
-            normalizeFeatureZRange,
-          )
-          mappedFeatures = enforceFirstMachinableAdd(propagated.features)
-          nextDefinitions = propagated.definitions
-        }
-
-        const nextProject = {
+        const updated = applyFeaturePatch(s.project, new Set(ids), patch)
+        let nextProject: Project = {
           ...s.project,
-          features: mappedFeatures,
-          featureDefinitions: nextDefinitions,
+          features: updated.features,
+          featureDefinitions: updated.featureDefinitions,
+          modelAssets: updated.modelAssets,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
+        nextProject = syncFeatureTreeProject(nextProject)
+        nextProject = syncFeatureBasedStock(nextProject)
         if (projectsEqual(nextProject, s.project)) {
           return {}
         }
@@ -767,7 +785,7 @@ export function createFeatureSlice(
         const featuresWithInvalidatedConstraints = s.project.features
           .filter((feature) => !idsToDelete.has(feature.id))
           .map((feature) => {
-            const updatedConstraints = feature.sketch.constraints.map((c) => {
+            const updatedConstraints = feature.constraints.map((c) => {
               if (c.type !== 'fixed_distance') return c
               const refId = c.reference_feature_id ?? c.segment_ids[0]
               if (refId && idsToDelete.has(refId)) {
@@ -775,8 +793,8 @@ export function createFeatureSlice(
               }
               return c
             })
-            if (updatedConstraints.some((c, i) => c !== feature.sketch.constraints[i])) {
-              return { ...feature, sketch: { ...feature.sketch, constraints: updatedConstraints } }
+            if (updatedConstraints.some((c, i) => c !== feature.constraints[i])) {
+              return { ...feature, constraints: updatedConstraints }
             }
             return feature
           })
@@ -787,10 +805,10 @@ export function createFeatureSlice(
           const width = Math.max(stockBounds.maxX - stockBounds.minX, 1)
           const height = Math.max(stockBounds.maxY - stockBounds.minY, 1)
           stock = {
-            ...stock,
+            ...toBlockStock(stock),
             profile: rectProfile(stockBounds.minX, stockBounds.minY, width, height),
             sourceFeatureId: null as string | null | undefined,
-            sourceFeature: null as SketchFeature | null | undefined,
+            sourceFeature: null,
           }
         }
 
@@ -801,6 +819,7 @@ export function createFeatureSlice(
           featureDefinitions: gcOrphanedDefinitions(
             featuresWithInvalidatedConstraints,
             s.project.featureDefinitions,
+            stock.sourceFeature,
           ).definitions,
           featureTree: s.project.featureTree.filter((entry) => !(entry.type === 'feature' && idsToDelete.has(entry.featureId))),
           meta: { ...s.project.meta, modified: new Date().toISOString() },
@@ -835,8 +854,13 @@ export function createFeatureSlice(
 
     mergeSelectedFeatures: (keepOriginals = false) => {
       const state = get()
-      const selectedFeatures = resolveFeatureInstances(state.project, state.selection.selectedFeatureIds)
-        .map((feature) => feature as unknown as SketchFeature)
+      const allSelected = resolveFeatureInstances(state.project, state.selection.selectedFeatureIds)
+      // A union would freeze generated outlines into a plain shape and lose the
+      // parameters. Expand to features first (issue #1112).
+      if (allSelected.some(isCannedFeature)) {
+        return []
+      }
+      const selectedFeatures = allSelected
         .filter((feature) => feature.sketch.profile.closed)
 
       if (selectedFeatures.length < 2) {
@@ -855,9 +879,8 @@ export function createFeatureSlice(
           if (!profile) {
             return null
           }
-          const nextProject = { ...state.project, features: [...state.project.features] }
           return createDerivedFeature(
-            nextProject,
+            state.project,
             baseFeature,
             profile,
             baseFeature.operation,
@@ -868,7 +891,16 @@ export function createFeatureSlice(
         })
         .filter((result): result is NonNullable<typeof result> => result !== null)
       const createdFeatures = createdResults.map((result) => result.feature)
+      // A join preserves the anchor's authoring face, so a union of Around
+      // features would land as new Around rows even though the workspace may
+      // have moved Top (issue #1016 C2-U1F). Refuse before any state write.
+      if (derivedAroundAuthoringRefused(state.project, createdFeatures)) {
+        return []
+      }
       const newDefinitions = createdResults.map((result) => result.definition)
+      const createdInstances = createdResults.map((result) =>
+        createFeatureInstance(result.feature, result.definition.id),
+      )
 
       if (createdFeatures.length === 0) {
         return []
@@ -876,7 +908,9 @@ export function createFeatureSlice(
 
       set((s) => {
         const idsToReplace = new Set(keepOriginals ? [] : selectedFeatures.map((feature) => feature.id))
-        const createdGroups: DerivedFeatureGroup[] = [{ sourceId: anchorFeature.id, features: createdFeatures }]
+        const createdGroups: Array<DerivedFeatureGroup<FeatureInstance>> = [
+          { sourceId: anchorFeature.id, features: createdInstances },
+        ]
         const nextFeatures = insertDerivedFeaturesAfterSources(s.project.features, createdGroups, idsToReplace)
         const nextFeatureTree = insertDerivedFeatureTreeEntries(s.project.featureTree, s.project.features, createdGroups, idsToReplace)
         const nextDefinitions = { ...s.project.featureDefinitions }
@@ -885,7 +919,7 @@ export function createFeatureSlice(
         }
         const finalDefinitions = keepOriginals
           ? nextDefinitions
-          : gcOrphanedDefinitions(nextFeatures, nextDefinitions).definitions
+          : gcOrphanedDefinitions(nextFeatures, nextDefinitions, s.project.stock.sourceFeature).definitions
         const nextProject = syncFeatureTreeProject({
           ...s.project,
           features: nextFeatures,
@@ -919,7 +953,12 @@ export function createFeatureSlice(
     cutSelectedFeatures: (keepOriginals = false) => {
       const state = get()
       const selectedFeatures = resolveFeatureInstances(state.project, state.selection.selectedFeatureIds)
-        .map((feature) => feature as unknown as SketchFeature)
+
+      // Cutting a canned shape would replace its generated outlines with a
+      // frozen boolean result. Expand to features first (issue #1112).
+      if (selectedFeatures.some(isCannedFeature)) {
+        return []
+      }
 
       if (selectedFeatures.length < 2) {
         return []
@@ -934,6 +973,23 @@ export function createFeatureSlice(
       const cutResult = cutFeaturesByCutterGrouped(state.project, [cutter], targets, createDerivedFeature)
       const createdGroups = cutResult.groups
       const createdFeatures = createdGroups.flatMap((group) => group.features)
+      // A cut preserves each target's authoring face; direct insertion would
+      // bypass `addFeature` (issue #1016 C2-U1F).
+      if (derivedAroundAuthoringRefused(state.project, createdFeatures)) {
+        return []
+      }
+      let definitionIndex = 0
+      const createdInstanceGroups: Array<DerivedFeatureGroup<FeatureInstance>> = createdGroups.map((group) => ({
+        sourceId: group.sourceId,
+        features: group.features.map((feature) => {
+          const definition = cutResult.definitions[definitionIndex]
+          definitionIndex += 1
+          if (!definition) {
+            throw new Error(`Missing derived definition for feature ${feature.id}`)
+          }
+          return createFeatureInstance(feature, definition.id)
+        }),
+      }))
 
       if (createdFeatures.length === 0) {
         return []
@@ -941,15 +997,15 @@ export function createFeatureSlice(
 
       set((s) => {
         const idsToReplace = new Set(keepOriginals ? [] : targets.map((feature) => feature.id))
-        const nextFeatures = insertDerivedFeaturesAfterSources(s.project.features, createdGroups, idsToReplace)
-        const nextFeatureTree = insertDerivedFeatureTreeEntries(s.project.featureTree, s.project.features, createdGroups, idsToReplace)
+        const nextFeatures = insertDerivedFeaturesAfterSources(s.project.features, createdInstanceGroups, idsToReplace)
+        const nextFeatureTree = insertDerivedFeatureTreeEntries(s.project.featureTree, s.project.features, createdInstanceGroups, idsToReplace)
         const nextDefinitions = { ...s.project.featureDefinitions }
         for (const definition of cutResult.definitions) {
           nextDefinitions[definition.id] = definition
         }
         const finalDefinitions = keepOriginals
           ? nextDefinitions
-          : gcOrphanedDefinitions(nextFeatures, nextDefinitions).definitions
+          : gcOrphanedDefinitions(nextFeatures, nextDefinitions, s.project.stock.sourceFeature).definitions
         const nextProject = syncFeatureTreeProject({
           ...s.project,
           features: nextFeatures,
@@ -982,8 +1038,25 @@ export function createFeatureSlice(
 
     offsetSelectedFeatures: (distance) => {
       const state = get()
+      // An offset would freeze generated outlines into a plain shape.
+      // Expand to features first (issue #1112).
+      if (resolveFeatureInstances(state.project, state.selection.selectedFeatureIds).some(isCannedFeature)) {
+        return []
+      }
       const offsetResult = previewOffsetFeatures(state.project, state.selection.selectedFeatureIds, distance)
       const createdFeatures = offsetResult.features
+      // An offset preserves its base feature's authoring face and is inserted
+      // directly, bypassing `addFeature` (issue #1016 C2-U1F).
+      if (derivedAroundAuthoringRefused(state.project, createdFeatures)) {
+        return []
+      }
+      const createdInstances = createdFeatures.map((feature, index) => {
+        const definition = offsetResult.definitions[index]
+        if (!definition) {
+          throw new Error(`Missing offset definition for feature ${feature.id}`)
+        }
+        return createFeatureInstance(feature, definition.id)
+      })
 
       if (createdFeatures.length === 0) {
         return []
@@ -996,7 +1069,7 @@ export function createFeatureSlice(
         }
         const nextProject = syncFeatureTreeProject({
           ...s.project,
-          features: [...s.project.features, ...createdFeatures],
+          features: [...s.project.features, ...createdInstances],
           featureDefinitions: nextDefinitions,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         })
@@ -1029,18 +1102,17 @@ export function createFeatureSlice(
       set((s) => {
         const map = new Map(s.project.features.map((f) => [f.id, f]))
         const reordered = ids.map((id) => map.get(id)!).filter(Boolean)
-        const firstMachiningIndex = reordered.findIndex(isMachinable)
-        if (
-          firstMachiningIndex !== -1
-          && reordered[firstMachiningIndex].operation !== 'add'
-          && !isImportedModelFeature(reordered[firstMachiningIndex])
-        ) {
-          reordered[firstMachiningIndex] = { ...reordered[firstMachiningIndex], operation: 'add' }
-        }
+        const reorderedProject = { ...s.project, features: reordered }
+        const firstSolid = resolvedProjectFeatures(reorderedProject).find(isSolid)
+        const normalized = firstSolid && !barSeedsModel(s.project)
+          && firstSolid.operation !== 'add' && !isImportedModelFeature(firstSolid)
+          ? applyFeaturePatch(reorderedProject, new Set([firstSolid.id]), { operation: 'add' })
+          : { features: reordered, featureDefinitions: s.project.featureDefinitions }
         return {
           project: syncFeatureTreeProject({
             ...s.project,
-            features: reordered,
+            features: normalized.features,
+            featureDefinitions: normalized.featureDefinitions,
             meta: { ...s.project.meta, modified: new Date().toISOString() },
           }),
           history: {
@@ -1057,7 +1129,8 @@ export function createFeatureSlice(
       set((s) => {
         const idSet = new Set(ids)
         const movedOffsets = new Map<string, FeatureOffset>()
-        const eligibleFeatures = s.project.features.filter((feature) => idSet.has(feature.id) && !feature.locked)
+        const eligibleFeatures = resolvedProjectFeatures(s.project)
+          .filter((feature) => idSet.has(feature.id) && !feature.locked)
         if (eligibleFeatures.length < 2) {
           return {}
         }
@@ -1079,11 +1152,7 @@ export function createFeatureSlice(
         const refCenterX = (refMinX + refMaxX) / 2
         const refCenterY = (refMinY + refMaxY) / 2
 
-        const nextFeatures = s.project.features.map((feature) => {
-          const bounds = featureBounds.get(feature.id)
-          if (!bounds) {
-            return feature
-          }
+        for (const [featureId, bounds] of featureBounds) {
           let dx = 0
           let dy = 0
           switch (alignment) {
@@ -1106,30 +1175,15 @@ export function createFeatureSlice(
               dy = refCenterY - (bounds.minY + bounds.maxY) / 2
               break
           }
-          if (dx === 0 && dy === 0) {
-            return feature
+          if (dx !== 0 || dy !== 0) {
+            movedOffsets.set(featureId, { dx, dy })
           }
-          movedOffsets.set(feature.id, { dx, dy })
-          const currentTransform = (feature as SketchFeature & { transform?: Matrix2D }).transform ?? IDENTITY_MATRIX
-          return {
-            ...feature,
-            sketch: {
-              ...feature.sketch,
-              profile: translateProfile(feature.sketch.profile, dx, dy),
-            },
-            transform: multiplyMatrix(moveDelta(dx, dy), currentTransform),
-          } as SketchFeature & { transform: Matrix2D }
-        })
+        }
 
-        const cleaned = propagateConstraintsOnTranslate(nextFeatures, movedOffsets, { transformProfile })
-        const cleanedByIdAlign = new Map(cleaned.map((f) => [f.id, f]))
-        const validatedAlign = cleaned.map((f) => {
-          if (f.sketch.constraints.every((c) => c.type !== 'fixed_distance')) return f
-          return validateConstraintsOnFeature(f, cleanedByIdAlign)
-        })
+        const nextFeatures = applyTranslatedFeatureOffsets(s.project, movedOffsets)
         const nextProject = {
           ...s.project,
-          features: validatedAlign,
+          features: nextFeatures,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
         if (projectsEqual(nextProject, s.project)) {
@@ -1149,7 +1203,8 @@ export function createFeatureSlice(
       set((s) => {
         const idSet = new Set(ids)
         const movedOffsetsDist = new Map<string, FeatureOffset>()
-        const eligibleFeatures = s.project.features.filter((feature) => idSet.has(feature.id) && !feature.locked)
+        const eligibleFeatures = resolvedProjectFeatures(s.project)
+          .filter((feature) => idSet.has(feature.id) && !feature.locked)
         if (eligibleFeatures.length < 3) {
           return {}
         }
@@ -1204,34 +1259,15 @@ export function createFeatureSlice(
           return {}
         }
 
-        const nextFeatures = s.project.features.map((feature) => {
-          const delta = offsets.get(feature.id)
-          if (delta === undefined) {
-            return feature
-          }
+        for (const [featureId, delta] of offsets) {
           const dx = axis === 'x' ? delta : 0
           const dy = axis === 'y' ? delta : 0
-          movedOffsetsDist.set(feature.id, { dx, dy })
-          const currentTransform = (feature as SketchFeature & { transform?: Matrix2D }).transform ?? IDENTITY_MATRIX
-          return {
-            ...feature,
-            sketch: {
-              ...feature.sketch,
-              profile: translateProfile(feature.sketch.profile, dx, dy),
-            },
-            transform: multiplyMatrix(moveDelta(dx, dy), currentTransform),
-          } as SketchFeature & { transform: Matrix2D }
-        })
-
-        const cleanedDist = propagateConstraintsOnTranslate(nextFeatures, movedOffsetsDist, { transformProfile })
-        const cleanedDistById = new Map(cleanedDist.map((f) => [f.id, f]))
-        const validatedDist = cleanedDist.map((f) => {
-          if (f.sketch.constraints.every((c) => c.type !== 'fixed_distance')) return f
-          return validateConstraintsOnFeature(f, cleanedDistById)
-        })
+          movedOffsetsDist.set(featureId, { dx, dy })
+        }
+        const nextFeatures = applyTranslatedFeatureOffsets(s.project, movedOffsetsDist)
         const nextProject = {
           ...s.project,
-          features: validatedDist,
+          features: nextFeatures,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
         if (projectsEqual(nextProject, s.project)) {
@@ -1255,9 +1291,9 @@ export function createFeatureSlice(
       get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'circle', circleProfile(cx, cy, r), name, depth))
     },
 
-    addEllipseFeature: (name, cx, cy, rx, ry, depth) => {
-      get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'ellipse', ellipseProfile(cx, cy, rx, ry), name, depth))
-    },
+    addEllipseFeature: (name, cx, cy, rx, ry, depth) =>
+      addCannedShapeFeature(get(), name, { kind: ELLIPSE_CANNED_KIND, params: { rx, ry } },
+        ellipseProfile(cx, cy, rx, ry), translateMatrix(cx, cy), depth),
 
     addPolygonFeature: (name, points, depth) => {
       get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'polygon', polygonProfile(points), name, depth))
@@ -1268,25 +1304,36 @@ export function createFeatureSlice(
     },
 
     addSlotFeature: (name, p1, p2, width, depth) => {
-      get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'composite', slotProfile(p1, p2, width), name, depth))
+      const length = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+      const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x)
+      const centre = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 }
+      addCannedShapeFeature(get(), name, { kind: SLOT_CANNED_KIND, params: { length, width } },
+        slotProfile(p1, p2, width),
+        multiplyMatrix(translateMatrix(centre.x, centre.y), rotateMatrix(angle)), depth)
     },
 
     addNgonFeature: (name, cx, cy, sides, circumradius, firstVertexAngle, depth) =>
-      get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'polygon', ngonProfile(cx, cy, sides, circumradius, firstVertexAngle), name, depth)),
+      addCannedShapeFeature(get(), name,
+        { kind: NGON_CANNED_KIND, params: { sides, size: circumradius, rotation: (firstVertexAngle * 180) / Math.PI } },
+        ngonProfile(cx, cy, sides, circumradius, firstVertexAngle), translateMatrix(cx, cy), depth),
 
     addGearFeature: createAddGearFeatureAction(set, get),
 
-    addRoundRectFeature: (name, x, y, w, h, corner, depth) => {
-      get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'composite', roundedRectProfile({ x, y }, { x: x + w, y: y + h }, corner), name, depth))
-    },
+    addRotaryPattern: createAddRotaryPatternAction(set, get),
 
-    addChamferRectFeature: (name, x, y, w, h, corner, depth) => {
-      get().addFeature(buildShapeFeature(get().project, get().creationTarget, 'composite', chamferedRectProfile({ x, y }, { x: x + w, y: y + h }, corner), name, depth))
-    },
+    addRotarySolid: createAddRotarySolidAction(set, get),
+
+    addRoundRectFeature: (name, x, y, w, h, corner, depth) =>
+      addCannedShapeFeature(get(), name, { kind: ROUND_RECT_CANNED_KIND, params: { width: w, height: h, radius: corner } },
+        roundedRectProfile({ x, y }, { x: x + w, y: y + h }, corner), translateMatrix(x, y), depth),
+
+    addChamferRectFeature: (name, x, y, w, h, corner, depth) =>
+      addCannedShapeFeature(get(), name, { kind: CHAMFER_RECT_CANNED_KIND, params: { width: w, height: h, chamfer: corner } },
+        chamferedRectProfile({ x, y }, { x: x + w, y: y + h }, corner), translateMatrix(x, y), depth),
 
     expandTextFeature: (textFeatureId) => {
       const state = get()
-      const textFeature = state.project.features.find((f) => f.id === textFeatureId)
+      const textFeature = resolveFeatureInstance(state.project, textFeatureId)
 
       if (!textFeature || !textFeature.text) {
         return
@@ -1298,69 +1345,48 @@ export function createFeatureSlice(
         return
       }
 
-      set((s) => {
-        // Add new folders
-        const nextFeatureFolders = [...s.project.featureFolders, ...folders]
+      // Every generated glyph instance copies the text feature's authoring
+      // face (`textExpansion.ts`) and is inserted directly, so a Square blank's
+      // round-only Around sheet must refuse the expansion atomically — before
+      // the folders, definitions, rows, selection and history are written, and
+      // judged by the rows about to be created rather than the workspace face.
+      // Ordinary Top and round-bar Around text expansion is unaffected
+      // (issue #1016 C2-U1G). Glyphs are lines, so the square blank still
+      // refuses them (issue #1112 decision 17).
+      if (features.some((feature) => aroundSheetAuthoringRefused(state.project, feature.authoringFace, featureOperation(state.project, feature)))) {
+        return
+      }
 
-        // Add feature definitions to the project
-        const nextFeatureDefinitions = {
-          ...s.project.featureDefinitions,
-          ...definitions,
-        }
+      set((s) => insertGeneratedExpansion(s, textFeatureId, { folders, features, definitions }))
+    },
 
-        // Find the position of the original text feature in the feature tree
-        const textFeatureTreeIndex = s.project.featureTree.findIndex(
-          (entry) => entry.type === 'feature' && entry.featureId === textFeatureId,
-        )
+    expandCannedFeature: (cannedFeatureId) => {
+      const state = get()
+      const cannedFeature = resolveFeatureInstance(state.project, cannedFeatureId)
 
-        // Build new feature tree entries: insert folder entries right after the original text feature
-        const newTreeEntries: FeatureTreeEntry[] = folders.map((folder) => ({
-          type: 'folder' as const,
-          folderId: folder.id,
-        }))
+      if (!cannedFeature || !cannedFeature.canned) {
+        return
+      }
 
-        let nextFeatureTree: FeatureTreeEntry[]
-        if (textFeatureTreeIndex >= 0) {
-          // Always keep the original text feature; insert new folders after it
-          nextFeatureTree = [
-            ...s.project.featureTree.slice(0, textFeatureTreeIndex + 1),
-            ...newTreeEntries,
-            ...s.project.featureTree.slice(textFeatureTreeIndex + 1),
-          ]
-        } else {
-          // Feature not in tree (shouldn't happen), just append
-          nextFeatureTree = [...s.project.featureTree, ...newTreeEntries]
-        }
+      // A model kind is not expandable: expansion would freeze the mesh and
+      // discard the parameters that regenerate it (#1112 A2).
+      if (!cannedShapeIsExpandable(cannedFeature.canned)) {
+        return
+      }
 
-        // Add new features
-        const nextFeatures = [...s.project.features, ...features]
+      const { folders, features, definitions } = expandCannedFeature(state.project, cannedFeature)
 
-        const nextProject = syncFeatureTreeProject({
-          ...s.project,
-          featureFolders: nextFeatureFolders,
-          featureDefinitions: nextFeatureDefinitions,
-          features: nextFeatures,
-          featureTree: nextFeatureTree,
-          meta: { ...s.project.meta, modified: new Date().toISOString() },
-        })
+      if (features.length === 0) {
+        return
+      }
 
-        return {
-          project: nextProject,
-          selection: {
-            ...s.selection,
-            selectedFeatureId: null,
-            selectedFeatureIds: [],
-            selectedNode: null,
-            mode: 'feature',
-            activeControl: null,
-          },
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
-          },
-        }
-      })
+      // Same atomic face check as Text: the plain outlines copy the canned
+      // feature's face and are inserted directly, bypassing `addFeature`.
+      if (features.some((feature) => aroundSheetAuthoringRefused(state.project, feature.authoringFace, featureOperation(state.project, feature)))) {
+        return
+      }
+
+      set((s) => insertGeneratedExpansion(s, cannedFeatureId, { folders, features, definitions }))
     },
   }
 }

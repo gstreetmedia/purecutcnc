@@ -22,6 +22,8 @@ import { SnapActions } from './SnapActions'
 import { ToolbarDialog } from './ToolbarDialog'
 import { useToolbarState } from './useToolbarState'
 import type { SnapToolbarProps, ToolbarProps } from './shared'
+import { AppearanceControl } from '../AppearanceControl'
+import { LanguageControl } from '../LanguageControl'
 
 export function GlobalToolbar({
   onZoomToModel,
@@ -57,6 +59,10 @@ export function GlobalToolbar({
           onImport={toolbar.fileCommands.importGeometry.onActivate}
           onExportModel={toolbar.fileCommands.exportModel.onActivate}
           onPrintDesign={toolbar.fileCommands.printDesign.onActivate}
+          exportModelEnabled={toolbar.fileCommands.exportModel.enabled}
+          exportModelLabel={toolbar.fileCommands.exportModel.label}
+          printDesignEnabled={toolbar.fileCommands.printDesign.enabled}
+          printDesignLabel={toolbar.fileCommands.printDesign.label}
           onSave={toolbar.fileCommands.saveProject.onActivate}
           onUndo={toolbar.fileCommands.undo.onActivate}
           onRedo={toolbar.fileCommands.redo.onActivate}
@@ -82,6 +88,10 @@ export function GlobalToolbar({
           onDeleteDimension={toolbar.sketchCommands.dimension.deleteDimension.onActivate}
           onToggleShowDimensions={toolbar.sketchCommands.dimension.showDimensions.onActivate}
         />
+        <div className="toolbar-group toolbar-group--appearance">
+          <AppearanceControl />
+          <LanguageControl />
+        </div>
       </div>
       <ToolbarDialog
         showNewProjectDialog={toolbar.showNewProjectDialog}

@@ -3,6 +3,14 @@ name: PR Build Check
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  # Run the PR checks on a pushed branch before its PR exists (#985):
+  # gh workflow run pr-check.yml --ref <branch>
+  workflow_dispatch:
+
+concurrency:
+  # A dispatch has no PR number; key it by the branch ref so it is never empty.
+  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -22,11 +30,90 @@ jobs:
         run: npm ci
 
       - name: Build
+        env:
+          RUN_TESTS_REPORT: test-results/structural-timings.json
+          BUILD_PHASE_REPORT: test-results/build-phases.json
         run: npm run build
 
-  e2e:
+      - name: Install Playwright Chromium for packaged-worker smoke
+        run: npx playwright install chromium
+
+      - name: Check packaged worker startup
+        run: npm run check:worker-production
+
+      - name: Upload build timing reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-timings
+          path: |
+            test-results/build-phases.json
+            test-results/structural-timings.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The unit tests on the desktop platforms, so a test that only passes on
+  # Linux fails its PR instead of a branch desktop build (#1239). Lint, type
+  # checks and e2e behave the same everywhere and stay on the Ubuntu jobs.
+  native-unit-tests:
+    name: Unit tests - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        env:
+          # The runner's default (CPU count - 2) gives one or two workers on
+          # these 3-4 core runners.
+          RUN_TESTS_JOBS: '4'
+          RUN_TESTS_REPORT: test-results/structural-timings.json
+        run: npm test
+
+      - name: Upload test timing report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-timings-${{ matrix.os }}
+          path: test-results/structural-timings.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e-lanes:
+    name: E2E - ${{ matrix.lane }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Project editing took 19-21 min on the 2-core runner (issue #1148).
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: Settings and import
+            command: test:e2e:settings
+          - lane: Project editing
+            command: test:e2e:project-input
+          - lane: CAM and interaction
+            command: test:e2e:workflow-ui
+          # The GPU visibility and 3D bar specs run beside real worker startup,
+          # using the measured spare capacity of this lane rather than competing
+          # with CAM, whose 20-minute job limit the 3D pair helped exhaust.
+          - lane: Generation and rendering
+            command: test:e2e:generation
 
     steps:
       - name: Checkout
@@ -42,17 +129,46 @@ jobs:
         run: npm ci
 
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        # No --with-deps (issue #564): the apt half re-downloads system/font
+        # packages on every run and has repeatedly blown the lane's 10-minute
+        # timeout on degraded mirrors. The runner image already carries the
+        # shared libraries Chromium needs; the browser binary comes from
+        # Playwright's CDN, which is fast and unaffected.
+        run: npx playwright install chromium
 
-      - name: Run Playwright e2e
-        run: npm run test:e2e
+      - name: Run Playwright e2e lane
+        run: npm run ${{ matrix.command }} -- --reporter=list
 
-      - name: Upload Playwright failure artifacts
+      - name: Upload Playwright results and retry traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-${{ matrix.lane }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload Playwright failure report
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
-          path: |
-            playwright-report/
-            test-results/
+          name: playwright-report-${{ matrix.lane }}
+          path: playwright-report/
           if-no-files-found: ignore
+          retention-days: 14
+
+  e2e:
+    if: ${{ always() }}
+    needs: e2e-lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+
+    steps:
+      - name: Verify all E2E lanes passed
+        env:
+          E2E_LANES_RESULT: ${{ needs.e2e-lanes.result }}
+        run: |
+          if [ "$E2E_LANES_RESULT" != "success" ]; then
+            echo "::error::One or more E2E lanes failed: $E2E_LANES_RESULT"
+            exit 1
+          fi

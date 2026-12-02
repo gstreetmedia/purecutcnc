@@ -14,194 +14,136 @@
  * limitations under the License.
  */
 
-import { useCallback, useContext, useRef, useState } from 'react'
+import { ModelPlacementButton } from './ModelPlacementButton'
+import { memo, useCallback, useContext, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import { Icon } from '../Icon'
 import { ExpandedPanelContext } from '../layout/expandedPanelContext'
 import { Select } from '../Select'
 import { DisclosureSection } from '../common/DisclosureSection'
 import { ZRangeSlider } from './ZRangeSlider'
-import { defaultStock, getStockBounds, profileExceedsStock, profileHasSelfIntersection } from '../../types/project'
+import { clampDomainMax, validateZEdits } from './mixedValue'
+import { BulkTabProperties } from './BulkTabProperties'
+import { BulkClampProperties } from './BulkClampProperties'
+import { ChuckProperties } from './ChuckProperties'
+import { DraftTextInput } from './DraftTextInput'
+import { DraftNumberInput } from './DraftNumberInput'
+import { defaultStock, getStockBounds, isRoundStock, profileExceedsStock, profileHasSelfIntersection, roundStockDiameter, roundStockLength, tabShape } from '../../types/project'
+import type { StockAxis, TabShape } from '../../types/project'
+import { barLength, isBarStock, isSquareStock } from '../../types/barStock'
 import { useProjectStore } from '../../store/projectStore'
+import { originAfterStockEdit, resizeRoundStock, resizeSquareStock } from '../../store/helpers/stockShape'
+import { defaultRoundWorkholding, isRoundWorkholding, roundWorkholdingDiameter } from '../../store/helpers/roundWorkholding'
+import {
+  projectMachineMismatch,
+  projectType,
+  stockShapesForProjectType,
+} from '../../store/helpers/projectType'
+import { machineOptionsForType, projectTypeLabelKey } from './projectTypeChoice'
 import { getDefinitionId, getInstanceIdsForDefinition } from '../../store/helpers/featureDefinitions'
-import { isMachinable, sectionForOperation } from '../../store/helpers/featureRoles'
+import { canChooseSubtract, isMachinable, sectionForOperation } from '../../store/helpers/featureRoles'
 import type { FeatureTreeSection } from '../../store/helpers/featureRoles'
-import { defaultFontIdForStyle, getTextFontOptions } from '../../text'
-import { convertLength, formatLength, parseLengthInput } from '../../utils/units'
+import { getFeatureGeometryProfiles } from '../../text'
+import { TextToolDialog } from '../project/TextToolDialog'
+import { textPathRefreshState } from '../../store/helpers/textPathSource'
+import {
+  cannedShapeDepth,
+  cannedShapeEditorFor,
+  cannedShapeIsExpandable,
+  cannedShapeIsModel,
+  cannedShapeLabelKey,
+  cannedShapeSummary,
+  cannedShapeSurface,
+  cannedShapeZIsOwned,
+  isCannedFeature,
+} from '../../cannedShapes'
+import { CannedShapeSummaryLine } from './CannedShapeSummaryLine'
+import { rotaryPatternSurfaceOfFeature, rotarySurfaceZ } from '../../store/helpers/rotarySurface'
+import { aroundSurfaceStarts } from '../../store/helpers/turnedSheet'
+import { aroundSurfaceStartText } from './aroundSurfaceStartText'
+import { convertLength, formatLength } from '../../utils/units'
 import { MachineDefinitionManagerDialog } from '../machine/MachineDefinitionManagerDialog'
+import { getActiveMachineDefinition } from '../../engine/gcode/definitions'
+import { machineCandidates, machineSnapshotStatus } from '../../machine/registry'
+import { useMachineLibrary } from '../../machine/useMachineLibrary'
+import { useRequestUnitConversion } from '../project/UnitConversionContext'
 import type { FeatureOperation, RegionMaskMode } from '../../types/project'
+import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
+import { useI18n } from '../../i18n/i18nContext'
+import type { MessageKey } from '../../i18n/locales/en'
+import { activeFace, faceAngles, linkedCopiesOffFace, projectUsesBothFaces } from '../../store/helpers/activeFace'
+import { AuthoringFaceRow } from './FaceChip'
+import { FaceZRange } from './FaceZRange'
+import { FindCavitiesSection } from '../modelRecognition/FindCavitiesSection'
+import { rotaryProjectNeedsMm } from '../export/rotaryUnitsNotice'
 
-interface DraftTextInputProps {
-  value: string
-  disabled?: boolean
-  onCommit?: (value: string) => void
-}
-
-function DraftTextInput({ value, disabled = false, onCommit }: DraftTextInputProps) {
-  function reset(element: HTMLInputElement) {
-    element.value = value
-  }
-
-  function commit(element: HTMLInputElement) {
-    if (!onCommit) {
-      reset(element)
-      return
-    }
-
-    if (element.value !== value) {
-      onCommit(element.value)
-    } else {
-      reset(element)
-    }
-  }
-
-  return (
-    <input
-      type="text"
-      defaultValue={value}
-      disabled={disabled}
-      spellCheck={false}
-      onBlur={(event) => commit(event.currentTarget)}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') {
-          event.currentTarget.blur()
-          return
-        }
-
-        if (event.key === 'Escape') {
-          reset(event.currentTarget)
-          event.currentTarget.blur()
-        }
-      }}
-    />
-  )
-}
-
-interface DraftNumberInputProps {
-  value: number | null
-  units: 'mm' | 'inch'
-  min?: number
-  max?: number
-  disabled?: boolean
-  placeholder?: string
-  onCommit: (value: number) => void
-  validate?: (value: number) => boolean
-}
-
-function DraftNumberInput({
-  value,
-  units,
-  min,
-  max,
-  disabled = false,
-  placeholder,
-  onCommit,
-  validate,
-}: DraftNumberInputProps) {
-  function reset(element: HTMLInputElement) {
-    element.value = value === null ? '' : formatLength(value, units)
-  }
-
-  function isValid(next: number) {
-    if (!Number.isFinite(next)) return false
-    if (min !== undefined && next < min) return false
-    if (max !== undefined && next > max) return false
-    if (validate && !validate(next)) return false
-    return true
-  }
-
-  function commit(element: HTMLInputElement) {
-    if (element.value.trim() === '') {
-      reset(element)
-      return
-    }
-
-    const next = parseLengthInput(element.value, units)
-    if (next === null || !isValid(next)) {
-      reset(element)
-      return
-    }
-
-    if (value === null || next !== value) {
-      onCommit(next)
-    } else {
-      reset(element)
-    }
-  }
-
-  return (
-    <input
-      type="text"
-      inputMode="decimal"
-      defaultValue={value === null ? '' : formatLength(value, units)}
-      placeholder={placeholder}
-      disabled={disabled}
-      spellCheck={false}
-      data-numeric-entry="true"
-      onBlur={(event) => commit(event.currentTarget)}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter') {
-          event.currentTarget.blur()
-          return
-        }
-
-        if (event.key === 'Escape') {
-          reset(event.currentTarget)
-          event.currentTarget.blur()
-        }
-      }}
-    />
-  )
-}
-
-export function PropertiesPanel() {
-  const {
-    project,
-    selection,
-    addFeatureFolder,
-    startAddTabPlacement,
-    startAddClampPlacement,
-    assignFeaturesToFolder,
-    deleteTab,
-    deleteClamp,
-    deleteFeatureFolder,
-    toggleFolderGrouped,
-    setProjectName,
-    setShowFeatureInfo,
-    setProjectClearances,
-    setSelectedMachineId,
-    refreshMachineDefinitions,
-    setOrigin,
-    startPlaceOrigin,
-    loadBackdropImage,
-    backdropImageLoading,
-    setBackdropImageLoading,
-    updateBackdrop,
-    deleteBackdrop,
-    startMoveBackdrop,
-    startResizeBackdrop,
-    startRotateBackdrop,
-    setGrid,
-    setStock,
-    setStockSourceFeature,
-    setUnits,
-    updateTab,
-    updateClamp,
-    updateFeatureFolder,
-    updateFeature,
-    updateFeatures,
-    deleteFeature,
-    deleteFeatures,
-    enterSketchEdit,
-    enterStockSketchEdit,
-    enterTabEdit,
-    enterClampEdit,
-    deleteConstraint,
-    makeUnique,
-    expandTextFeature,
-  } = useProjectStore()
+/**
+ * Memoised because `App` subscribes to the whole store without a selector and
+ * renders `<PropertiesPanel />` inline, so every store write re-renders this
+ * panel as a child regardless of its own per-field selectors. The component
+ * takes no props, so the comparison is free and can never go stale.
+ *
+ * Without this the selectors below are inert: a 30-event canvas drag produced
+ * 30 panel renders both before and after converting them. With it, 0.
+ */
+export const PropertiesPanel = memo(function PropertiesPanel({ onEditModelPlacement }: {
+  onEditModelPlacement?: (ids: readonly string[], launcher: HTMLButtonElement, orientationId?: string) => void
+}) {
+  const project = useProjectStore((s) => s.project)
+  const selection = useProjectStore((s) => s.selection)
+  const addFeatureFolder = useProjectStore((s) => s.addFeatureFolder)
+  const startAddTabPlacement = useProjectStore((s) => s.startAddTabPlacement)
+  const startAddClampPlacement = useProjectStore((s) => s.startAddClampPlacement)
+  const assignFeaturesToFolder = useProjectStore((s) => s.assignFeaturesToFolder)
+  const deleteTab = useProjectStore((s) => s.deleteTab)
+  const deleteClamp = useProjectStore((s) => s.deleteClamp)
+  const deleteFeatureFolder = useProjectStore((s) => s.deleteFeatureFolder)
+  const toggleFolderGrouped = useProjectStore((s) => s.toggleFolderGrouped)
+  const setProjectName = useProjectStore((s) => s.setProjectName)
+  const setShowFeatureInfo = useProjectStore((s) => s.setShowFeatureInfo)
+  const setProjectClearances = useProjectStore((s) => s.setProjectClearances)
+  const setProjectMachine = useProjectStore((s) => s.setProjectMachine)
+  const { library: machineLibrary } = useMachineLibrary()
+  const setOrigin = useProjectStore((s) => s.setOrigin)
+  const startPlaceOrigin = useProjectStore((s) => s.startPlaceOrigin)
+  const loadBackdropImage = useProjectStore((s) => s.loadBackdropImage)
+  const backdropImageLoading = useProjectStore((s) => s.backdropImageLoading)
+  const setBackdropImageLoading = useProjectStore((s) => s.setBackdropImageLoading)
+  const updateBackdrop = useProjectStore((s) => s.updateBackdrop)
+  const deleteBackdrop = useProjectStore((s) => s.deleteBackdrop)
+  const startMoveBackdrop = useProjectStore((s) => s.startMoveBackdrop)
+  const startResizeBackdrop = useProjectStore((s) => s.startResizeBackdrop)
+  const startRotateBackdrop = useProjectStore((s) => s.startRotateBackdrop)
+  const setGrid = useProjectStore((s) => s.setGrid)
+  const setStock = useProjectStore((s) => s.setStock)
+  const setStockAndOrigin = useProjectStore((s) => s.setStockAndOrigin)
+  const setStockShape = useProjectStore((s) => s.setStockShape)
+  const setStockSourceFeature = useProjectStore((s) => s.setStockSourceFeature)
+  const updateTab = useProjectStore((s) => s.updateTab)
+  const updateClamp = useProjectStore((s) => s.updateClamp)
+  const updateFeatureFolder = useProjectStore((s) => s.updateFeatureFolder)
+  const updateFeature = useProjectStore((s) => s.updateFeature)
+  const updateFeatures = useProjectStore((s) => s.updateFeatures)
+  // The face rows appear only once the project uses both faces (issue #945).
+  const bothFaces = useProjectStore((s) => projectUsesBothFaces(s.project))
+  const workspaceFace = useProjectStore((s) => activeFace(s.project))
+  const face = faceAngles(project)
+  const deleteFeature = useProjectStore((s) => s.deleteFeature)
+  const deleteFeatures = useProjectStore((s) => s.deleteFeatures)
+  const beginHistoryTransaction = useProjectStore((s) => s.beginHistoryTransaction)
+  const commitHistoryTransaction = useProjectStore((s) => s.commitHistoryTransaction)
+  const enterSketchEdit = useProjectStore((s) => s.enterSketchEdit)
+  const enterStockSketchEdit = useProjectStore((s) => s.enterStockSketchEdit)
+  const enterTabEdit = useProjectStore((s) => s.enterTabEdit)
+  const enterClampEdit = useProjectStore((s) => s.enterClampEdit)
+  const deleteConstraint = useProjectStore((s) => s.deleteConstraint)
+  const makeUnique = useProjectStore((s) => s.makeUnique)
+  const expandTextFeature = useProjectStore((s) => s.expandTextFeature)
+  const expandCannedFeature = useProjectStore((s) => s.expandCannedFeature)
+  const features = useMemo(() => resolvedProjectFeatures(project), [project])
+  const { t } = useI18n()
   const backdropFileInputRef = useRef<HTMLInputElement>(null)
   const expandedPanelCtx = useContext(ExpandedPanelContext)
+  const requestUnitConversion = useRequestUnitConversion()
   const closeExpanded = useCallback(
     () => expandedPanelCtx?.closeExpandedPanel(),
     [expandedPanelCtx],
@@ -215,7 +157,7 @@ export function PropertiesPanel() {
   const minimumSnap = convertLength(0.0001, 'mm', units)
 
   const selectedFeature = selectedFeatureId
-    ? project.features.find((feature) => feature.id === selectedFeatureId) ?? null
+    ? features.find((feature) => feature.id === selectedFeatureId) ?? null
     : null
   const selectedNode = selection.selectedNode
   const selectedFolder =
@@ -230,7 +172,7 @@ export function PropertiesPanel() {
     selectedNode?.type === 'tab'
       ? project.tabs.find((tab) => tab.id === selectedNode.tabId) ?? null
       : null
-  const allSelectedFeatures = project.features.filter((feature) => selectedFeatureIds.includes(feature.id))
+  const allSelectedFeatures = features.filter((feature) => selectedFeatureIds.includes(feature.id))
   const commonSelectedFolderId =
     allSelectedFeatures.length > 0 &&
     allSelectedFeatures.every((feature) => feature.folderId === allSelectedFeatures[0]?.folderId)
@@ -257,10 +199,32 @@ export function PropertiesPanel() {
     )
       ? selectedRegionFeatures[0]?.regionMaskMode ?? 'include'
       : '__mixed__'
-  const selectedZEditableFeatures = allSelectedFeatures.filter(isMachinable)
+  const selectedZEditableFeatures = allSelectedFeatures.filter(
+    (feature) => isMachinable(feature) && !cannedShapeZIsOwned(feature.canned),
+  )
   const selectedZEditableFeatureIds = selectedZEditableFeatures.map((feature) => feature.id)
-  const selectedClosedEditableFeatures = selectedZEditableFeatures.filter((feature) => feature.sketch.profile.closed)
-  const selectedOpenEditableFeatures = selectedZEditableFeatures.filter((feature) => !feature.sketch.profile.closed)
+  // The rotary canned kinds have no Z control to share: their span comes from
+  // the parameter their Edit panel writes, so a multi-selection leaves them out
+  // of the shared editor (#1112 rt6-a, item 39). Since rt7-d a Thread's or
+  // Flutes' Depth is reported on its own Shape summary, which a multi-selection
+  // does not show — but the slot must still stay empty rather than fall through
+  // to the "follows stock" line below, because the span does come from the Edit
+  // panel (#1112 rt7-b). A Turn and a Polygon report nothing either, so a
+  // selection of kinds that all own their span stays empty too.
+  const selectedReportsCannedDepth = allSelectedFeatures.some(
+    (feature) => cannedShapeDepth(feature.canned) !== null,
+  )
+  const selectedAllOwnTheirZ = allSelectedFeatures.length > 0
+    && allSelectedFeatures.every((feature) => isMachinable(feature) && cannedShapeZIsOwned(feature.canned))
+  // Line-operation features (including closed profiles) are treated as
+  // open for Z purposes: they are engraved paths with bottom locked at
+  // zero, never bottom-editable.
+  const selectedClosedEditableFeatures = selectedZEditableFeatures.filter(
+    (feature) => feature.sketch.profile.closed && feature.operation !== 'line',
+  )
+  const selectedOpenEditableFeatures = selectedZEditableFeatures.filter(
+    (feature) => !feature.sketch.profile.closed || feature.operation === 'line',
+  )
   const hasOpenEditableFeatures = selectedOpenEditableFeatures.length > 0
   const commonSelectedZTop =
     selectedZEditableFeatures.length > 0 &&
@@ -280,17 +244,22 @@ export function PropertiesPanel() {
   const selectedNumericZTops = selectedZEditableFeatures
     .map((feature) => feature.z_top)
     .filter((value): value is number => typeof value === 'number')
-  const multiEditMinZTop =
-    selectedNumericZBottoms.length === selectedClosedEditableFeatures.length
-      ? Math.max(...selectedNumericZBottoms)
-      : null
-  const multiEditMaxZBottom =
-    selectedNumericZTops.length === selectedZEditableFeatures.length
-      ? Math.min(...selectedNumericZTops)
-      : null
-  const selectedMachine = project.meta.selectedMachineId
-      ? project.meta.machineDefinitions.find((definition) => definition.id === project.meta.selectedMachineId) ?? null
-      : null
+  // The project embeds only its own snapshot; the picker lists the current
+  // application library, plus the embedded machine when it is not in it.
+  const selectedMachine = getActiveMachineDefinition(project)
+  const machineStatus = machineSnapshotStatus(selectedMachine, machineLibrary)
+  // One candidate list for the machine picker (issue #1028).
+  const machineOptionCandidates = machineCandidates(machineLibrary, selectedMachine)
+  // The type's own machines come first; the rest keep their place under a
+  // heading, so a machine that does not suit the type stays selectable.
+  const currentProjectType = projectType(project)
+  const machineOptions = machineOptionsForType(
+    machineOptionCandidates,
+    currentProjectType,
+    t('featureTree.properties.machine.none'),
+    t('featureTree.properties.machine.groupOther'),
+  )
+  const machineMismatch = projectMachineMismatch(project)
 
   function handleBackdropFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
@@ -299,7 +268,7 @@ export function PropertiesPanel() {
     }
 
     if (!file.type.startsWith('image/')) {
-      alert('Backdrop must be a PNG or JPEG image.')
+      alert(t('featureTree.properties.backdrop.mustBeImage'))
       event.target.value = ''
       return
     }
@@ -309,7 +278,7 @@ export function PropertiesPanel() {
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : null
       if (!dataUrl) {
-        alert('Failed to read backdrop image.')
+        alert(t('featureTree.properties.backdrop.readFailed'))
         setBackdropImageLoading(false)
         event.target.value = ''
         return
@@ -327,14 +296,14 @@ export function PropertiesPanel() {
         event.target.value = ''
       }
       image.onerror = () => {
-        alert('Failed to decode backdrop image.')
+        alert(t('featureTree.properties.backdrop.decodeFailed'))
         setBackdropImageLoading(false)
         event.target.value = ''
       }
       image.src = dataUrl
     }
     reader.onerror = () => {
-      alert('Failed to read backdrop image.')
+      alert(t('featureTree.properties.backdrop.readFailed'))
       setBackdropImageLoading(false)
       event.target.value = ''
     }
@@ -342,6 +311,10 @@ export function PropertiesPanel() {
   }
 
   const [showManager, setShowManager] = useState(false)
+  // The text dialog is owned here so "Edit text…" reopens it with the run's
+  // current values, the same way a canned shape reopens its own panel
+  // (issue #1112 slice E).
+  const [editingTextId, setEditingTextId] = useState<string | null>(null)
 
   function renderContent() {
 
@@ -353,8 +326,8 @@ export function PropertiesPanel() {
       <Select
         value={value ?? ''}
         options={[
-          ...(value === '__mixed__' ? [{ value: '__mixed__', label: 'Mixed folders' }] : []),
-          { value: '', label: 'Root' },
+          ...(value === '__mixed__' ? [{ value: '__mixed__', label: t('featureTree.properties.select.mixedFolders') }] : []),
+          { value: '', label: t('featureTree.properties.select.root') },
           ...folders.map((folder) => ({ value: folder.id, label: folder.name })),
         ]}
         onChange={(next) => onChange(next === '' || next === '__mixed__' ? null : next)}
@@ -368,7 +341,7 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`project-name-${project.meta.name}`}
               value={project.meta.name}
@@ -376,26 +349,33 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Units</span>
+            <span>{t('featureTree.properties.units')}</span>
             <Select
               value={project.meta.units}
               options={[
-                { value: 'mm', label: 'Millimeters' },
-                { value: 'inch', label: 'Inches' },
+                { value: 'mm', label: t('featureTree.properties.units.mm') },
+                { value: 'inch', label: t('featureTree.properties.units.inch') },
               ]}
-              onChange={(value) => setUnits(value)}
+              onChange={(value) => {
+                requestUnitConversion(value)
+              }}
             />
           </label>
+          <div className="properties-field properties-field--project-type">
+            <span>{t('featureTree.properties.projectType')}</span>
+            {/* Chosen once, in the New project dialog, and stored (issue #1046). */}
+            <strong data-testid="project-type">{t(projectTypeLabelKey(currentProjectType))}</strong>
+          </div>
           <label className="properties-check">
             <input
               type="checkbox"
               checked={project.meta.showFeatureInfo}
               onChange={(event) => setShowFeatureInfo(event.target.checked)}
             />
-            Show feature info in sketch
+            {t('featureTree.properties.showFeatureInfo')}
           </label>
           <label className="properties-field">
-            <span>Safe Z</span>
+            <span>{t('featureTree.properties.safeZ')}</span>
             <DraftNumberInput
               key={`project-max-travel-z-${project.meta.maxTravelZ}`}
               value={project.meta.maxTravelZ}
@@ -405,7 +385,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Op Clear Z</span>
+            <span>{t('featureTree.properties.opClearZ')}</span>
             <DraftNumberInput
               key={`project-operation-clearance-z-${project.meta.operationClearanceZ}`}
               value={project.meta.operationClearanceZ}
@@ -415,7 +395,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Clamp Clear XY</span>
+            <span>{t("featureTree.properties.clampClearXY")}</span>
             <DraftNumberInput
               key={`project-clamp-clearance-xy-${project.meta.clampClearanceXY}`}
               value={project.meta.clampClearanceXY}
@@ -425,7 +405,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Clamp Clear Z</span>
+            <span>{t("featureTree.properties.clampClearZ")}</span>
             <DraftNumberInput
               key={`project-clamp-clearance-z-${project.meta.clampClearanceZ}`}
               value={project.meta.clampClearanceZ}
@@ -434,42 +414,71 @@ export function PropertiesPanel() {
               onCommit={(next) => setProjectClearances({ clampClearanceZ: next })}
             />
           </label>
+          <label className="properties-field">
+            <span>{t('featureTree.properties.maxSpoilboardCutDepth')}</span>
+            {/* The ceiling for every Edge Route's vertical overcut (issue #834). Absent reads as 0. */}
+            <DraftNumberInput
+              key={`project-max-spoilboard-cut-depth-${project.meta.maxSpoilboardCutDepth ?? 0}`}
+              value={project.meta.maxSpoilboardCutDepth ?? 0}
+              units={units}
+              min={0}
+              onCommit={(next) => setProjectClearances({ maxSpoilboardCutDepth: next })}
+            />
+          </label>
           <label className="properties-field properties-field--machine">
             <div className="properties-field-label-row">
-              <span>Machine</span>
-              <button
-                type="button"
-                className="tree-action-btn properties-refresh-btn"
-                onClick={refreshMachineDefinitions}
-                aria-label="Refresh machine definitions"
-                title="Refresh machine definitions"
-              >
-                <Icon id="refresh" size={15} />
-              </button>
+              <span>{t("featureTree.properties.machine")}</span>
             </div>
             <Select
               value={project.meta.selectedMachineId ?? ''}
-              options={[
-                { value: '', label: 'None' },
-                ...project.meta.machineDefinitions.map((definition) => ({ value: definition.id, label: definition.name })),
-              ]}
-              onChange={(value) => setSelectedMachineId(value || null)}
+              options={machineOptions}
+              onChange={(value) => {
+                if (!value) {
+                  setProjectMachine(null)
+                  return
+                }
+                // Re-picking a machine that is only in the project keeps the
+                // embedded snapshot rather than clearing the selection.
+                const picked = machineOptionCandidates.find((definition) => definition.id === value)
+                  ?? (selectedMachine?.id === value ? selectedMachine : null)
+                setProjectMachine(picked)
+              }}
             />
           </label>
           {selectedMachine ? (
             <div className="properties-machine-status">
               <span className={selectedMachine.builtin ? 'machine-manager-badge machine-manager-badge--builtin' : 'machine-manager-badge machine-manager-badge--custom'}>
-                {selectedMachine.builtin ? 'Built-in' : 'Custom'}
+                {selectedMachine.builtin ? t('featureTree.properties.machine.builtin') : t('featureTree.properties.machine.custom')}
               </span>
               <span className="properties-machine-ext">.{selectedMachine.fileExtension}</span>
-              {selectedMachine.builtin ? (
-                <span className="properties-machine-hint">duplicate to edit</span>
+              {machineStatus.kind === 'update-available' ? (
+                <span className="machine-manager-badge machine-manager-badge--update">
+                  {t('featureTree.properties.machine.updateAvailable')}
+                </span>
               ) : null}
+              {machineStatus.kind === 'not-in-library' ? (
+                <span className="machine-manager-badge machine-manager-badge--missing">
+                  {t('featureTree.properties.machine.notInLibrary')}
+                </span>
+              ) : null}
+              {selectedMachine.builtin ? (
+                <span className="properties-machine-hint">{t('featureTree.properties.machine.duplicateHint')}</span>
+              ) : null}
+            </div>
+          ) : null}
+          {selectedMachine && rotaryProjectNeedsMm(project, selectedMachine) ? (
+            <div className="properties-field-message cam-field-message" role="note" data-testid="machine-rotary-mm-required">
+              {t('featureTree.properties.machine.rotaryMmRequired', { machine: selectedMachine.name })}
+            </div>
+          ) : null}
+          {machineMismatch ? (
+            <div className="properties-field-message cam-field-message" role="note" data-testid="machine-type-mismatch">
+              {t('featureTree.properties.machine.mismatch', { type: t(projectTypeLabelKey(machineMismatch.expected)) })}
             </div>
           ) : null}
           <div className="properties-actions">
             <button type="button" onClick={() => setShowManager(true)}>
-              Manage machines...
+              {t('featureTree.properties.machine.manage')}
             </button>
           </div>
         </div>
@@ -482,11 +491,11 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
-            <DraftTextInput value="Grid" disabled />
+            <span>{t('featureTree.properties.name')}</span>
+            <DraftTextInput value={t('featureTree.properties.name.grid')} disabled />
           </label>
           <label className="properties-field">
-            <span>Grid Extent</span>
+            <span>{t("featureTree.properties.gridExtent")}</span>
             <DraftNumberInput
               key={`grid-extent-${project.grid.extent}`}
               value={project.grid.extent}
@@ -496,7 +505,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Major Lines</span>
+            <span>{t("featureTree.properties.majorLines")}</span>
             <DraftNumberInput
               key={`grid-major-${project.grid.majorSpacing}-${project.grid.minorSpacing}`}
               value={project.grid.majorSpacing}
@@ -507,7 +516,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Minor Lines</span>
+            <span>{t("featureTree.properties.minorLines")}</span>
             <DraftNumberInput
               key={`grid-minor-${project.grid.minorSpacing}-${project.grid.majorSpacing}`}
               value={project.grid.minorSpacing}
@@ -518,7 +527,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Snap Increment</span>
+            <span>{t("featureTree.properties.snapIncrement")}</span>
             <DraftNumberInput
               key={`grid-snap-${project.grid.snapIncrement}-${project.meta.units}`}
               value={project.grid.snapIncrement}
@@ -533,7 +542,7 @@ export function PropertiesPanel() {
               checked={project.grid.visible}
               onChange={(event) => setGrid({ ...project.grid, visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
         </div>
       </div>
@@ -545,6 +554,36 @@ export function PropertiesPanel() {
     const bounds = getStockBounds(project.stock)
     const width = bounds.maxX - bounds.minX
     const height = bounds.maxY - bounds.minY
+    const round = isRoundStock(project.stock) ? project.stock : null
+    const square = isSquareStock(project.stock) ? project.stock : null
+    // The shape control offers only what the project type does (issue #1028):
+    // milling and plasma cut a block, rotary turns a bar — round or square
+    // (issue #1016 C2-U1). A shape the current stock already has stays listed,
+    // so a bar kept from an earlier type can still be converted instead of
+    // becoming an unreachable value.
+    const offeredShapes = stockShapesForProjectType(currentProjectType)
+    const currentShape: 'block' | 'round' | 'square' = round ? 'round' : square ? 'square' : 'block'
+    const shapeOptions: ReadonlyArray<'block' | 'round' | 'square'> = offeredShapes.includes(currentShape)
+      ? offeredShapes
+      : [...offeredShapes, currentShape]
+    const shapeLabelKey = (shape: 'block' | 'round' | 'square'): MessageKey => shape === 'block'
+      ? 'featureTree.properties.stock.block'
+      : shape === 'round'
+        ? 'featureTree.properties.stock.roundBar'
+        : 'featureTree.properties.stock.squareBlank'
+    const commitRound = (change: { diameter?: number; length?: number; axis?: StockAxis }) => {
+      if (!round) return
+      const next = resizeRoundStock(round, change)
+      setStockAndOrigin(next, originAfterStockEdit(project.origin, project.stock, next))
+    }
+    // A square blank is resized through its own helper: the side is the physical
+    // thickness, the true pivot is side / 2, and a manual origin or a custom
+    // workholding diameter is preserved rather than reset (issue #1016 C2-S2).
+    const commitSquare = (change: { side?: number; length?: number; axis?: StockAxis }) => {
+      if (!square) return
+      const next = resizeSquareStock(square, change)
+      setStockAndOrigin(next, originAfterStockEdit(project.origin, project.stock, next))
+    }
 
     if (isFeatureStock) {
       const sourceFeature = project.stock.sourceFeature!
@@ -552,15 +591,15 @@ export function PropertiesPanel() {
         <div className="properties-panel">
           <div className="properties-group">
             <label className="properties-field">
-              <span>Name</span>
-              <DraftTextInput value="Stock" disabled />
+              <span>{t('featureTree.properties.name')}</span>
+              <DraftTextInput value={t('featureTree.properties.stock.nameDisabled')} disabled />
             </label>
             <label className="properties-field">
-              <span>Source Feature</span>
+              <span>{t("featureTree.properties.sourceFeature")}</span>
               <DraftTextInput value={sourceFeature.name} disabled />
             </label>
             <label className="properties-field">
-              <span>Thickness</span>
+              <span>{t("featureTree.properties.thickness")}</span>
               <DraftNumberInput
                 key={`stock-thickness-${project.stock.thickness}`}
                 value={project.stock.thickness}
@@ -572,7 +611,7 @@ export function PropertiesPanel() {
               />
             </label>
             <label className="properties-field">
-              <span>Color</span>
+              <span>{t("featureTree.properties.color")}</span>
               <input
                 type="color"
                 value={project.stock.color}
@@ -589,7 +628,7 @@ export function PropertiesPanel() {
                   setStock({ ...project.stock, visible: event.target.checked })
                 }}
               />
-              <span>Visible</span>
+              <span>{t("featureTree.properties.visible")}</span>
             </label>
             <div className="properties-actions" style={{ display: 'flex', gap: '8px', marginTop: '12px', flexDirection: 'column' }}>
               <button
@@ -597,14 +636,14 @@ export function PropertiesPanel() {
                 type="button"
                 onClick={() => { enterStockSketchEdit(sourceFeature.id); closeExpanded() }}
               >
-                Edit Sketch
+                {t('featureTree.properties.stock.editSketch')}
               </button>
               <button
                 className="feature-context-menu__item"
                 type="button"
                 onClick={() => { setStockSourceFeature(null); closeExpanded() }}
               >
-                Reset to Rectangle
+                {t('featureTree.properties.stock.resetToRect')}
               </button>
             </div>
           </div>
@@ -616,85 +655,225 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
-            <DraftTextInput value="Stock" disabled />
+            <span>{t('featureTree.properties.name')}</span>
+            <DraftTextInput value={t('featureTree.properties.stock.nameDisabled')} disabled />
           </label>
           <label className="properties-field">
-            <span>Width</span>
-            <DraftNumberInput
-              key={`stock-width-${width}-${height}-${project.stock.thickness}`}
-              value={width}
-              units={units}
-              min={minimumPanelSpan}
-              onCommit={(next) => {
-                const stock = defaultStock(next, height, project.stock.thickness)
-                stock.material = project.stock.material
-                stock.color = project.stock.color
-                stock.visible = project.stock.visible
-                setStock(stock)
-              }}
-            />
+            <span>{t('featureTree.properties.shape')}</span>
+            <div data-testid="stock-shape">
+              <Select
+                value={currentShape}
+                options={shapeOptions.map((shape) => ({
+                  value: shape,
+                  label: t(shapeLabelKey(shape)),
+                }))}
+                onChange={(value) => setStockShape(value)}
+                disabled={shapeOptions.length === 1}
+              />
+            </div>
           </label>
-          <label className="properties-field">
-            <span>Height</span>
-            <DraftNumberInput
-              key={`stock-height-${width}-${height}-${project.stock.thickness}`}
-              value={height}
-              units={units}
-              min={minimumPanelSpan}
-              onCommit={(next) => {
-                const stock = defaultStock(width, next, project.stock.thickness)
-                stock.material = project.stock.material
-                stock.color = project.stock.color
-                stock.visible = project.stock.visible
-                setStock(stock)
-              }}
-            />
-          </label>
-          <label className="properties-field">
-            <span>Thickness</span>
-            <DraftNumberInput
-              key={`stock-thickness-${width}-${height}-${project.stock.thickness}`}
-              value={project.stock.thickness}
-              units={units}
-              min={minimumLength}
-              onCommit={(next) => {
-                const stock = defaultStock(width, height, next)
-                stock.material = project.stock.material
-                stock.color = project.stock.color
-                stock.visible = project.stock.visible
-                setStock(stock)
-              }}
-            />
-          </label>
-          <label className="properties-field">
-            <span>Color</span>
-            <input
-              type="color"
-              value={project.stock.color}
-              onChange={(event) => {
-                const stock = defaultStock(width, height, project.stock.thickness)
-                stock.material = project.stock.material
-                stock.color = event.target.value
-                stock.visible = project.stock.visible
-                setStock(stock)
-              }}
-            />
-          </label>
-          <label className="properties-check">
-            <input
-              type="checkbox"
-              checked={project.stock.visible}
-              onChange={(event) => {
-                const stock = defaultStock(width, height, project.stock.thickness)
-                stock.material = project.stock.material
-                stock.color = project.stock.color
-                stock.visible = event.target.checked
-                setStock(stock)
-              }}
-            />
-            <span>Visible</span>
-          </label>
+          {round ? (
+            <>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.diameter')}</span>
+                <div data-testid="stock-diameter">
+                  <DraftNumberInput
+                    key={`stock-diameter-${roundStockDiameter(round)}`}
+                    value={roundStockDiameter(round)}
+                    units={units}
+                    min={minimumLength}
+                    onCommit={(next) => commitRound({ diameter: next })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.length')}</span>
+                <div data-testid="stock-length">
+                  <DraftNumberInput
+                    key={`stock-length-${roundStockLength(round)}`}
+                    value={roundStockLength(round)}
+                    units={units}
+                    min={minimumLength}
+                    onCommit={(next) => commitRound({ length: next })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.axis')}</span>
+                <div data-testid="stock-axis">
+                  <Select
+                    value={round.axis}
+                    options={[
+                      { value: 'x', label: t('featureTree.properties.axis.x') },
+                      { value: 'y', label: t('featureTree.properties.axis.y') },
+                    ]}
+                    onChange={(value) => commitRound({ axis: value })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.color")}</span>
+                <input
+                  type="color"
+                  value={project.stock.color}
+                  onChange={(event) => {
+                    // Keep the bar: rebuild only the colour, never defaultStock.
+                    setStock({ ...project.stock, color: event.target.value })
+                  }}
+                />
+              </label>
+              <label className="properties-check">
+                <input
+                  type="checkbox"
+                  checked={project.stock.visible}
+                  onChange={(event) => {
+                    setStock({ ...project.stock, visible: event.target.checked })
+                  }}
+                />
+                <span>{t("featureTree.properties.visible")}</span>
+              </label>
+            </>
+          ) : square ? (
+            <>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.side')}</span>
+                <div data-testid="stock-side">
+                  <DraftNumberInput
+                    key={`stock-side-${square.thickness}`}
+                    value={square.thickness}
+                    units={units}
+                    min={minimumLength}
+                    onCommit={(next) => commitSquare({ side: next })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.length')}</span>
+                <div data-testid="stock-length">
+                  <DraftNumberInput
+                    key={`stock-length-${barLength(square)}`}
+                    value={barLength(square)}
+                    units={units}
+                    min={minimumLength}
+                    onCommit={(next) => commitSquare({ length: next })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t('featureTree.properties.axis')}</span>
+                <div data-testid="stock-axis">
+                  <Select
+                    value={square.axis}
+                    options={[
+                      { value: 'x', label: t('featureTree.properties.axis.x') },
+                      { value: 'y', label: t('featureTree.properties.axis.y') },
+                    ]}
+                    onChange={(value) => commitSquare({ axis: value })}
+                  />
+                </div>
+              </label>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.color")}</span>
+                <input
+                  type="color"
+                  value={project.stock.color}
+                  onChange={(event) => {
+                    // Keep the blank: rebuild only the colour, never defaultStock.
+                    setStock({ ...square, color: event.target.value })
+                  }}
+                />
+              </label>
+              <label className="properties-check">
+                <input
+                  type="checkbox"
+                  checked={project.stock.visible}
+                  onChange={(event) => {
+                    setStock({ ...square, visible: event.target.checked })
+                  }}
+                />
+                <span>{t("featureTree.properties.visible")}</span>
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.width")}</span>
+                <DraftNumberInput
+                  key={`stock-width-${width}-${height}-${project.stock.thickness}`}
+                  value={width}
+                  units={units}
+                  min={minimumPanelSpan}
+                  onCommit={(next) => {
+                    const stock = defaultStock(next, height, project.stock.thickness)
+                    stock.material = project.stock.material
+                    stock.color = project.stock.color
+                    stock.visible = project.stock.visible
+                    setStock(stock)
+                  }}
+                />
+              </label>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.height")}</span>
+                <DraftNumberInput
+                  key={`stock-height-${width}-${height}-${project.stock.thickness}`}
+                  value={height}
+                  units={units}
+                  min={minimumPanelSpan}
+                  onCommit={(next) => {
+                    const stock = defaultStock(width, next, project.stock.thickness)
+                    stock.material = project.stock.material
+                    stock.color = project.stock.color
+                    stock.visible = project.stock.visible
+                    setStock(stock)
+                  }}
+                />
+              </label>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.thickness")}</span>
+                <DraftNumberInput
+                  key={`stock-thickness-${width}-${height}-${project.stock.thickness}`}
+                  value={project.stock.thickness}
+                  units={units}
+                  min={minimumLength}
+                  onCommit={(next) => {
+                    const stock = defaultStock(width, height, next)
+                    stock.material = project.stock.material
+                    stock.color = project.stock.color
+                    stock.visible = project.stock.visible
+                    setStock(stock)
+                  }}
+                />
+              </label>
+              <label className="properties-field">
+                <span>{t("featureTree.properties.color")}</span>
+                <input
+                  type="color"
+                  value={project.stock.color}
+                  onChange={(event) => {
+                    const stock = defaultStock(width, height, project.stock.thickness)
+                    stock.material = project.stock.material
+                    stock.color = event.target.value
+                    stock.visible = project.stock.visible
+                    setStock(stock)
+                  }}
+                />
+              </label>
+              <label className="properties-check">
+                <input
+                  type="checkbox"
+                  checked={project.stock.visible}
+                  onChange={(event) => {
+                    const stock = defaultStock(width, height, project.stock.thickness)
+                    stock.material = project.stock.material
+                    stock.color = project.stock.color
+                    stock.visible = event.target.checked
+                    setStock(stock)
+                  }}
+                />
+                <span>{t("featureTree.properties.visible")}</span>
+              </label>
+            </>
+          )}
         </div>
       </div>
     )
@@ -707,7 +886,7 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`origin-name-${project.origin.name}`}
               value={project.origin.name}
@@ -715,7 +894,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Z</span>
+            <span>{t("featureTree.properties.z")}</span>
             <DraftNumberInput
               key={`origin-z-${project.origin.z}`}
               value={project.origin.z}
@@ -729,39 +908,39 @@ export function PropertiesPanel() {
               checked={project.origin.visible}
               onChange={(event) => setOrigin({ ...project.origin, visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
         </div>
 
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => { startPlaceOrigin(); closeExpanded() }}>
-            Place Origin
+            {t('featureTree.properties.origin.placeOrigin')}
           </button>
         </div>
 
         <div className="properties-group">
-          <span className="dialog-section-title" style={{ fontSize: '11px', marginBottom: '4px', display: 'block' }}>Presets</span>
+          <span className="dialog-section-title" style={{ fontSize: '11px', marginBottom: '4px', display: 'block' }}>{t('featureTree.properties.origin.presets')}</span>
           <div className="properties-actions">
             <button 
               className="feat-btn" 
               type="button"
               onClick={() => setOrigin({ ...project.origin, x: bounds.minX, y: bounds.minY, z: project.stock.thickness })}
             >
-              Top Left
+              {t('featureTree.properties.origin.topLeft')}
             </button>
             <button 
               className="feat-btn" 
               type="button"
               onClick={() => setOrigin({ ...project.origin, x: (bounds.minX + bounds.maxX) / 2, y: (bounds.minY + bounds.maxY) / 2, z: project.stock.thickness })}
             >
-              Center Top
+              {t('featureTree.properties.origin.centerTop')}
             </button>
             <button 
               className="feat-btn" 
               type="button"
               onClick={() => setOrigin({ ...project.origin, x: bounds.minX, y: bounds.maxY, z: 0 })}
             >
-              Bottom Left
+              {t('featureTree.properties.origin.bottomLeft')}
             </button>
           </div>
         </div>
@@ -776,7 +955,7 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`backdrop-name-${backdrop?.name ?? 'Backdrop'}`}
               value={backdrop?.name ?? 'Backdrop'}
@@ -785,10 +964,10 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Image</span>
+            <span>{t("featureTree.properties.image")}</span>
             <DraftTextInput
               key={`backdrop-image-${backdrop?.imageDataUrl ?? 'none'}-${backdrop?.intrinsicWidth ?? 0}-${backdrop?.intrinsicHeight ?? 0}`}
-              value={backdrop ? `${backdrop.name} (${backdrop.intrinsicWidth} × ${backdrop.intrinsicHeight})` : 'No image loaded'}
+              value={backdrop ? `${backdrop.name} (${backdrop.intrinsicWidth} × ${backdrop.intrinsicHeight})` : t('featureTree.properties.backdrop.noImage')}
               disabled
             />
           </label>
@@ -799,10 +978,10 @@ export function PropertiesPanel() {
               disabled={!backdrop}
               onChange={(event) => updateBackdrop({ visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
           <label className="properties-field">
-            <span>Opacity</span>
+            <span>{t("featureTree.properties.opacity")}</span>
             <input
               type="range"
               min="5"
@@ -814,7 +993,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Width</span>
+            <span>{t("featureTree.properties.width")}</span>
             <DraftNumberInput
               key={`backdrop-width-${backdrop?.width ?? 0}`}
               value={backdrop?.width ?? 0}
@@ -825,7 +1004,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Height</span>
+            <span>{t("featureTree.properties.height")}</span>
             <DraftNumberInput
               key={`backdrop-height-${backdrop?.height ?? 0}`}
               value={backdrop?.height ?? 0}
@@ -836,15 +1015,16 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Angle</span>
+            <span>{t("featureTree.properties.angle")}</span>
             <DraftTextInput
-              key={`backdrop-angle-${backdrop?.orientationAngle ?? 90}`}
-              value={String(Math.round((backdrop?.orientationAngle ?? 90) * 1000) / 1000)}
+              key={`backdrop-angle-${backdrop?.orientationAngle ?? 90}-${workspaceFace}`}
+              // Shown as the backdrop points on the face in view; stored in stock space (#945).
+              value={String(Math.round(face.direction(backdrop?.orientationAngle ?? 90) * 1000) / 1000)}
               disabled={!backdrop}
               onCommit={(next) => {
                 const parsed = Number(next)
                 if (Number.isFinite(parsed)) {
-                  updateBackdrop({ orientationAngle: parsed })
+                  updateBackdrop({ orientationAngle: face.direction(parsed) })
                 }
               }}
             />
@@ -853,25 +1033,25 @@ export function PropertiesPanel() {
 
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => backdropFileInputRef.current?.click()} disabled={backdropImageLoading}>
-            {backdropImageLoading ? 'Loading Image...' : backdrop ? 'Replace Image' : 'Load Image'}
+            {backdropImageLoading ? t('featureTree.properties.backdrop.loading') : backdrop ? t('featureTree.properties.backdrop.replaceImage') : t('featureTree.properties.backdrop.loadImage')}
           </button>
           <button className="feat-btn" type="button" onClick={() => { startMoveBackdrop(); closeExpanded() }} disabled={!backdrop || backdropImageLoading}>
-            Move
+            {t('featureTree.properties.backdrop.move')}
           </button>
           <button className="feat-btn" type="button" onClick={() => { startResizeBackdrop(); closeExpanded() }} disabled={!backdrop || backdropImageLoading}>
-            Resize
+            {t('featureTree.properties.backdrop.resize')}
           </button>
           <button className="feat-btn" type="button" onClick={() => { startRotateBackdrop(); closeExpanded() }} disabled={!backdrop || backdropImageLoading}>
-            Rotate
+            {t('featureTree.properties.backdrop.rotate')}
           </button>
           <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteBackdrop(); closeExpanded() }} disabled={!backdrop || backdropImageLoading}>
-            Delete
+            {t('featureTree.properties.backdrop.delete')}
           </button>
         </div>
         {backdropImageLoading ? (
           <div className="properties-inline-status" role="status" aria-live="polite">
             <span className="inline-spinner" aria-hidden="true" />
-            Decoding backdrop image...
+            {t('featureTree.properties.backdrop.decoding')}
           </div>
         ) : null}
 
@@ -891,21 +1071,21 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
-            <DraftTextInput value="Features" disabled />
+            <span>{t('featureTree.properties.name')}</span>
+            <DraftTextInput value={t('featureTree.properties.name.features')} disabled />
           </label>
           <label className="properties-field">
-            <span>Folders</span>
+            <span>{t("featureTree.properties.folders")}</span>
             <DraftTextInput value={`${project.featureFolders.length}`} disabled />
           </label>
           <label className="properties-field">
-            <span>Features</span>
-            <DraftTextInput value={`${project.features.length}`} disabled />
+            <span>{t("featureTree.properties.features")}</span>
+            <DraftTextInput value={`${features.length}`} disabled />
           </label>
         </div>
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => { addFeatureFolder(); closeExpanded() }}>
-            Add Folder
+            {t('featureTree.properties.actions.addFolder')}
           </button>
         </div>
       </div>
@@ -917,17 +1097,17 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
-            <DraftTextInput value="Clamps" disabled />
+            <span>{t('featureTree.properties.name')}</span>
+            <DraftTextInput value={t('featureTree.properties.name.clamps')} disabled />
           </label>
           <label className="properties-field">
-            <span>Clamps</span>
+            <span>{t("featureTree.properties.clamps")}</span>
             <DraftTextInput value={`${project.clamps.length}`} disabled />
           </label>
         </div>
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => { startAddClampPlacement(); closeExpanded() }}>
-            Add Clamp
+            {t('featureTree.properties.actions.addClamp')}
           </button>
         </div>
       </div>
@@ -939,17 +1119,23 @@ export function PropertiesPanel() {
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
-            <DraftTextInput value="Tabs" disabled />
+            <span>{t('featureTree.properties.name')}</span>
+            <DraftTextInput value={t('featureTree.properties.name.tabs')} disabled />
           </label>
           <label className="properties-field">
-            <span>Tabs</span>
+            <span>{t("featureTree.properties.tabs")}</span>
             <DraftTextInput value={`${project.tabs.length}`} disabled />
           </label>
         </div>
         <div className="properties-actions">
-          <button className="feat-btn" type="button" onClick={() => { startAddTabPlacement(); closeExpanded() }}>
-            Add Tab
+          <button
+            className="feat-btn"
+            type="button"
+            disabled={workspaceFace === 'around'}
+            title={workspaceFace === 'around' ? t('featureTree.treeRow.addEntry.tabAround') : undefined}
+            onClick={() => { startAddTabPlacement(); closeExpanded() }}
+          >
+            {t('featureTree.properties.actions.addTab')}
           </button>
         </div>
       </div>
@@ -957,13 +1143,20 @@ export function PropertiesPanel() {
   }
 
   if (selectedFolder) {
-    const featureCount = project.features.filter((feature) => feature.folderId === selectedFolder.id).length
+    const featureCount = features.filter((feature) => feature.folderId === selectedFolder.id).length
 
     return (
       <div className="properties-panel">
+        {onEditModelPlacement && (
+          <ModelPlacementButton
+            project={project}
+            ids={project.features.filter((feature) => feature.folderId === selectedFolder.id).map((feature) => feature.id)}
+            onOpen={onEditModelPlacement}
+          />
+        )}
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`folder-name-${selectedFolder.id}-${selectedFolder.name}`}
               value={selectedFolder.name}
@@ -971,7 +1164,7 @@ export function PropertiesPanel() {
             />
           </label>
           <label className="properties-field">
-            <span>Features</span>
+            <span>{t("featureTree.properties.features")}</span>
             <DraftTextInput value={`${featureCount}`} disabled />
           </label>
           <label className="properties-check">
@@ -982,122 +1175,189 @@ export function PropertiesPanel() {
                 updateFeatureFolder(selectedFolder.id, { collapsed: !event.target.checked })
               }
             />
-            <span>Expanded</span>
+            <span>{t("featureTree.properties.expanded")}</span>
           </label>
         </div>
         <div className="properties-actions">
           <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteFeatureFolder(selectedFolder.id); closeExpanded() }}>
-            Delete Folder
+            {t('featureTree.properties.actions.deleteFolder')}
           </button>
         </div>
       </div>
     )
   }
 
+  if (selection.selectedClampIds.length > 1) {
+    const selectedClamps = project.clamps.filter((c) => selection.selectedClampIds.includes(c.id))
+    return <BulkClampProperties selectedClamps={selectedClamps} units={units} onClose={closeExpanded} />
+  }
+
   if (selectedClamp) {
-    const minimumClampSize = convertLength(0.1, 'mm', units)
+    // A chuck and a tailstock are round about the bar's axis, so both bar
+    // shapes get the same workholding controls (issue #1016 C2 F1): on a
+    // square blank the helpers use the true pivot and a diameter that clears
+    // the corners, exactly as they do on a round bar.
+    const bar = isBarStock(project.stock) ? project.stock : null
+    const barWorkholding = bar && isRoundWorkholding(selectedClamp) ? bar : null
+    const clampDomain = clampDomainMax(
+      [selectedClamp.height],
+      convertLength(5, 'mm', units),
+      convertLength(5, 'mm', units),
+    )
+    const clampType: 'clamp' | 'chuck' | 'tailstock' =
+      selectedClamp.type === 'chuck'
+        ? 'chuck'
+        : selectedClamp.type === 'tailstock'
+          ? 'tailstock'
+          : 'clamp'
+    // "Clamp" stands for every plain type; the two round types take their
+    // default place and size from the bar they sit on.
+    const chooseClampType = (value: 'clamp' | 'chuck' | 'tailstock') => {
+      if (value === 'clamp') {
+        updateClamp(selectedClamp.id, { type: 'step_clamp' })
+        return
+      }
+      if (bar) {
+        updateClamp(selectedClamp.id, defaultRoundWorkholding(value, bar, units))
+      }
+    }
     return (
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`clamp-name-${selectedClamp.id}-${selectedClamp.name}`}
               value={selectedClamp.name}
               onCommit={(next) => updateClamp(selectedClamp.id, { name: next })}
             />
           </label>
-          <label className="properties-field">
-            <span>Z Top</span>
-            <DraftNumberInput
-              key={`clamp-height-${selectedClamp.id}-${selectedClamp.height}`}
-              value={selectedClamp.height}
+          {bar ? (
+            <label className="properties-field">
+              <span>{t('featureTree.properties.clampType')}</span>
+              <div data-testid="clamp-type">
+                <Select
+                  value={clampType}
+                  options={[
+                    { value: 'clamp', label: t('featureTree.properties.clampType.clamp') },
+                    { value: 'chuck', label: t('featureTree.properties.clampType.chuck') },
+                    { value: 'tailstock', label: t('featureTree.properties.clampType.tailstock') },
+                  ]}
+                  onChange={chooseClampType}
+                />
+              </div>
+            </label>
+          ) : null}
+          {barWorkholding && selectedClamp.type === 'chuck' ? (
+            <ChuckProperties clamp={selectedClamp} stock={barWorkholding} units={units} onChange={(patch) => updateClamp(selectedClamp.id, patch)} />
+          ) : barWorkholding ? (
+            <label className="properties-field">
+              <span>{t('featureTree.properties.diameter')}</span>
+              <div data-testid="clamp-diameter">
+                <DraftNumberInput
+                  key={`clamp-diameter-${selectedClamp.id}-${roundWorkholdingDiameter(selectedClamp, barWorkholding)}`}
+                  value={roundWorkholdingDiameter(selectedClamp, barWorkholding)}
+                  units={units}
+                  min={minimumLength}
+                  // The store derives the height from whatever size is set here.
+                  onCommit={(next) => updateClamp(selectedClamp.id, barWorkholding.axis === 'x' ? { h: next } : { w: next })}
+                />
+              </div>
+            </label>
+          ) : (
+            <ZRangeSlider
+              selectionKey={`clamp-${selectedClamp.id}`}
+              zTop={selectedClamp.height}
+              zBottom={0}
+              domainMin={0}
+              domainMax={clampDomain}
               units={units}
-              min={minimumClampSize}
-              onCommit={(next) => updateClamp(selectedClamp.id, { height: next })}
+              bottomLocked
+              onCommit={(patch) => {
+                if (patch.top !== undefined) { updateClamp(selectedClamp.id, { height: patch.top }) }
+                return true
+              }}
             />
-          </label>
-          <label className="properties-field">
-            <span>Z Bottom</span>
-            <DraftNumberInput
-              key={`clamp-zbottom-${selectedClamp.id}`}
-              value={0}
-              units={units}
-              min={0}
-              max={0}
-              onCommit={() => {}}
-            />
-          </label>
+          )}
           <label className="properties-check">
             <input
               type="checkbox"
               checked={selectedClamp.visible}
               onChange={(event) => updateClamp(selectedClamp.id, { visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
         </div>
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => { enterClampEdit(selectedClamp.id); closeExpanded() }}>
-            Edit Sketch
+            {t('featureTree.properties.stock.editSketch')}
           </button>
           <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteClamp(selectedClamp.id); closeExpanded() }}>
-            Delete Clamp
+            {t('featureTree.properties.actions.deleteClamp')}
           </button>
         </div>
       </div>
     )
   }
 
+  if (selection.selectedTabIds.length > 1) {
+    const selectedTabs = project.tabs.filter((t) => selection.selectedTabIds.includes(t.id))
+    return <BulkTabProperties selectedTabs={selectedTabs} units={units} stockThickness={project.stock.thickness} onClose={closeExpanded} />
+  }
+
   if (selectedTab) {
+    const tabDomainMax = Math.max(selectedTab.z_top, project.stock.thickness, convertLength(5, 'mm', units))
     return (
       <div className="properties-panel">
         <div className="properties-group">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`tab-name-${selectedTab.id}-${selectedTab.name}`}
               value={selectedTab.name}
               onCommit={(next) => updateTab(selectedTab.id, { name: next })}
             />
           </label>
+          <ZRangeSlider
+            selectionKey={`tab-${selectedTab.id}`}
+            zTop={selectedTab.z_top}
+            zBottom={selectedTab.z_bottom}
+            domainMin={0}
+            domainMax={tabDomainMax}
+            units={units}
+            onCommit={(patch) => {
+              if (patch.top !== undefined) updateTab(selectedTab.id, { z_top: patch.top })
+              if (patch.bottom !== undefined) updateTab(selectedTab.id, { z_bottom: patch.bottom })
+              return true
+            }}
+          />
           <label className="properties-field">
-            <span>Z Top</span>
-            <DraftNumberInput
-              key={`tab-ztop-${selectedTab.id}-${selectedTab.z_top}`}
-              value={selectedTab.z_top}
-              units={units}
-              min={0}
-              validate={(next) => next >= selectedTab.z_bottom}
-              onCommit={(next) => updateTab(selectedTab.id, { z_top: next })}
-            />
+            <span>{t('featureTree.properties.tabShape')}</span>
+            <select
+              value={tabShape(selectedTab)}
+              onChange={(event) => updateTab(selectedTab.id, { shape: event.target.value as TabShape })}
+              data-testid="tab-shape"
+            >
+              <option value="rect">{t('featureTree.properties.tabShape.rect')}</option>
+              <option value="smooth">{t('featureTree.properties.tabShape.smooth')}</option>
+            </select>
           </label>
-          <label className="properties-field">
-            <span>Z Bottom</span>
-            <DraftNumberInput
-              key={`tab-zbottom-${selectedTab.id}-${selectedTab.z_bottom}`}
-              value={selectedTab.z_bottom}
-              units={units}
-              min={0}
-              validate={(next) => next <= selectedTab.z_top}
-              onCommit={(next) => updateTab(selectedTab.id, { z_bottom: next })}
-            />
-          </label>
+          <span className="properties-hint">{t('featureTree.properties.tabShape.hint')}</span>
           <label className="properties-check">
             <input
               type="checkbox"
               checked={selectedTab.visible}
               onChange={(event) => updateTab(selectedTab.id, { visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
         </div>
         <div className="properties-actions">
           <button className="feat-btn" type="button" onClick={() => { enterTabEdit(selectedTab.id); closeExpanded() }}>
-            Edit Sketch
+            {t('featureTree.properties.stock.editSketch')}
           </button>
           <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteTab(selectedTab.id); closeExpanded() }}>
-            Delete Tab
+            {t('featureTree.properties.actions.deleteTab')}
           </button>
         </div>
       </div>
@@ -1108,14 +1368,15 @@ export function PropertiesPanel() {
     if (selectedFeatureIds.length > 1) {
       return (
         <div className="properties-panel">
+          {onEditModelPlacement && <ModelPlacementButton project={project} ids={selectedFeatureIds} onOpen={onEditModelPlacement} />}
           {selection.groupFolderId ? (() => {
             const groupFolder = project.featureFolders.find(f => f.id === selection.groupFolderId)
             if (!groupFolder) return null
             return (
               <div className="properties-group">
-                <span className="properties-section-title">Group</span>
+                <span className="properties-section-title">{t('featureTree.properties.multi.group')}</span>
                 <label className="properties-field">
-                  <span>Name</span>
+                  <span>{t('featureTree.properties.name')}</span>
                   <DraftTextInput
                     key={`group-name-${groupFolder.id}-${groupFolder.name}`}
                     value={groupFolder.name}
@@ -1124,10 +1385,10 @@ export function PropertiesPanel() {
                 </label>
                 <div className="properties-actions">
                   <button className="feat-btn" type="button" onClick={() => toggleFolderGrouped(groupFolder.id)}>
-                    Ungroup
+                    {t('featureTree.properties.multi.ungroup')}
                   </button>
                   <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteFeatureFolder(groupFolder.id); closeExpanded() }}>
-                    Delete Group
+                    {t('featureTree.properties.multi.deleteGroup')}
                   </button>
                 </div>
               </div>
@@ -1135,40 +1396,41 @@ export function PropertiesPanel() {
           })() : null}
           <div className="properties-group">
             <label className="properties-field">
-              <span>Selection</span>
-              <DraftTextInput value={`${selectedFeatureIds.length} Features`} disabled />
+              <span>{t("featureTree.properties.selection")}</span>
+              <DraftTextInput value={t('featureTree.properties.multi.featuresCount', { count: selectedFeatureIds.length })} disabled />
             </label>
             <label className="properties-field">
-              <span>Edit Sketch</span>
-              <DraftTextInput value="Disabled for multi-select" disabled />
+              <span>{t("featureTree.properties.editSketch")}</span>
+              <DraftTextInput value={t('featureTree.properties.editSketchDisabledMulti')} disabled />
             </label>
             <label className="properties-field">
-              <span>Folder</span>
+              <span>{t("featureTree.properties.folder")}</span>
               {renderFolderSelect(commonSelectedFolderId, (folderId) => {
                 assignFeaturesToFolder(selectedFeatureIds, folderId)
               }, allSelectedInGroupedFolder)}
             </label>
             <label className="properties-field">
-              <span>Operation</span>
-              {allSelectedFeatures.every((f) => !f.sketch.profile.closed || f.operation === 'line') && allSelectedFeatures.length > 0 ? (
-                <div className="properties-locked-field" title="All selected features are open profiles — convert them individually in the tree">
-                  <span>Open profiles</span>
+              <span>{t("featureTree.properties.operation")}</span>
+              {allSelectedFeatures.length > 0 && allSelectedFeatures.every((f) => !f.sketch.profile.closed) ? (
+                <div className="properties-locked-field" title={t('featureTree.properties.multi.editSketchDisabled')}>
+                  <span>{t('featureTree.properties.multi.openProfiles')}</span>
                   <span className="properties-locked-hint" aria-hidden="true">🔒</span>
                 </div>
               ) : allSelectedFeatures.some((f) => f.operation === 'model') ? (
-                <div className="properties-locked-field" title="Model entries cannot change operation type here">
-                  <span>Contains model features</span>
+                <div className="properties-locked-field" title={t('featureTree.properties.multi.modelLockedTooltip')}>
+                  <span>{t('featureTree.properties.multi.containsModel')}</span>
                   <span className="properties-locked-hint" aria-hidden="true">🔒</span>
                 </div>
               ) : (
                 <Select
                   value={commonSelectedOperation ?? ''}
                   options={[
-                    ...(commonSelectedOperation === '__mixed__' ? [{ value: '__mixed__', label: 'Mixed operations' }] : []),
-                    { value: 'subtract', label: 'Subtract' },
-                    { value: 'add', label: 'Add' },
-                    { value: 'region', label: 'Region mask' },
-                    { value: 'construction', label: 'Construction' },
+                    ...(commonSelectedOperation === '__mixed__' ? [{ value: '__mixed__', label: t('featureTree.properties.select.mixedOperations') }] : []),
+                    { value: 'subtract', label: t('featureTree.properties.operation.subtract') },
+                    { value: 'add', label: t('featureTree.properties.operation.add') },
+                    { value: 'line', label: t('featureTree.properties.operation.line') },
+                    { value: 'region', label: t('featureTree.properties.operation.region') },
+                    { value: 'construction', label: t('featureTree.properties.operation.construction') },
                   ]}
                   onChange={(value) => updateFeatures(selectedFeatureIds, {
                     operation: value as FeatureOperation,
@@ -1178,13 +1440,13 @@ export function PropertiesPanel() {
             </label>
             {selectedRegionFeatures.length > 0 && selectedRegionFeatures.length === allSelectedFeatures.length ? (
               <label className="properties-field">
-                <span>Mask mode</span>
+                <span>{t("featureTree.properties.maskMode")}</span>
                 <Select
                   value={commonSelectedRegionMaskMode}
                   options={[
-                    ...(commonSelectedRegionMaskMode === '__mixed__' ? [{ value: '__mixed__', label: 'Mixed modes' }] : []),
-                    { value: 'include', label: 'Include' },
-                    { value: 'exclude', label: 'Exclude' },
+                    ...(commonSelectedRegionMaskMode === '__mixed__' ? [{ value: '__mixed__', label: t('featureTree.properties.select.mixedModes') }] : []),
+                    { value: 'include', label: t('featureTree.properties.maskMode.include') },
+                    { value: 'exclude', label: t('featureTree.properties.maskMode.exclude') },
                   ]}
                   onChange={(value) => {
                     if (value === '__mixed__') return
@@ -1196,76 +1458,88 @@ export function PropertiesPanel() {
                 />
               </label>
             ) : null}
-            {selectedZEditableFeatures.length > 0 ? (
-              <>
-                <label className="properties-field">
-                  <span>Z Top</span>
-                  <DraftNumberInput
-                    key={`multi-feature-ztop-${selectedZEditableFeatureIds.join(',')}-${commonSelectedZTop ?? 'mixed'}-${commonSelectedZBottom ?? 'mixed'}`}
-                    value={commonSelectedZTop}
-                    units={units}
-                    min={0}
-                    placeholder="Mixed values"
-                    validate={(next) => multiEditMinZTop === null || next >= multiEditMinZTop}
-                    onCommit={(next) => updateFeatures(selectedZEditableFeatureIds, { z_top: next })}
-                  />
-                </label>
-                {hasOpenEditableFeatures && selectedClosedEditableFeatures.length === 0 ? (
-                  <label className="properties-field">
-                    <span>Z Bottom</span>
-                    <DraftNumberInput
-                      key={`multi-feature-zbottom-open-${selectedZEditableFeatureIds.join(',')}`}
-                      value={0}
-                      units={units}
-                      min={0}
-                      max={0}
-                      onCommit={() => {}}
-                    />
-                  </label>
-                ) : hasOpenEditableFeatures ? (
-                  <label className="properties-field">
-                    <span>Z Bottom</span>
-                    <DraftNumberInput
-                      key={`multi-feature-zbottom-mixed-${selectedZEditableFeatureIds.join(',')}-${commonSelectedZBottom ?? 'mixed'}`}
-                      value={commonSelectedZBottom}
-                      units={units}
-                      min={0}
-                      placeholder="Mixed values"
-                      validate={(next) => multiEditMaxZBottom === null || next <= multiEditMaxZBottom}
-                      onCommit={(next) => updateFeatures(selectedClosedEditableFeatures.map((f) => f.id), { z_bottom: next })}
-                    />
-                  </label>
-                ) : (
-                  <label className="properties-field">
-                    <span>Z Bottom</span>
-                    <DraftNumberInput
-                      key={`multi-feature-zbottom-${selectedZEditableFeatureIds.join(',')}-${commonSelectedZTop ?? 'mixed'}-${commonSelectedZBottom ?? 'mixed'}`}
-                      value={commonSelectedZBottom}
-                      units={units}
-                      min={0}
-                      placeholder="Mixed values"
-                      validate={(next) => multiEditMaxZBottom === null || next <= multiEditMaxZBottom}
-                      onCommit={(next) => updateFeatures(selectedZEditableFeatureIds, { z_bottom: next })}
-                    />
-                  </label>
+            {bothFaces ? <AuthoringFaceRow face={workspaceFace} featureIds={selectedFeatureIds} /> : null}
+            {selectedZEditableFeatures.length > 0 && workspaceFace === 'bottom' ? (
+              <FaceZRange features={selectedZEditableFeatures} />
+            ) : selectedZEditableFeatures.length > 0 ? (
+              <ZRangeSlider
+                selectionKey={`features-${selectedZEditableFeatureIds.join(',')}`}
+                zTop={commonSelectedZTop}
+                zBottom={hasOpenEditableFeatures && selectedClosedEditableFeatures.length === 0 ? 0 : commonSelectedZBottom}
+                domainMin={0}
+                domainMax={Math.max(
+                  project.stock.thickness,
+                  ...selectedNumericZTops,
+                  ...(hasOpenEditableFeatures && selectedClosedEditableFeatures.length === 0 ? [] : selectedNumericZBottoms),
+                  convertLength(1, 'mm', units),
                 )}
-              </>
+                units={units}
+                bottomLocked={hasOpenEditableFeatures && selectedClosedEditableFeatures.length === 0}
+                mixedPlaceholder={t('featureTree.properties.select.mixedValues')}
+                onCommit={(patch) => {
+                  // Per-item effective bottom: closed add/subtract/text/model
+                  // features use their real z_bottom; open/Line features always
+                  // conceptually sit on the bed (0), never a stale stored non-zero.
+                  const getBottom = (f: (typeof selectedZEditableFeatures)[number]) =>
+                    (f.sketch.profile.closed && f.operation !== 'line')
+                      ? (typeof f.z_bottom === 'number' ? f.z_bottom : 0)
+                      : 0
+
+                  // Top or combined patch: validate every Z-editable feature.
+                  // Bottom-only patch: validate only closed editable features
+                  // (open/Line features are not bottom-edited and must not block
+                  // a valid closed-feature bottom edit).
+                  const validateItems = patch.top !== undefined
+                    ? selectedZEditableFeatures
+                    : selectedClosedEditableFeatures
+
+                  if (!validateZEdits(
+                    validateItems,
+                    (f) => typeof f.z_top === 'number' ? f.z_top : 0,
+                    getBottom,
+                    patch,
+                  )) return false
+
+                  beginHistoryTransaction()
+                  if (patch.top !== undefined) {
+                    updateFeatures(selectedZEditableFeatureIds, { z_top: patch.top })
+                  }
+                  if (patch.bottom !== undefined && !(hasOpenEditableFeatures && selectedClosedEditableFeatures.length === 0)) {
+                    // Bottom applies only to closed editable features in a mixed selection.
+                    const closedIds = selectedClosedEditableFeatures.map((f) => f.id)
+                    if (closedIds.length > 0) {
+                      updateFeatures(closedIds, { z_bottom: patch.bottom })
+                    }
+                  }
+                  commitHistoryTransaction()
+                  return true
+                }}
+              />
+            ) : selectedReportsCannedDepth || selectedAllOwnTheirZ ? (
+              // Nothing selected here has a shared Z to edit: either a Thread
+              // or Flutes reports a Depth, or every selected feature takes its
+              // span from its Edit panel — so the "follows stock" line below
+              // would be a wrong answer (#1112 rt6-a, item 39). No line here
+              // either: since rt7-d a Thread's or Flutes' Depth is part of its
+              // own Shape summary, which a multi-selection does not show, and a
+              // Turn and a Polygon report none (#1112 rt7-b).
+              null
             ) : (
               <label className="properties-field">
-                <span>Z Range</span>
-                <div className="properties-locked-field" title="Regions are vertical filters through the stock; their Z range follows the stock automatically">
-                  <span>Follows stock ({formatLength(project.stock.thickness, units)} to 0)</span>
+                <span>{t("featureTree.properties.zRange")}</span>
+                <div className="properties-locked-field" title={t('featureTree.properties.z.followsStockTooltip')}>
+                  <span>{t('featureTree.properties.z.followsStock', { thickness: formatLength(project.stock.thickness, units) })}</span>
                   <span className="properties-locked-hint" aria-hidden="true">🔒</span>
                 </div>
               </label>
             )}
           </div>
           <div className="properties-actions">
-            <button className="feat-btn" type="button" disabled title="Edit Sketch is only available for a single feature">
-              Edit Sketch
+            <button className="feat-btn" type="button" disabled title={t('featureTree.properties.multi.editSketchDisabled')}>
+              {t('featureTree.properties.stock.editSketch')}
             </button>
             <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteFeatures(selectedFeatureIds); closeExpanded() }}>
-              Delete Selected
+              {t('featureTree.properties.deleteSelected')}
             </button>
           </div>
         </div>
@@ -1274,7 +1548,7 @@ export function PropertiesPanel() {
 
     return (
       <div className="panel-empty">
-        Select Project, Grid, Stock, or a feature in the tree to edit its properties.
+        {t('featureTree.properties.empty')}
       </div>
     )
   }
@@ -1283,61 +1557,142 @@ export function PropertiesPanel() {
   const zBottom = typeof selectedFeature.z_bottom === 'number' ? selectedFeature.z_bottom : 0
   const isTextFeature = selectedFeature.kind === 'text' && !!selectedFeature.text
   const textFeature = isTextFeature ? selectedFeature.text : null
-  const hasSelfIntersection = isTextFeature ? false : profileHasSelfIntersection(selectedFeature.sketch.profile)
-  const exceedsStock = isTextFeature ? false : profileExceedsStock(selectedFeature.sketch.profile, project.stock)
-  const textFontOptions = textFeature ? getTextFontOptions(textFeature.style) : []
+  // A canned shape owns its geometry through parameters; its stored profile is
+  // only the placement frame, so the sketch-based readers below must not run on
+  // it (issue #1112).
+  const isCannedShape = isCannedFeature(selectedFeature)
+  const cannedSummary = isCannedShape ? cannedShapeSummary(selectedFeature.canned) : null
+  const cannedLabelKey = isCannedShape ? cannedShapeLabelKey(selectedFeature.canned) : null
+  // The one "Edit {shape}…" rule Properties and the feature context menu both
+  // read, so neither entry point can offer a shape the other refuses — on any
+  // face (issue #1112 rt7-c).
+  const cannedEditor = cannedShapeEditorFor(selectedFeature)
+  const cannedExpandable = isCannedShape && cannedShapeIsExpandable(selectedFeature.canned)
+  // The four rotary kinds build their span from a parameter of their own, so
+  // the Instance section shows no Z control that could only fight the regenerate
+  // (#1112 rt6-a, item 39). The kind is what hides the control, so a parameter
+  // set too corrupt to read a number from leaves the slot empty rather than
+  // bringing the slider back.
+  const cannedZOwned = isCannedShape && cannedShapeZIsOwned(selectedFeature.canned)
+  // A generated model's solid is its mesh, rebuilt from its parameters on the
+  // bar's pivot, so it gets no 3D orientation section (issue #1112 rt7-e): a
+  // rotation about any axis but the bar would tip it off the bar axis, and
+  // turning about the bar is the Polygon editor's Rotation field — while a
+  // regenerate would undo a manual rotation anyway. The registry is what says a
+  // canned kind is a model, so a kind this build does not know still counts as
+  // generated rather than falling back to the imported-model controls.
+  const isGeneratedModel = isCannedShape || cannedShapeIsModel(selectedFeature.canned)
+  // A Thread's or Flutes' Depth is reported on the Shape summary line, and since
+  // rt7-d it is measured from a surface there: the resolver the cut itself uses,
+  // plus the Z of that surface (#1112 rt6-c). Only this one row's surface is
+  // resolved — a multi-selection shows no summary to put it on.
+  const cannedDepth = isCannedShape ? cannedShapeDepth(selectedFeature.canned) : null
+  const cannedDepthSurface = cannedDepth !== null
+    ? rotaryPatternSurfaceOfFeature(project, selectedFeature.id)
+    : null
+  const cannedDepthSurfaceZ = cannedDepthSurface
+    ? rotarySurfaceZ(project.stock, cannedDepthSurface.diameter)
+    : null
+  // A Turn's diameter and a Polygon's across flats are the height Properties
+  // reports, so their summary line names the Z those surfaces reach: the axis
+  // plus the radius, from the same helper the Thread span uses (rt6-c).
+  // An Around shape whose depth starts above the Turn it sits on (#1131): the
+  // note offers the one-click fix that lowers it onto the surface, keeping its
+  // depth; across a diameter change there is no one surface, so no fix.
+  const surfaceStart = selectedFeature.authoringFace === 'around'
+    ? aroundSurfaceStarts(project, [selectedFeature.id]).get(selectedFeature.id) ?? null
+    : null
+  const cannedSurface = isCannedShape ? cannedShapeSurface(selectedFeature.canned) : null
+  const cannedSurfaceZ = cannedSurface ? rotarySurfaceZ(project.stock, cannedSurface.diameter) : null
+  const cannedShapesOpen = isCannedShape
+    ? getFeatureGeometryProfiles(selectedFeature).some((profile) => !profile.closed)
+    : !selectedFeature.sketch.profile.closed
+  const hasSelfIntersection = isTextFeature || isCannedShape ? false : profileHasSelfIntersection(selectedFeature.sketch.profile)
+  const exceedsStock = isTextFeature || isCannedShape ? false : profileExceedsStock(selectedFeature.sketch.profile, project.stock)
+  const textPathRefresh = isTextFeature ? textPathRefreshState(project, selectedFeature) : null
+  const textPathRefreshReason = textPathRefresh?.canRefresh === false ? textPathRefresh.reason : null
+  // A run with a vanished source still shows Refresh, disabled with the reason
+  // (decision 11: refuse with a reason, never silently do nothing).
+  const showTextPathRefresh = textPathRefresh?.canRefresh === true
+    || textPathRefreshReason === 'missing-source'
+    || textPathRefreshReason === 'empty-source'
 
-  // First MACHINABLE feature in the tree must be 'add' (regions/construction
-  // don't count); imported STL models are locked as Model.
-  const firstMachiningFeature = project.features.find(isMachinable) ?? null
-  const isFirstFeature =
-    firstMachiningFeature?.id === selectedFeature.id
-  const isImportedModelFeature = selectedFeature.kind === 'stl' && selectedFeature.operation === 'model'
-  const operationLockedToAdd = isFirstFeature && !isImportedModelFeature
+  // First SOLID feature in the tree must be 'add' (lines/regions/construction
+  // don't count as base solids); imported STL models are locked as Model.
+  // Subtract is withheld wherever choosing it would make this row the first
+  // solid — the store would turn it straight back into Add (#827) — except in
+  // a rotary project, where the bar is already the material (#1054). The other
+  // roles stay available.
+  const subtractDisabled = selectedFeature.operation !== 'subtract'
+    && !canChooseSubtract(features, selectedFeature.id, project)
 
   const selectedDefId = getDefinitionId(selectedFeature)
   const linkedInstanceCount = getInstanceIdsForDefinition(project, selectedDefId).length
   const hasLinkedInstances = linkedInstanceCount > 1
+  // Copies of this shape on the other face change with it (issue #945), and
+  // Around participates in no flat face, so it takes the generic "another
+  // face" wording whenever either side is Around (issue #395 review).
+  const selectedFace = selectedFeature.authoringFace ?? 'top'
+  const linkedOnOtherFace = hasLinkedInstances ? linkedCopiesOffFace(project, [selectedFeature.id], selectedFace) : 0
+  const linkedOnAround = hasLinkedInstances && project.features.some((feature) => (
+    feature.id !== selectedFeature.id
+    && getDefinitionId(feature) === selectedDefId
+    && (feature.authoringFace ?? 'top') === 'around'
+  ))
+  const linkedFaceKey = selectedFace === 'around' || linkedOnAround
+    ? 'around'
+    : selectedFace === 'top' ? 'bottom' : 'top'
 
   return (
     <div className="properties-panel">
       <div className="properties-group">
         <DisclosureSection
-          title={hasLinkedInstances ? `Shape (shared with ${linkedInstanceCount} instances)` : 'Shape'}
+          title={hasLinkedInstances ? t(linkedInstanceCount === 1 ? 'featureTree.properties.shapeShared.one' : 'featureTree.properties.shapeShared.other', { count: linkedInstanceCount }) : t('featureTree.properties.shape')}
           storageKey="feature-shape"
         >
           <label className="properties-field">
-            <span>Operation</span>
-            {!selectedFeature.sketch.profile.closed || selectedFeature.operation === 'line' ? (
+            <span>{t("featureTree.properties.operation")}</span>
+            {cannedShapesOpen ? (
               // Open profiles convert between Line (engraved path) and
               // Construction (sketch reference) only — mirrors the tree menu.
+              // A canned shape's open lines are open by construction (#1112).
               <Select
                 value={selectedFeature.operation === 'construction' ? 'construction' : 'line'}
                 options={[
-                  { value: 'line', label: 'Line' },
-                  { value: 'construction', label: 'Construction' },
+                  { value: 'line', label: t('featureTree.properties.operation.line') },
+                  { value: 'construction', label: t('featureTree.properties.operation.construction') },
                 ]}
                 onChange={(value) => updateFeature(selectedFeature.id, {
                   operation: value as import('../../types/project').FeatureOperation,
                 })}
               />
-            ) : operationLockedToAdd || selectedFeature.operation === 'model' ? (
-              <div className="properties-locked-field" title={
-                selectedFeature.operation === 'model'
-                  ? 'Model features are imported 3D objects and cannot change operation type'
-                  : 'The first 2.5D feature must be Add — it defines the base solid of the part model'
-              }>
-                <span>{selectedFeature.operation === 'model' ? 'Model' : 'Add'}</span>
+            ) : selectedFeature.operation === 'model' ? (
+              <div className="properties-locked-field" title={t('featureTree.properties.operation.modelLockedTooltip')}>
+                <span>{t('featureTree.properties.operation.model')}</span>
                 <span className="properties-locked-hint" aria-hidden="true">🔒</span>
               </div>
+            ) : subtractDisabled ? (
+              <Select
+                value={selectedFeature.operation}
+                options={[
+                  { value: 'add', label: t('featureTree.properties.operation.add') },
+                  { value: 'line', label: t('featureTree.properties.operation.line') },
+                  { value: 'region', label: t('featureTree.properties.operation.region') },
+                  { value: 'construction', label: t('featureTree.properties.operation.construction') },
+                ]}
+                onChange={(value) => updateFeature(selectedFeature.id, {
+                  operation: value as FeatureOperation,
+                })}
+              />
             ) : (
               <Select
                 value={selectedFeature.operation}
                 options={[
-                  { value: 'subtract', label: 'Subtract' },
-                  { value: 'add', label: 'Add' },
-                  { value: 'region', label: 'Region mask' },
-                  { value: 'construction', label: 'Construction' },
+                  { value: 'subtract', label: t('featureTree.properties.operation.subtract') },
+                  { value: 'add', label: t('featureTree.properties.operation.add') },
+                  { value: 'line', label: t('featureTree.properties.operation.line') },
+                  { value: 'region', label: t('featureTree.properties.operation.region') },
+                  { value: 'construction', label: t('featureTree.properties.operation.construction') },
                 ]}
                 onChange={(value) => updateFeature(selectedFeature.id, {
                   operation: value as FeatureOperation,
@@ -1347,12 +1702,12 @@ export function PropertiesPanel() {
           </label>
           {selectedFeature.operation === 'region' ? (
             <label className="properties-field">
-              <span>Mask mode</span>
+              <span>{t("featureTree.properties.maskMode")}</span>
               <Select
                 value={selectedFeature.regionMaskMode ?? 'include'}
                 options={[
-                  { value: 'include', label: 'Include' },
-                  { value: 'exclude', label: 'Exclude' },
+                  { value: 'include', label: t('featureTree.properties.maskMode.include') },
+                  { value: 'exclude', label: t('featureTree.properties.maskMode.exclude') },
                 ]}
                 onChange={(value) => updateFeature(selectedFeature.id, {
                   regionMaskMode: value as RegionMaskMode,
@@ -1362,49 +1717,153 @@ export function PropertiesPanel() {
           ) : null}
           {textFeature ? (
             <>
-              <label className="properties-field">
-                <span>Text</span>
-                <DraftTextInput
-                  key={`text-feature-text-${selectedFeature.id}-${textFeature.text}`}
-                  value={textFeature.text}
-                  onCommit={(next) =>
+              <p className="properties-note" data-testid="text-summary">
+                {t('featureTree.properties.text.summary', {
+                  text: textFeature.text,
+                  size: formatLength(textFeature.size, units),
+                })}
+              </p>
+              <div className="properties-actions" style={{ marginTop: '12px' }}>
+                <button
+                  className="feat-btn"
+                  type="button"
+                  disabled={selectedFeature.locked}
+                  onClick={() => setEditingTextId(selectedFeature.id)}
+                >
+                  {t('featureTree.properties.text.edit')}
+                </button>
+                {showTextPathRefresh ? (
+                  <button
+                    className="feat-btn"
+                    type="button"
+                    disabled={textPathRefresh?.canRefresh !== true}
+                    title={textPathRefresh?.canRefresh !== true
+                      ? t('featureTree.properties.text.path.refreshUnavailable')
+                      : undefined}
+                    onClick={() => {
+                      if (!textPathRefresh || !textPathRefresh.canRefresh) return
+                      // Re-read the source through the same guide-pick path the
+                      // canvas uses, then commit: the baked path stays baked,
+                      // and the whole refresh is one undo step.
+                      const store = useProjectStore.getState()
+                      store.startTextLayout('path')
+                      if (!useProjectStore.getState().pendingTextLayout) return
+                      useProjectStore.getState().setTextLayoutGuide(textPathRefresh.sourceFeatureId)
+                      useProjectStore.getState().completeTextLayout()
+                    }}
+                  >
+                    {t('featureTree.properties.text.path.refresh')}
+                  </button>
+                ) : null}
+              </div>
+              {textPathRefreshReason === 'missing-source' || textPathRefreshReason === 'empty-source' ? (
+                <p className="properties-note" data-testid="text-path-source-missing">
+                  {t('featureTree.properties.text.path.refreshUnavailable')}
+                </p>
+              ) : null}
+              {editingTextId === selectedFeature.id ? (
+                <TextToolDialog
+                  mode="edit"
+                  initial={{
+                    text: textFeature.text,
+                    style: textFeature.style,
+                    fontId: textFeature.fontId,
+                    size: textFeature.size,
+                    operation: selectedFeature.operation,
+                  }}
+                  onClose={() => setEditingTextId(null)}
+                  onConfirm={(config) => {
+                    // One write, one undo step — the same Properties path a
+                    // rename already takes (issue #1112).
                     updateFeature(selectedFeature.id, {
                       text: {
-                        ...textFeature,
-                        text: next.replace(/\s*\n+\s*/g, ' ').trim() || 'TEXT',
+                        text: config.text,
+                        style: config.style,
+                        fontId: config.fontId,
+                        size: config.size,
                       },
-                    })}
+                      operation: config.operation,
+                    })
+                    setEditingTextId(null)
+                  }}
                 />
-              </label>
-              <label className="properties-field">
-                <span>Style</span>
-                <Select
-                  value={textFeature.style}
-                  options={[
-                    { value: 'skeleton', label: 'Skeleton' },
-                    { value: 'outline', label: 'Outline' },
-                  ]}
-                  onChange={(style) => updateFeature(selectedFeature.id, {
-                    text: {
-                      ...textFeature,
-                      style,
-                      fontId: defaultFontIdForStyle(style),
-                    },
-                  })}
-                />
-              </label>
-              <label className="properties-field">
-                <span>Font</span>
-                <Select
-                  value={textFeature.fontId}
-                  options={textFontOptions.map((font) => ({ value: font.id, label: font.label }))}
-                  onChange={(fontId) => updateFeature(selectedFeature.id, {
-                    text: { ...textFeature, fontId },
-                  })}
-                />
-              </label>
+              ) : null}
             </>
           ) : null}
+          {isCannedShape ? (
+            <>
+              {/* The shape is generated from parameters rather than drawn, so
+                  the summary says what it is with a label instead of the
+                  drawing tools the reader would otherwise look for. One label
+                  per canned shape, every kind (issue #1112 rt7-h). */}
+              <span className="properties-canned-label" data-testid="canned-feature-label">
+                {t('featureTree.properties.canned.label')}
+              </span>
+              {cannedSummary ? (
+                <CannedShapeSummaryLine
+                  summary={cannedSummary}
+                  surface={cannedSurface && cannedSurfaceZ !== null
+                    ? { surface: cannedSurface, z: cannedSurfaceZ }
+                    : null}
+                  depth={cannedDepth}
+                  depthSurface={cannedDepthSurface && cannedDepthSurfaceZ !== null
+                    ? { surface: cannedDepthSurface, z: cannedDepthSurfaceZ }
+                    : null}
+                  units={units}
+                />
+              ) : (
+                <p className="properties-note" data-testid="canned-shape-unknown">
+                  {t('featureTree.properties.canned.unknown')}
+                </p>
+              )}
+              {cannedLabelKey ? (
+                <div className="properties-actions" style={{ marginTop: '12px' }}>
+                  <button
+                    className="feat-btn"
+                    type="button"
+                    disabled={!cannedEditor}
+                    title={cannedEditor ? undefined : t('featureTree.properties.canned.editUnavailable')}
+                    onClick={() => { if (cannedEditor) cannedEditor(selectedFeature.id) }}
+                  >
+                    {t('featureTree.properties.canned.edit', { shape: t(cannedLabelKey as MessageKey) })}
+                  </button>
+                  {cannedExpandable ? (
+                    <button
+                      className="feat-btn"
+                      type="button"
+                      onClick={() => {
+                        expandCannedFeature(selectedFeature.id)
+                        closeExpanded()
+                      }}
+                    >
+                      {t('featureTree.properties.canned.expand')}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="properties-region-note">
+                <span className="properties-region-note__badge">{t('featureTree.properties.canned.noteBadge')}</span>
+                <span>{t(cannedExpandable ? 'featureTree.properties.canned.note' : 'featureTree.properties.canned.modelNote')}</span>
+              </div>
+            </>
+          ) : null}
+          {isCannedShape || isTextFeature ? null : (
+            // The one edit action Shape offers a drawn feature, in the place a
+            // generated shape's "Edit {shape}…" sits. A generated shape has its
+            // own editor in the block above, and so does a text run — its
+            // "Edit text…" reopens the run, so a sketch edit here would be a
+            // second, permanently disabled action (issue #1112 rt7-i). The
+            // bottom row is Delete alone now.
+            <div className="properties-actions" style={{ marginTop: '12px' }}>
+              <button
+                className="feat-btn"
+                type="button"
+                onClick={() => { enterSketchEdit(selectedFeature.id); closeExpanded() }}
+              >
+                {t('featureTree.properties.stock.editSketch')}
+              </button>
+            </div>
+          )}
           {isTextFeature ? (
             <div className="properties-actions" style={{ marginTop: '12px' }}>
               <button
@@ -1415,49 +1874,57 @@ export function PropertiesPanel() {
                   closeExpanded()
                 }}
               >
-                Expand Text to Features
+                {t('featureTree.properties.expandText')}
               </button>
             </div>
           ) : null}
           {selectedFeature.operation === 'region' ? (
             <div className="properties-region-note">
-              <span className="properties-region-note__badge">mask</span>
-              <span>A region is a filter: it limits where operations may cut, not a shape to machine.</span>
+              <span className="properties-region-note__badge">{t('featureTree.properties.regionNote.badge')}</span>
+              <span>{t('featureTree.properties.regionNote.text')}</span>
             </div>
           ) : null}
           {selectedFeature.operation === 'construction' ? (
             <div className="properties-construction-note">
-              <span className="properties-construction-note__badge">ref</span>
-              <span>Construction geometry is a sketch reference: snap, mirror, and dimension against it. It is never machined.</span>
+              <span className="properties-construction-note__badge">{t('featureTree.properties.constructionNote.badge')}</span>
+              <span>{t('featureTree.properties.constructionNote.text')}</span>
             </div>
           ) : null}
-          {hasLinkedInstances ? (
-            <div className="properties-actions" style={{ marginTop: '8px' }}>
-              <button
-                className="feat-btn"
-                type="button"
-                onClick={() => { makeUnique(selectedFeature.id); closeExpanded() }}
-              >
-                Make Unique
-              </button>
-            </div>
+          {linkedOnOtherFace > 0 ? (
+            <p className="properties-note" data-testid="linked-other-face-note">
+              {t(
+                `featureTree.face.linkedOtherFace.${linkedFaceKey}.${linkedOnOtherFace === 1 ? 'one' : 'other'}`,
+                { count: linkedOnOtherFace },
+              )}
+            </p>
           ) : null}
         </DisclosureSection>
-        <DisclosureSection title="Instance" storageKey="feature-instance">
+        {onEditModelPlacement && (
+          <ModelPlacementButton
+            project={project}
+            ids={[selectedFeature.id]}
+            orientationId={selectedFeature.operation === 'model' && selectedFeature.stl?.meshAssetId && !isGeneratedModel
+              ? selectedFeature.id : undefined}
+            onOpen={onEditModelPlacement}
+          />
+        )}
+        <FindCavitiesSection featureId={selectedFeature.id} />
+        <DisclosureSection title={t('featureTree.properties.instance')} storageKey="feature-instance">
           <label className="properties-field">
-            <span>Name</span>
+            <span>{t('featureTree.properties.name')}</span>
             <DraftTextInput
               key={`feature-name-${selectedFeature.id}-${selectedFeature.name}`}
               value={selectedFeature.name}
               onCommit={(next) => updateFeature(selectedFeature.id, { name: next })}
             />
           </label>
+          {bothFaces ? <AuthoringFaceRow face={selectedFeature.authoringFace} featureIds={[selectedFeature.id]} /> : null}
           {selectedFeature.operation === 'region' ? (
             <>
               <label className="properties-field">
-                <span>Z Range</span>
-                <div className="properties-locked-field" title="Regions are vertical filters through the stock; their Z range follows the stock automatically">
-                  <span>Follows stock ({formatLength(project.stock.thickness, units)} to 0)</span>
+                <span>{t("featureTree.properties.zRange")}</span>
+                <div className="properties-locked-field" title={t('featureTree.properties.z.followsStockTooltip')}>
+                  <span>{t('featureTree.properties.z.followsStock', { thickness: formatLength(project.stock.thickness, units) })}</span>
                   <span className="properties-locked-hint" aria-hidden="true">🔒</span>
                 </div>
               </label>
@@ -1465,75 +1932,55 @@ export function PropertiesPanel() {
           ) : selectedFeature.operation === 'construction' ? (
             <>
               <label className="properties-field">
-                <span>Z Range</span>
-                <div className="properties-locked-field" title="Construction geometry is a sketch reference — it has no machining depth">
-                  <span>Not machined</span>
+                <span>{t("featureTree.properties.zRange")}</span>
+                <div className="properties-locked-field" title={t('featureTree.properties.z.notMachinedTooltip')}>
+                  <span>{t('featureTree.properties.z.notMachined')}</span>
                   <span className="properties-locked-hint" aria-hidden="true">🔒</span>
                 </div>
               </label>
             </>
-          ) : !selectedFeature.sketch.profile.closed ? (
-            <>
-              <label className="properties-field">
-                <span>Z Top</span>
-                <DraftNumberInput
-                  key={`feature-ztop-${selectedFeature.id}-${zTop}`}
-                    value={zTop}
-                    units={units}
-                    min={0}
-                    onCommit={(next) => updateFeature(selectedFeature.id, { z_top: next })}
-                />
-              </label>
-              <label className="properties-field">
-                <span>Z Bottom</span>
-                <DraftNumberInput
-                  key={`feature-zbottom-open-${selectedFeature.id}`}
-                    value={0}
-                    units={units}
-                    min={0}
-                    max={0}
-                    onCommit={() => {}}
-                />
-              </label>
-            </>
-          ) : project.stock.thickness > 0 ? (
+          ) : selectedFeature.authoringFace === 'bottom' ? (
+            <FaceZRange features={[selectedFeature]} />
+          ) : cannedZOwned ? (
+            // Thread, Flutes, Turn and Polygon: the span is built from the
+            // parameter the Edit panel writes, so there is nothing here to edit
+            // — and since rt7-d nothing to report either. A Thread's and
+            // Flutes' Depth and the surface it is measured from are on the Shape
+            // summary line, one section up, with the Edit button right under it;
+            // a Turn and a Polygon already name their parameter and its surface
+            // Z on that same summary (#1112 rt7-b).
+            null
+          ) : cannedShapesOpen || selectedFeature.operation === 'line' ? (
             <ZRangeSlider
-              featureId={selectedFeature.id}
+              selectionKey={`feature-${selectedFeature.id}`}
               zTop={zTop}
-              zBottom={zBottom}
-              stockThickness={project.stock.thickness}
+              zBottom={0}
+              domainMin={0}
+              domainMax={Math.max(zTop, project.stock.thickness, convertLength(1, 'mm', units))}
               units={units}
-              onCommitZTop={(next) => updateFeature(selectedFeature.id, { z_top: next })}
-              onCommitZBottom={(next) => updateFeature(selectedFeature.id, { z_bottom: next })}
+              bottomLocked
+              onCommit={(patch) => {
+                if (patch.top !== undefined) updateFeature(selectedFeature.id, { z_top: patch.top })
+                return true
+              }}
             />
           ) : (
-            <>
-              <label className="properties-field">
-                <span>Z Top</span>
-                <DraftNumberInput
-                  key={`feature-ztop-${selectedFeature.id}-${zTop}-${zBottom}`}
-                    value={zTop}
-                    units={units}
-                    min={0}
-                    validate={(next) => next >= zBottom}
-                    onCommit={(next) => updateFeature(selectedFeature.id, { z_top: next })}
-                />
-              </label>
-              <label className="properties-field">
-                <span>Z Bottom</span>
-                <DraftNumberInput
-                  key={`feature-zbottom-${selectedFeature.id}-${zTop}-${zBottom}`}
-                    value={zBottom}
-                    units={units}
-                    min={0}
-                    validate={(next) => next <= zTop}
-                    onCommit={(next) => updateFeature(selectedFeature.id, { z_bottom: next })}
-                />
-              </label>
-            </>
+            <ZRangeSlider
+              selectionKey={`feature-${selectedFeature.id}`}
+              zTop={zTop}
+              zBottom={zBottom}
+              domainMin={0}
+              domainMax={Math.max(zTop, zBottom, project.stock.thickness, convertLength(1, 'mm', units))}
+              units={units}
+              onCommit={(patch) => {
+                if (patch.top !== undefined) updateFeature(selectedFeature.id, { z_top: patch.top })
+                if (patch.bottom !== undefined) updateFeature(selectedFeature.id, { z_bottom: patch.bottom })
+                return true
+              }}
+            />
           )}
           <label className="properties-field">
-            <span>Folder</span>
+            <span>{t("featureTree.properties.folder")}</span>
             {renderFolderSelect(selectedFeature.folderId, (folderId) => {
               assignFeaturesToFolder([selectedFeature.id], folderId)
             }, project.featureFolders.find((f) => f.id === selectedFeature.folderId)?.grouped === true, sectionForOperation(selectedFeature.operation))}
@@ -1544,7 +1991,7 @@ export function PropertiesPanel() {
               checked={selectedFeature.visible}
               onChange={(event) => updateFeature(selectedFeature.id, { visible: event.target.checked })}
             />
-            <span>Visible</span>
+            <span>{t("featureTree.properties.visible")}</span>
           </label>
           <label className="properties-check">
             <input
@@ -1552,63 +1999,97 @@ export function PropertiesPanel() {
               checked={selectedFeature.locked}
               onChange={(event) => updateFeature(selectedFeature.id, { locked: event.target.checked })}
             />
-            <span>Locked</span>
+            <span>{t("featureTree.properties.locked")}</span>
           </label>
+          {/* A shared shape's way out of the link is an instance decision, not a
+              property of the geometry, so it lives here rather than in Shape
+              (issue #1112 rt7-i). Visibility is unchanged: only while the shape
+              is shared. */}
+          {hasLinkedInstances ? (
+            <div className="properties-actions" style={{ marginTop: '8px' }}>
+              <button
+                className="feat-btn"
+                type="button"
+                onClick={() => { makeUnique(selectedFeature.id); closeExpanded() }}
+              >
+                {t('featureTree.properties.makeUnique')}
+              </button>
+            </div>
+          ) : null}
         </DisclosureSection>
         {hasSelfIntersection ? (
           <div className="properties-warning">
-            This profile self-intersects. 3D/CAM results may be invalid.
+            {t('featureTree.properties.warning.selfIntersect')}
           </div>
         ) : null}
         {exceedsStock ? (
           <div className="properties-warning">
-            This profile extends outside the stock boundary.
+            {t('featureTree.properties.warning.exceedsStock')}
+          </div>
+        ) : null}
+        {/* Outside the collapsed sections, like the other warnings: a cut that
+            starts in air must be seen without opening anything (#1131). */}
+        {surfaceStart ? (
+          <div className="properties-warning" data-testid="around-surface-start">
+            <p>{aroundSurfaceStartText(t, surfaceStart, project.meta.units)}</p>
+            {surfaceStart.kind === 'above' ? (
+              <button
+                className="feat-btn"
+                type="button"
+                data-testid="around-surface-start-fix"
+                onClick={() => updateFeature(selectedFeature.id, {
+                  z_top: surfaceStart.zTop,
+                  z_bottom: surfaceStart.zBottom,
+                })}
+              >
+                {t('featureTree.surfaceStart.fix')}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
       <div className="properties-actions">
-        <button className="feat-btn" type="button" onClick={() => { enterSketchEdit(selectedFeature.id); closeExpanded() }} disabled={isTextFeature}>
-          Edit Sketch
-        </button>
+        {/* Delete is the one action left outside the sections: the edit action
+            sits in Shape and Make unique in Instance (issue #1112 rt7-i). */}
         <button className="feat-btn feat-btn--delete" type="button" onClick={() => { deleteFeature(selectedFeature.id); closeExpanded() }}>
-          Delete Feature
+          {t('featureTree.properties.deleteFeature')}
         </button>
       </div>
-      {selectedFeature.sketch.constraints.filter((c) => c.type === 'fixed_distance').length > 0 ? (
+      {!isCannedShape && selectedFeature.sketch.constraints.filter((c) => c.type === 'fixed_distance').length > 0 ? (
         <div className="properties-group">
-          <span className="properties-section-title">Constraints</span>
+          <span className="properties-section-title">{t('featureTree.properties.constraints.title')}</span>
           {selectedFeature.sketch.constraints
             .filter((c) => c.type === 'fixed_distance')
             .map((c) => {
               const refId = c.reference_feature_id ?? c.segment_ids[0]
-              const refFeature = refId ? project.features.find((f) => f.id === refId) : null
+              const refFeature = refId ? features.find((f) => f.id === refId) : null
               const label = typeof c.value === 'number' ? formatLength(c.value, units) : '—'
-              const refName = refFeature?.name ?? (refId ? `#${refId}` : 'World')
+              const refName = refFeature?.name ?? (refId ? `#${refId}` : t('featureTree.properties.constraints.world'))
               const isIntersectionConstraint = c.reference_type === 'intersection' || c.reference_snap_mode === 'intersection'
               const typeLabel = isIntersectionConstraint
-                ? 'intersect'
+                ? t('featureTree.properties.constraints.type.intersect')
                 : c.reference_type === 'segment'
-                  ? 'perp'
+                  ? t('featureTree.properties.constraints.type.perp')
                   : c.reference_type === 'point_on_segment'
-                    ? 'line'
+                    ? t('featureTree.properties.constraints.type.line')
                     : c.reference_type === 'midpoint'
-                      ? 'midpt'
+                      ? t('featureTree.properties.constraints.type.midpt')
                       : c.reference_index === -1
-                        ? 'center'
-                        : 'point'
+                        ? t('featureTree.properties.constraints.type.center')
+                        : t('featureTree.properties.constraints.type.point')
               const tooltipText = c.is_invalid
-                ? (c.error_message ?? 'Invalid')
+                ? (c.error_message ?? t('featureTree.properties.constraints.tooltip.invalid'))
                 : isIntersectionConstraint
-                  ? 'Distance to intersection'
+                  ? t('featureTree.properties.constraints.tooltip.distanceIntersection')
                   : c.reference_type === 'segment'
-                    ? 'Perpendicular distance to segment'
+                    ? t('featureTree.properties.constraints.tooltip.perpendicularSegment')
                     : c.reference_type === 'point_on_segment'
-                      ? `Distance to point on segment (${Math.round((c.reference_t ?? 0) * 100)}%)`
+                      ? t('featureTree.properties.constraints.tooltip.pointOnSegment', { percent: Math.round((c.reference_t ?? 0) * 100) })
                       : c.reference_type === 'midpoint'
-                        ? 'Distance to segment midpoint'
+                        ? t('featureTree.properties.constraints.tooltip.segmentMidpoint')
                         : c.reference_index === -1
-                          ? 'Distance to feature center'
-                          : 'Distance to vertex'
+                          ? t('featureTree.properties.constraints.tooltip.featureCenter')
+                          : t('featureTree.properties.constraints.tooltip.distanceVertex')
               return (
                 <div key={c.id} className={`properties-constraint-row${c.is_invalid ? ' properties-constraint-row--invalid' : ''}`}>
                   <span className="properties-constraint-type" title={tooltipText}>{typeLabel}</span>
@@ -1619,8 +2100,8 @@ export function PropertiesPanel() {
                     type="button"
                     className="tree-action-btn properties-constraint-delete"
                     onClick={() => { deleteConstraint(selectedFeature.id, c.id); closeExpanded() }}
-                    title="Delete constraint"
-                    aria-label="Delete constraint"
+                    title={t('featureTree.properties.constraints.delete')}
+                    aria-label={t('featureTree.properties.constraints.delete')}
                   >
                     ×
                   </button>
@@ -1643,4 +2124,4 @@ export function PropertiesPanel() {
       )}
     </>
   )
-}
+})

@@ -14,26 +14,60 @@
  * limitations under the License.
  */
 
+import { findMillingOperationTool } from '../../toolPolicy'
 import type { Clamp, Operation, Project } from '../../types/project'
+import type { ToolpathWarning } from './warningCodes'
 import type { ToolpathBounds, ToolpathMove, ToolpathPoint, ToolpathResult } from './types'
 import { normalizeToolForProject } from './geometry'
+import { appendAll } from './appendAll'
 
-interface ExpandedClampBounds {
+/**
+ * The footprint a clamp is actually judged against: its rectangle grown by the
+ * project's XY clearance **and the tool's radius**, because what must clear the
+ * clamp is the cutter body, not the tool-centre point the toolpath stores.
+ *
+ * Exported because the gap between this and the raw box drawn in the viewport is
+ * how issue #458 was first mis-diagnosed — "nothing is anywhere near the clamp"
+ * was visibly true and wrong at the same time. The renderer draws *this*, so the
+ * picture and the check cannot disagree.
+ */
+export interface ExpandedClampBounds {
   clamp: Clamp
   minX: number
   maxX: number
   minY: number
   maxY: number
+  /** A move at or above this Z clears the clamp; below it the footprint is forbidden. */
   requiredZ: number
 }
 
-function buildExpandedClampBounds(project: Project, operation?: Operation | null): ExpandedClampBounds[] {
+/** The tool radius `operation` is checked with; `0` when it has no usable tool. */
+export function clampCheckToolRadius(project: Project, operation?: Operation | null): number {
+  const toolRecord = operation ? findMillingOperationTool(project, operation) : null
+  return toolRecord ? Math.max(0, normalizeToolForProject(toolRecord, project).radius) : 0
+}
+
+/**
+ * The largest radius any enabled operation will be checked with.
+ *
+ * A clamp's checked footprint is per operation, but a viewport is not: it has to
+ * draw one shape. The widest tool in play is the honest one to draw — it is the
+ * footprint the user must keep clear for *every* operation to pass, and it does
+ * not move as the selection changes.
+ */
+export function worstCaseClampCheckToolRadius(project: Project): number {
+  return project.operations.reduce(
+    (widest, operation) => (operation.enabled
+      ? Math.max(widest, clampCheckToolRadius(project, operation))
+      : widest),
+    0,
+  )
+}
+
+/** {@link ExpandedClampBounds} for every visible clamp, at a given tool radius. */
+export function expandedClampBounds(project: Project, toolRadius: number): ExpandedClampBounds[] {
   const clearanceXY = Math.max(0, project.meta.clampClearanceXY)
   const clearanceZ = Math.max(0, project.meta.clampClearanceZ)
-  const toolRecord = operation?.toolRef
-    ? project.tools.find((tool) => tool.id === operation.toolRef) ?? null
-    : null
-  const toolRadius = toolRecord ? normalizeToolForProject(toolRecord, project).radius : 0
   const expandedXY = clearanceXY + Math.max(0, toolRadius)
 
   return project.clamps
@@ -46,6 +80,10 @@ function buildExpandedClampBounds(project: Project, operation?: Operation | null
       maxY: clamp.y + clamp.h + expandedXY,
       requiredZ: clamp.height + clearanceZ,
     }))
+}
+
+function buildExpandedClampBounds(project: Project, operation?: Operation | null): ExpandedClampBounds[] {
+  return expandedClampBounds(project, clampCheckToolRadius(project, operation))
 }
 
 function pointInRect(x: number, y: number, rect: ExpandedClampBounds): boolean {
@@ -102,21 +140,6 @@ function moveIntersectsClamp(move: ToolpathMove, rect: ExpandedClampBounds): boo
     move.to.y,
     rect,
   )
-}
-
-function describeMoveKind(kind: ToolpathMove['kind']): string {
-  switch (kind) {
-    case 'rapid':
-      return 'rapid'
-    case 'plunge':
-      return 'plunge'
-    case 'lead_in':
-      return 'lead-in'
-    case 'lead_out':
-      return 'lead-out'
-    case 'cut':
-      return 'cut'
-  }
 }
 
 function clonePoint(point: ToolpathPoint): ToolpathPoint {
@@ -180,13 +203,18 @@ function liftRapidMove(move: ToolpathMove, requiredZ: number): ToolpathMove[] {
   let current = clonePoint(move.from)
 
   if (current.z !== traverseZ) {
-    const lifted = { x: current.x, y: current.y, z: traverseZ }
+    // Lift at the start angle (issue #393): the point keeps `a` only when the
+    // move it came from has one, so an angle-free rapid gains no key.
+    const lifted: ToolpathPoint = { x: current.x, y: current.y, z: traverseZ }
+    if (move.from.a !== undefined) lifted.a = move.from.a
     liftedMoves.push({ kind: 'rapid', from: current, to: lifted })
     current = lifted
   }
 
   if (current.x !== move.to.x || current.y !== move.to.y) {
-    const traverse = { x: move.to.x, y: move.to.y, z: traverseZ }
+    // The stock has turned to the target angle by the time the traverse ends.
+    const traverse: ToolpathPoint = { x: move.to.x, y: move.to.y, z: traverseZ }
+    if (move.to.a !== undefined) traverse.a = move.to.a
     liftedMoves.push({ kind: 'rapid', from: current, to: traverse })
     current = traverse
   }
@@ -213,7 +241,7 @@ export function applyClampWarnings(project: Project, result: ToolpathResult, ope
   const collidingClampIds = new Set<string>()
   const collidingMoveIndices: number[] = []
   const warningCounts = new Map<string, { clamp: Clamp; kind: ToolpathMove['kind']; count: number; minActualZ: number; requiredZ: number }>()
-  const travelLimitWarnings = new Set<string>()
+  const travelLimitWarnings = new Map<string, ToolpathWarning>()
 
   for (const move of result.moves) {
     const intersections = intersectingClamps(move, expandedClamps)
@@ -237,13 +265,14 @@ export function applyClampWarnings(project: Project, result: ToolpathResult, ope
     if (requiredZ > maxTravelZ) {
       for (const rect of unsafe) {
         if (rect.requiredZ > maxTravelZ) {
-          travelLimitWarnings.add(
-            `Clamp "${rect.clamp.name}" requires clearance Z ${rect.requiredZ.toFixed(3)}, which exceeds project max travel Z ${maxTravelZ.toFixed(3)}.`,
-          )
+          travelLimitWarnings.set(rect.clamp.name, {
+            code: 'clampTravelLimitExceeded',
+            params: { name: rect.clamp.name, requiredZ: rect.requiredZ.toFixed(3), maxZ: maxTravelZ.toFixed(3) },
+          })
         }
       }
     } else if (canAutoLiftRapid(move, unsafe)) {
-      adjustedMoves.push(...liftRapidMove(move, requiredZ))
+      appendAll(adjustedMoves, liftRapidMove(move, requiredZ))
       continue
     }
 
@@ -273,11 +302,18 @@ export function applyClampWarnings(project: Project, result: ToolpathResult, ope
   }
 
   const warnings = [...result.warnings]
-  warnings.push(...travelLimitWarnings)
+  appendAll(warnings, travelLimitWarnings.values())
   for (const entry of warningCounts.values()) {
-    warnings.push(
-      `Clamp "${entry.clamp.name}" is crossed by ${entry.count} ${describeMoveKind(entry.kind)} move${entry.count === 1 ? '' : 's'} below required clearance (min Z ${entry.minActualZ.toFixed(3)}, required Z ${entry.requiredZ.toFixed(3)}).`,
-    )
+    warnings.push({
+      code: entry.count === 1 ? 'clampCrossedOne' : 'clampCrossedMany',
+      params: {
+        name: entry.clamp.name,
+        count: entry.count,
+        moveKindId: entry.kind,
+        minZ: entry.minActualZ.toFixed(3),
+        requiredZ: entry.requiredZ.toFixed(3),
+      },
+    })
   }
 
   return {

@@ -16,8 +16,11 @@
 
 import type { CreationTarget } from '../types'
 import type { FeatureOperation, Project, SketchFeature, SketchProfile } from '../../types/project'
+import { newFeatureSpan } from './activeFace'
 import { isConstruction, isRegion } from './featureRoles'
 import { nextUniqueGeneratedId } from './ids'
+import { inferLineTopZFromEnclosingFeature, inferManualFeatureOperation } from './manualFeatureOperation'
+import { resolvedProjectFeatures } from './resolveFeatures'
 
 export type ShapeKind = 'rect' | 'circle' | 'ellipse' | 'polygon' | 'spline' | 'composite'
 
@@ -37,14 +40,22 @@ export function buildShapeFeature(
   const operation: FeatureOperation =
     creationTarget === 'region' ? 'region'
     : creationTarget === 'construction' ? 'construction'
-    : 'subtract'
+    : creationTarget === 'line' ? 'line'
+    : profile.closed ? inferManualFeatureOperation(project, profile)
+    : 'line'
   const resolvedName =
     operation === 'region'
-      ? `Region ${project.features.filter(isRegion).length + 1}`
+      ? `Region ${resolvedProjectFeatures(project).filter(isRegion).length + 1}`
       : operation === 'construction'
-        ? `Construction ${project.features.filter(isConstruction).length + 1}`
+        ? `Construction ${resolvedProjectFeatures(project).filter(isConstruction).length + 1}`
         : baseName
   const id = nextUniqueGeneratedId(project, 'f')
+  // A Line engraves on its enclosing solid's surface: a subtract's floor
+  // (z_bottom) or an add's top (z_top). Inherit that Z when the Line is
+  // created inside one; otherwise keep the stock-derived default (issue #351).
+  const zTop = operation === 'line'
+    ? inferLineTopZFromEnclosingFeature(project, profile, depth)
+    : depth
   return {
     id,
     name: resolvedName,
@@ -58,8 +69,8 @@ export function buildShapeFeature(
       constraints: [],
     },
     operation,
-    z_top: depth,
-    z_bottom: 0,
+    // `zTop` is a height above the face being drawn on (issue #945).
+    ...newFeatureSpan(project, zTop),
     visible: true,
     locked: false,
   }

@@ -14,13 +14,18 @@
  * limitations under the License.
  */
 
+import { findOperationTool } from '../../toolPolicy'
 import ClipperLib from 'clipper-lib'
 import type { Operation, Point, Project } from '../../types/project'
 import type { ToolpathBounds, ToolpathMove, ToolpathPoint, ToolpathResult } from './types'
-import { applyContourDirection, checkMaxCutDepthWarning, getOperationSafeZ, normalizeToolForProject } from './geometry'
+import { applyContourDirection, checkMaxCutDepthWarning, DEFAULT_CLIPPER_SCALE, getOperationSafeZ, greedyNearestNeighbor, normalizeToolForProject, normalizeWinding, toClipperPath } from './geometry'
 import { isFeatureFirst, mergeToolpathResults, perFeatureOperations } from './multiFeature'
-import { buildContourLoops, buildInsetRegions, contourStartPoint, retractToSafe, toClosedCutMoves, transitionToCutEntry, updateBounds } from './pocket'
+import { appendClampBlockedWarnings, clampKeepOutPaths, clampsBlockingArea, differenceClipperPaths, unionClipperPaths } from './modelProtection'
+import { buildContourLoops, buildInsetRegions, contourStartPoint, executeDifference, polyTreeToRegions, retractToSafe, toClosedCutMoves, transitionToCutEntry, updateBounds } from './pocket'
+import { resolveRegionDomainArea } from './regionDomain'
+import { buildRegionMask, splitFeatureTargets } from './regions'
 import { resolvePocketRegions } from './resolver'
+import { appendAll } from './appendAll'
 
 function regionCentroid(region: { outer: Point[] }): { x: number; y: number } {
   let sx = 0
@@ -28,33 +33,6 @@ function regionCentroid(region: { outer: Point[] }): { x: number; y: number } {
   for (const p of region.outer) { sx += p.x; sy += p.y }
   const n = region.outer.length || 1
   return { x: sx / n, y: sy / n }
-}
-
-function sortRegionsNearestNeighbor<T extends { outer: Point[] }>(
-  regions: T[],
-  currentPosition: ToolpathPoint | null,
-): T[] {
-  if (regions.length <= 1) return regions
-  const remaining = regions.slice()
-  const sorted: T[] = []
-  let curX = currentPosition?.x ?? 0
-  let curY = currentPosition?.y ?? 0
-
-  while (remaining.length > 0) {
-    let bestIdx = 0
-    let bestDist = Infinity
-    for (let i = 0; i < remaining.length; i++) {
-      const c = regionCentroid(remaining[i])
-      const d = Math.hypot(c.x - curX, c.y - curY)
-      if (d < bestDist) { bestDist = d; bestIdx = i }
-    }
-    const chosen = remaining.splice(bestIdx, 1)[0]
-    const c = regionCentroid(chosen)
-    curX = c.x
-    curY = c.y
-    sorted.push(chosen)
-  }
-  return sorted
 }
 
 /**
@@ -117,12 +95,12 @@ export function generateVCarveToolpath(project: Project, operation: Operation): 
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Only V-carve operations can be resolved by the V-carve generator'],
+      warnings: [{ code: 'vcarveWrongKind' }],
       bounds: null,
     }
   }
 
-  if (isFeatureFirst(operation)) {
+  if (isFeatureFirst(operation, project)) {
     const parts = perFeatureOperations(operation, project).map((subOp) =>
       generateVCarveToolpathSingle(project, subOp),
     )
@@ -133,15 +111,13 @@ export function generateVCarveToolpath(project: Project, operation: Operation): 
 
 function generateVCarveToolpathSingle(project: Project, operation: Operation): ToolpathResult {
   const resolved = resolvePocketRegions(project, operation)
-  const toolRecord = operation.toolRef
-    ? project.tools.find((tool) => tool.id === operation.toolRef) ?? null
-    : null
+  const toolRecord = findOperationTool(project, operation)
 
   if (!toolRecord) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'No tool assigned to this operation'],
+      warnings: [...resolved.warnings, { code: 'noToolAssigned' }],
       bounds: null,
     }
   }
@@ -151,7 +127,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'V-Carve requires a V-bit tool'],
+      warnings: [...resolved.warnings, { code: 'vcarveNeedsVBit' }],
       bounds: null,
     }
   }
@@ -160,7 +136,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'V-bit angle must be between 0 and 180 degrees'],
+      warnings: [...resolved.warnings, { code: 'vBitAngleRange' }],
       bounds: null,
     }
   }
@@ -169,7 +145,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'Max carve depth must be greater than zero'],
+      warnings: [...resolved.warnings, { code: 'maxCarveDepthPositive' }],
       bounds: null,
     }
   }
@@ -178,7 +154,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'Contour spacing must be greater than zero'],
+      warnings: [...resolved.warnings, { code: 'contourSpacingPositive' }],
       bounds: null,
     }
   }
@@ -189,7 +165,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
     return {
       operationId: operation.id,
       moves: [],
-      warnings: [...resolved.warnings, 'V-bit angle produces an invalid carving slope'],
+      warnings: [...resolved.warnings, { code: 'vBitInvalidSlope' }],
       bounds: null,
     }
   }
@@ -206,15 +182,72 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
   }
   let currentPosition: ToolpathPoint | null = null
 
+  // Build the region mask from the operation's selected features and resolve
+  // it into each band's domain before generation.  V-carve's cut width varies
+  // with depth: a V-bit at depth d cuts a half-width of d·slope, and
+  // buildInsetRegions erodes by currentDepth·slope.  We pass the maximum
+  // carved half-width (maxCarveDepth·slope) as centreInset so the widest pass
+  // still respects the region — shallower passes over-reach the region
+  // boundary by at most (maxCarveDepth - currentDepth)·slope, which is the
+  // coverage the include contract permits.
+  const regionMask = operation.target.source === 'features'
+    ? buildRegionMask(splitFeatureTargets(project, operation.target.featureIds).regionFeatures)
+    : null
+  const centreInset = operation.maxCarveDepth * slope
+
   for (const band of resolved.bands) {
     const maxBandDepth = Math.max(0, Math.min(operation.maxCarveDepth, band.topZ - band.bottomZ))
     if (!(maxBandDepth > 0)) {
-      warnings.push(`Band ${band.topZ} -> ${band.bottomZ} leaves no usable V-carve depth`)
+      warnings.push({ code: 'vcarveBandNoDepth', params: { topZ: band.topZ, bottomZ: band.bottomZ } })
       continue
     }
 
+    // Apply the region mask to this band's domain.
+    // `expansion: tool.radius`, not `0` as the pocket uses: a V-carve's erosion
+    // is the carved half-width at depth (`currentDepth * slope`), not the tool
+    // radius, so it cannot be relied on to carry the radius the way the pocket's
+    // `centreInset` does. `clamps.ts` judges the finished path against the full
+    // tool radius — a V-bit's body is its nominal diameter well before it
+    // reaches a clamp's height — so that is the clearance generation has to
+    // provide. The carve erosion then rides on top, which leaves a little more
+    // room than strictly required next to a clamp and none anywhere else.
+    const clampKeepOut = clampKeepOutPaths(project, { z: band.bottomZ, expansion: tool.radius })
+    if (regionMask || clampKeepOut.length > 0) {
+      const scale = DEFAULT_CLIPPER_SCALE
+      const outerPaths = band.regions.map((r) => toClipperPath(normalizeWinding(r.outer, false), scale))
+      const bandDomain = unionClipperPaths(outerPaths)
+      if (bandDomain.length === 0) continue
+
+      // Clamps constrain the domain the same way an exclude region does, but they
+      // are not user-orderable geometry: they are subtracted last, after the mask
+      // has composed, so no ordering of regions can put material back under a
+      // clamp. The clamps that actually removed area are named in a warning:
+      // the cut silently stopping short is the failure #458 replaced, and an
+      // unexplained gap in a pocket floor is not much better than a gouge.
+      const regionDomain = resolveRegionDomainArea(bandDomain, regionMask, centreInset)
+      let maskedDomain = regionDomain
+      if (clampKeepOut.length > 0) {
+        appendClampBlockedWarnings(
+          warnings,
+          clampsBlockingArea(project, regionDomain, { z: band.bottomZ, expansion: tool.radius }),
+        )
+        maskedDomain = differenceClipperPaths(regionDomain, clampKeepOut)
+      }
+      if (maskedDomain.length === 0) continue
+
+      const islandPaths = band.regions.flatMap((r) =>
+        r.islands.map((island) => toClipperPath(normalizeWinding(island, false), scale)),
+      )
+      const polyTree = executeDifference(maskedDomain, islandPaths)
+      band.regions = polyTreeToRegions(polyTree, band.targetFeatureIds, band.islandFeatureIds, scale)
+      if (band.regions.length === 0) continue
+    }
+
     const vcarveJoinType = ClipperLib.JoinType.jtRound
-    const sortedRegions = sortRegionsNearestNeighbor(band.regions, currentPosition)
+    const sortedRegions = greedyNearestNeighbor(band.regions, {
+      positionOf: regionCentroid,
+      start: currentPosition ?? { x: 0, y: 0 },
+    })
 
     for (const region of sortedRegions) {
       let currentDepth = Math.min(stepoverDistance / slope, maxBandDepth)
@@ -244,7 +277,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
           const linkBudget = isCrossZ ? stepoverDistance * 8 : 0
           currentPosition = transitionToCutEntry(moves, currentPosition, entryPoint, safeZ, linkBudget)
           const cutMoves = toClosedCutMoves(contour, z)
-          moves.push(...cutMoves)
+          appendAll(moves, cutMoves)
           currentPosition = cutMoves.at(-1)?.to ?? currentPosition
         }
         currentDepth += stepoverDistance / slope
@@ -259,7 +292,7 @@ function generateVCarveToolpathSingle(project: Project, operation: Operation): T
   }
 
   if (moves.length === 0) {
-    warnings.push('V-carve generator produced no toolpath moves')
+    warnings.push({ code: 'vcarveNoMoves' })
   }
 
   return {

@@ -59,14 +59,16 @@ assert(layoutCss.includes('.tree-construction-badge'), 'layout.css must define .
 assert(layoutCss.includes('.tree-row--construction'), 'layout.css must define .tree-row--construction')
 assert(layoutCss.includes('.tree-row--constructions .tree-branch'), 'layout.css must style the Construction section root branch')
 assert(layoutCss.includes('.toolbar-target-btn--construction.toolbar-target-btn--active'), 'layout.css must style the active construction target button')
+assert(layoutCss.includes('.toolbar-target-btn--line.toolbar-target-btn--active'), 'layout.css must style the active line target button')
 assert(layoutCss.includes('.properties-construction-note'), 'layout.css must define .properties-construction-note')
 assert(layoutCss.includes('.properties-construction-note__badge'), 'layout.css must define .properties-construction-note__badge')
 assert(tabletCss.includes('.tool-rail__target-btn--construction.tool-rail__target-btn--active'), 'tablet.css must style the rail construction target button')
+assert(tabletCss.includes('.tool-rail__target-btn--line.tool-rail__target-btn--active'), 'tablet.css must style the rail line target button')
 
 // ── FeatureTree: section root + ref badge + conversion menu ──────
 
 assert(
-  featureTree.includes('label="Construction"') && featureTree.includes('kind="constructions"'),
+  featureTree.includes("t('featureTree.tree.construction')") && featureTree.includes('kind="constructions"'),
   'FeatureTree must render a Construction section root',
 )
 assert(
@@ -74,8 +76,13 @@ assert(
   'FeatureTree must render .tree-construction-badge only for construction rows',
 )
 assert(
-  /tree-construction-badge[\s\S]{0,400}>\s*ref\s*</.test(featureTree),
-  'FeatureTree .tree-construction-badge must display the text "ref"',
+  featureTree.includes("t('featureTree.treeRow.badge.construction.label')"),
+  'FeatureTree .tree-construction-badge must reference the i18n label key',
+)
+const featureTreeEnCatalog = readSrc('src/i18n/locales/en/featureTree.ts')
+assert(
+  featureTreeEnCatalog.includes("'featureTree.treeRow.badge.construction.label': 'ref'"),
+  'featureTree en catalog must carry the original construction badge label "ref"',
 )
 assert(
   featureTree.includes("onToggleOperation('construction')"),
@@ -86,11 +93,20 @@ assert(
   'FeatureTree operation menu must offer converting open construction back to line',
 )
 
-// ── Creation toolbars: third target ──────────────────────────────
+// ── Creation toolbars: Line and Construction targets ─────────────
 
 assert(
-  creationActions.includes("renderCreationTargetButton('construction', 'construction', 'Create construction geometry')"),
+  creationActions.includes("renderCreationTargetButton('line', 'line-target', t(CREATION_TARGET_LABEL_KEYS.line))"),
+  'CreationActions must render the line creation target',
+)
+
+assert(
+  creationActions.includes("renderCreationTargetButton('construction', 'construction', t(CREATION_TARGET_LABEL_KEYS.construction))"),
   'CreationActions must render the construction creation target',
+)
+assert(
+  toolRail.includes('tool-rail__target-btn--line'),
+  'ToolRail must render the line creation target',
 )
 assert(
   toolRail.includes('tool-rail__target-btn--construction'),
@@ -108,42 +124,60 @@ assert(
   'drawFeature must render construction with a dashed stroke',
 )
 assert(
-  previewPrimitives.includes('profile.closed && !construction'),
-  'drawFeature must never fill construction profiles',
+  previewPrimitives.includes('profile.closed && featureUsesSketchFill(feature.operation)'),
+  'drawFeature must gate closed-profile fill by feature role',
+)
+assert(
+  previewPrimitives.includes("return operation !== 'line' && operation !== 'construction'"),
+  'drawFeature must never fill Line or Construction profiles',
 )
 
 // ── PropertiesPanel: Z lock + note ───────────────────────────────
 
 assert(
-  propertiesPanel.includes("selectedFeature.operation === 'construction'") && propertiesPanel.includes('Not machined'),
+  propertiesPanel.includes("selectedFeature.operation === 'construction'") && propertiesPanel.includes("t('featureTree.properties.z.notMachined')"),
   'PropertiesPanel must show the locked Z field for construction features',
 )
 assert(
-  propertiesPanel.includes('properties-construction-note') && propertiesPanel.includes('>ref<'),
-  'PropertiesPanel must render .properties-construction-note with the "ref" badge',
+  propertiesPanel.includes('properties-construction-note') && propertiesPanel.includes("t('featureTree.properties.constructionNote.badge')"),
+  'PropertiesPanel must render .properties-construction-note with the i18n construction badge key',
 )
 assert(
-  propertiesPanel.includes('Construction geometry is a sketch reference'),
-  'PropertiesPanel construction note must include the agreed explanation',
+  featureTreeEnCatalog.includes("'featureTree.properties.constructionNote.badge': 'ref'"),
+  'featureTree en catalog must carry the original construction note badge "ref"',
+)
+assert(
+  propertiesPanel.includes("t('featureTree.properties.constructionNote.text')"),
+  'PropertiesPanel construction note must reference the i18n text key',
+)
+assert(
+  featureTreeEnCatalog.includes("'featureTree.properties.constructionNote.text': 'Construction geometry is a sketch reference: snap, mirror, and dimension against it. It is never machined.'"),
+  'featureTree en catalog must carry the original construction note explanation',
 )
 // Single-feature AND multi-select operation controls both offer Construction.
 assert(
-  propertiesPanel.split("{ value: 'construction', label: 'Construction' }").length >= 3,
+  propertiesPanel.split("t('featureTree.properties.operation.construction')").length >= 3,
   'PropertiesPanel must offer Construction in both operation selectors',
 )
 // Open profiles convert Line ↔ Construction (mirrors the tree menu).
 assert(
-  propertiesPanel.includes("{ value: 'line', label: 'Line' }"),
-  'PropertiesPanel open-profile operation control must offer Line ↔ Construction',
+  propertiesPanel.includes("t('featureTree.properties.operation.line')"),
+  'PropertiesPanel open-profile operation control must offer Line key',
 )
-// The base-solid lock tracks the first MACHINABLE feature, not row 0.
+// The base-solid lock tracks the first SOLID feature, not row 0, and both
+// operation controls ask the same question before offering Subtract (#827).
+// Both pass the project, because a rotary bar needs no base add (#1054).
 assert(
-  propertiesPanel.includes('project.features.find(isMachinable)'),
-  'PropertiesPanel first-machining lookup must use isMachinable',
+  propertiesPanel.includes('canChooseSubtract(features, selectedFeature.id, project)'),
+  'PropertiesPanel Subtract availability must use canChooseSubtract with the project',
 )
 assert(
-  featureTree.includes('feature.id === firstMachiningFeature?.id'),
-  'FeatureTree first-feature lock must track the first machinable feature',
+  featureTree.includes('canChooseSubtract(features, feature.id, project)'),
+  'FeatureTree Subtract availability must use canChooseSubtract with the project',
+)
+assert(
+  featureTree.includes('feature.id === firstSolidFeature?.id'),
+  'FeatureTree first-feature lock must track the first solid feature',
 )
 
 // ── AppShell: statusbar visibility toggle ────────────────────────
@@ -157,18 +191,31 @@ assert(
 
 const creationTargetBadge = readSrc('src/components/canvas/CreationTargetBadge.tsx')
 const sketchCanvas = readSrc('src/components/canvas/SketchCanvas.tsx')
+const canvasEn = readSrc('src/i18n/locales/en/canvas.ts')
 
 assert(
-  layoutCss.includes('.creation-target-badge') && layoutCss.includes('.creation-target-badge--construction'),
-  'layout.css must define the drawing-mode badge with a construction variant',
+  layoutCss.includes('.creation-target-badge') && layoutCss.includes('.creation-target-badge--construction') && layoutCss.includes('.creation-target-badge--line'),
+  'layout.css must define the drawing-mode badge with line and construction variants',
 )
 assert(
   /\.creation-target-badge \{[^}]*pointer-events: none/s.test(layoutCss),
   'the drawing-mode badge must not intercept canvas pointer events',
 )
 assert(
-  creationTargetBadge.includes("construction: { icon: 'construction', label: 'Drawing construction' }"),
-  'CreationTargetBadge must present the construction mode',
+  creationTargetBadge.includes("canvas.target.drawingLines"),
+  'CreationTargetBadge must reference the drawing-lines i18n key',
+)
+assert(
+  canvasEn.includes("'canvas.target.drawingLines': 'Drawing lines'"),
+  'canvas i18n catalog must include the drawing-lines English string',
+)
+assert(
+  creationTargetBadge.includes("canvas.target.drawingConstruction"),
+  'CreationTargetBadge must reference the drawing-construction i18n key',
+)
+assert(
+  canvasEn.includes("'canvas.target.drawingConstruction': 'Drawing construction'"),
+  'canvas i18n catalog must include the drawing-construction English string',
 )
 assert(
   sketchCanvas.includes('<CreationTargetBadge />'),

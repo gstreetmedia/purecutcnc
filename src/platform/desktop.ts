@@ -15,10 +15,13 @@
  */
 
 import { open, save, confirm } from '@tauri-apps/plugin-dialog'
-import { readTextFile, writeFile, writeTextFile } from '@tauri-apps/plugin-fs'
+import { readFile, readTextFile, writeFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import { getVersion } from '@tauri-apps/api/app'
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
-import type { PlatformApi, OpenProjectResult, PickGeometryResult } from './api'
+import { translate } from '../i18n/store'
+import { SUPPORTED_IMPORT_EXTENSIONS } from '../import/types'
+import type { PlatformApi, OpenProjectResult } from './api'
+import { fileNameOf, rememberFolderOf, rememberedFolder, saveDefaultPath } from './dialogFolder'
 
 // ---------------------------------------------------------------------------
 // Desktop (Tauri) implementation
@@ -29,11 +32,13 @@ export const desktopPlatform: PlatformApi = {
 
   async openProjectFile(): Promise<OpenProjectResult | null> {
     const path = await open({
-      filters: [{ name: 'PureCutCNC Project', extensions: ['camj'] }],
+      defaultPath: rememberedFolder('project') ?? undefined,
+      filters: [{ name: 'PureCutCNC project', extensions: ['camj'] }],
       multiple: false,
     })
     if (!path) return null
     const content = await readTextFile(path)
+    rememberFolderOf('project', path)
     return { content, path }
   },
 
@@ -47,13 +52,14 @@ export const desktopPlatform: PlatformApi = {
     if (!targetPath) {
       const base = suggestedName.replace(/\.camj$/, '')
       targetPath = await save({
-        defaultPath: `${base}.camj`,
-        filters: [{ name: 'PureCutCNC Project', extensions: ['camj'] }],
+        defaultPath: saveDefaultPath('project', `${base}.camj`),
+        filters: [{ name: 'PureCutCNC project', extensions: ['camj'] }],
       })
     }
 
     if (!targetPath) return null
     await writeTextFile(targetPath, content)
+    rememberFolderOf('project', targetPath)
     return targetPath
   },
 
@@ -68,13 +74,14 @@ export const desktopPlatform: PlatformApi = {
     if (!targetPath) {
       const base = suggestedName.replace(new RegExp(`\\.${extension}$`), '')
       targetPath = await save({
-        defaultPath: `${base}.${extension}`,
+        defaultPath: saveDefaultPath('file', `${base}.${extension}`),
         filters: [{ name: `${extension.toUpperCase()} file`, extensions: [extension] }],
       })
     }
 
     if (!targetPath) return null
     await writeTextFile(targetPath, content)
+    rememberFolderOf('file', targetPath)
     return targetPath
   },
 
@@ -90,34 +97,41 @@ export const desktopPlatform: PlatformApi = {
     if (!targetPath) {
       const base = suggestedName.replace(new RegExp(`\\.${extension}$`), '')
       targetPath = await save({
-        defaultPath: `${base}.${extension}`,
+        defaultPath: saveDefaultPath('file', `${base}.${extension}`),
         filters: [{ name: `${extension.toUpperCase()} file`, extensions: [extension] }],
       })
     }
 
     if (!targetPath) return null
     await writeFile(targetPath, content)
+    rememberFolderOf('file', targetPath)
     return targetPath
   },
 
   async pickJsonFile(): Promise<string | null> {
     const path = await open({
+      defaultPath: rememberedFolder('file') ?? undefined,
       filters: [{ name: 'JSON', extensions: ['json'] }],
       multiple: false,
     })
     if (!path) return null
+    rememberFolderOf('file', path)
     return readTextFile(path)
   },
 
-  async pickGeometryFile(): Promise<PickGeometryResult | null> {
+  async pickImportFile(): Promise<File | null> {
     const path = await open({
-      filters: [{ name: 'Geometry', extensions: ['svg', 'dxf'] }],
+      defaultPath: rememberedFolder('file') ?? undefined,
+      filters: [{ name: 'PureCutCNC import', extensions: [...SUPPORTED_IMPORT_EXTENSIONS] }],
       multiple: false,
     })
     if (!path) return null
-    const content = await readTextFile(path)
-    const name = path.split('/').pop() ?? path
-    return { name, content }
+    rememberFolderOf('file', path)
+    const name = fileNameOf(path)
+    const bytes = await readFile(path)
+    const buffer = new ArrayBuffer(bytes.byteLength)
+    new Uint8Array(buffer).set(bytes)
+    return new File([new Blob([new Uint8Array(buffer)])], name)
   },
 
   async revealInFileManager(path: string): Promise<void> {
@@ -125,7 +139,8 @@ export const desktopPlatform: PlatformApi = {
   },
 
   async confirmDiscardChanges(): Promise<boolean> {
-    return confirm('You have unsaved changes. Discard them and continue?', {
+    // "PureCutCNC" is the product name, deliberately untranslated.
+    return confirm(translate('platform.confirmDiscard'), {
       title: 'PureCutCNC',
       kind: 'warning',
     })

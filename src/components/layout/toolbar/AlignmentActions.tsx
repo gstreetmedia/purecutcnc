@@ -14,24 +14,46 @@
  * limitations under the License.
  */
 
+import { useI18n } from '../../../i18n/i18nContext'
+import type { MessageKey } from '../../../i18n/locales/en'
 import type { FeatureAlignment, FeatureDistribution } from '../../../store/types'
+import type { FeatureDistributionMode } from '../../../sketch/featureDistribution'
 import { ToolbarPopoverMenu } from './ToolbarPopoverMenu'
 import type { PopoverMenuOption } from './shared'
 
-const ALIGNMENT_OPTIONS: PopoverMenuOption<FeatureAlignment>[] = [
-  { value: 'left', icon: 'align-left', label: 'Align left' },
-  { value: 'center_horizontal', icon: 'align-center-horizontal', label: 'Align center horizontally' },
-  { value: 'right', icon: 'align-right', label: 'Align right' },
-  { value: 'top', icon: 'align-top', label: 'Align top' },
-  { value: 'center_vertical', icon: 'align-center-vertical', label: 'Align center vertically' },
-  { value: 'bottom', icon: 'align-bottom', label: 'Align bottom' },
+interface AlignmentMenuOption extends PopoverMenuOption<FeatureAlignment> {
+  labelKey: MessageKey
+}
+
+interface DistributionMenuOption extends PopoverMenuOption<FeatureDistribution> {
+  labelKey: MessageKey
+}
+
+/**
+ * Laying text on a baseline shares this menu with distribution — it is the same
+ * "arrange what is already on the sketch" act — but it is a different command
+ * with a different predicate, so it gets its own prefixed values rather than
+ * widening `FeatureDistributionMode`.
+ */
+type TextLayoutAction = 'text-layout'
+/** Sheet nesting (#741) arranges copies on the stock — the same menu, its own command. */
+type NestAction = 'nest'
+type DistributionAction = FeatureDistribution | FeatureDistributionMode | TextLayoutAction | NestAction
+
+const ALIGNMENT_OPTIONS: AlignmentMenuOption[] = [
+  { value: 'left', icon: 'align-left', label: '', labelKey: 'sketch.align.left' },
+  { value: 'center_horizontal', icon: 'align-center-horizontal', label: '', labelKey: 'sketch.align.centerHorizontal' },
+  { value: 'right', icon: 'align-right', label: '', labelKey: 'sketch.align.right' },
+  { value: 'top', icon: 'align-top', label: '', labelKey: 'sketch.align.top' },
+  { value: 'center_vertical', icon: 'align-center-vertical', label: '', labelKey: 'sketch.align.centerVertical' },
+  { value: 'bottom', icon: 'align-bottom', label: '', labelKey: 'sketch.align.bottom' },
 ]
 
-const DISTRIBUTION_OPTIONS: PopoverMenuOption<FeatureDistribution>[] = [
-  { value: 'horizontal_gaps', icon: 'distribute-horizontal-gaps', label: 'Distribute horizontally (equal gaps)' },
-  { value: 'horizontal_centers', icon: 'distribute-horizontal-centers', label: 'Distribute horizontally (equal centers)' },
-  { value: 'vertical_gaps', icon: 'distribute-vertical-gaps', label: 'Distribute vertically (equal gaps)' },
-  { value: 'vertical_centers', icon: 'distribute-vertical-centers', label: 'Distribute vertically (equal centers)' },
+const DISTRIBUTION_OPTIONS: DistributionMenuOption[] = [
+  { value: 'horizontal_gaps', icon: 'distribute-horizontal-gaps', label: '', labelKey: 'sketch.distribute.horizontalGaps' },
+  { value: 'horizontal_centers', icon: 'distribute-horizontal-centers', label: '', labelKey: 'sketch.distribute.horizontalCenters' },
+  { value: 'vertical_gaps', icon: 'distribute-vertical-gaps', label: '', labelKey: 'sketch.distribute.verticalGaps' },
+  { value: 'vertical_centers', icon: 'distribute-vertical-centers', label: '', labelKey: 'sketch.distribute.verticalCenters' },
 ]
 
 function AlignmentActions({
@@ -43,17 +65,25 @@ function AlignmentActions({
   tooltipSide?: 'bottom' | 'right'
   onAlign: (alignment: FeatureAlignment) => void
 }) {
+  const { t } = useI18n()
+
   if (!enabled) return null
+
+  const options = ALIGNMENT_OPTIONS.map((option) => ({
+    value: option.value,
+    icon: option.icon,
+    label: t(option.labelKey),
+  }))
 
   return (
     <ToolbarPopoverMenu
       triggerIcon="align"
-      triggerLabelOpen="Close alignment menu"
-      triggerLabelClosed="Align selected features"
+      triggerLabelOpen={t('sketch.arrange.closeAlignMenu')}
+      triggerLabelClosed={t('sketch.arrange.align')}
       enabled={enabled}
       tooltipSide={tooltipSide}
       columns={3}
-      options={ALIGNMENT_OPTIONS}
+      options={options}
       onSelect={onAlign}
     />
   )
@@ -62,24 +92,72 @@ function AlignmentActions({
 function DistributionActions({
   enabled,
   tooltipSide,
+  canDistributeEvenly,
+  canCreatePattern,
+  canLayOutText,
+  canNest,
   onDistribute,
+  onCreatePattern,
+  onLayOutText,
+  onNest,
 }: {
   enabled: boolean
   tooltipSide?: 'bottom' | 'right'
+  canDistributeEvenly: boolean
+  canCreatePattern: boolean
+  canLayOutText: boolean
+  canNest: boolean
   onDistribute: (distribution: FeatureDistribution) => void
+  onCreatePattern: (mode: FeatureDistributionMode) => void
+  onLayOutText: () => void
+  onNest: () => void
 }) {
+  const { t } = useI18n()
+
   if (!enabled) return null
+
+  const options: PopoverMenuOption<DistributionAction>[] = [
+    ...DISTRIBUTION_OPTIONS.map<PopoverMenuOption<DistributionAction>>((option) => ({
+      value: option.value,
+      icon: option.icon,
+      label: t(option.labelKey),
+      enabled: canDistributeEvenly,
+    })),
+    { value: 'grid', icon: 'grid', label: t('canvas.featureDistribution.grid'), enabled: canCreatePattern },
+    { value: 'radial', icon: 'rotate', label: t('canvas.featureDistribution.radial'), enabled: canCreatePattern },
+    { value: 'path', icon: 'spline', label: t('canvas.featureDistribution.path'), enabled: canCreatePattern },
+    // One entry, not one per baseline: the panel already has a mode selector,
+    // so a button per mode was two doors into the same room.
+    { value: 'text-layout', icon: 'text', label: t('canvas.textLayout.title'), enabled: canLayOutText },
+    { value: 'nest', icon: 'nest', label: t('canvas.nest.title'), enabled: canNest },
+  ]
+
+  function selectDistribution(action: DistributionAction) {
+    if (DISTRIBUTION_OPTIONS.some((option) => option.value === action)) {
+      onDistribute(action as FeatureDistribution)
+      return
+    }
+    if (action === 'text-layout') {
+      onLayOutText()
+      return
+    }
+    if (action === 'nest') {
+      onNest()
+      return
+    }
+    onCreatePattern(action as FeatureDistributionMode)
+  }
 
   return (
     <ToolbarPopoverMenu
       triggerIcon="distribute"
-      triggerLabelOpen="Close distribute menu"
-      triggerLabelClosed="Distribute selected features"
+      triggerLabelOpen={t('sketch.arrange.closeDistributeMenu')}
+      triggerLabelClosed={t('sketch.arrange.distribute')}
       enabled={enabled}
       tooltipSide={tooltipSide}
-      columns={2}
-      options={DISTRIBUTION_OPTIONS}
-      onSelect={onDistribute}
+      columns={4}
+      options={options}
+      onSelect={selectDistribution}
     />
   )
 }

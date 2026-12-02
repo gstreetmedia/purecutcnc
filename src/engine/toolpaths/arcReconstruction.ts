@@ -43,6 +43,7 @@ import {
 import type { ClipperPath } from './types'
 import { bezierPoint, polygonProfile } from '../../types/project'
 import type { Point, Segment, SketchFeature, SketchProfile } from '../../types/project'
+import { appendAll } from './appendAll'
 
 export interface KnownCircle {
   center: Point
@@ -263,7 +264,7 @@ function annKey(X: number, Y: number): string {
 function getSegmentSampleCount(seg: Segment, segStart: Point): number {
   if (seg.type === 'line') return 1
   if (seg.type === 'bezier') return DEFAULT_FLATTEN_CURVE_SAMPLES
-  if (seg.type === 'circle') return 64
+  if (seg.type === 'circle') return Math.max(8, Math.ceil((Math.PI * 2) / DEFAULT_FLATTEN_ARC_STEP)) // #359: match arc density
   const startAngle = Math.atan2(segStart.y - seg.center.y, segStart.x - seg.center.x)
   const endAngle = Math.atan2(seg.to.y - seg.center.y, seg.to.x - seg.center.x)
   let sweep = endAngle - startAngle
@@ -314,11 +315,11 @@ export function buildSegmentAnnotations(
       } else if (seg.type === 'circle') {
         const radius = Math.hypot(current.x - seg.center.x, current.y - seg.center.y)
         const startAngle = Math.atan2(current.y - seg.center.y, current.x - seg.center.x)
-        for (let s = 1; s <= 64; s++) {
-          const angle = startAngle + (seg.clockwise ? -1 : 1) * (Math.PI * 2 * s) / 64
+        for (let s = 1; s <= totalSamples; s++) {
+          const angle = startAngle + (seg.clockwise ? -1 : 1) * (Math.PI * 2 * s) / totalSamples
           const pt = { x: seg.center.x + Math.cos(angle) * radius, y: seg.center.y + Math.sin(angle) * radius }
           const k = annKey(Math.round(pt.x * scale), Math.round(pt.y * scale))
-          if (!map.has(k)) map.set(k, { featureIdx: fi, segIdx: si, sampleIdx: s, totalSamples: 64 })
+          if (!map.has(k)) map.set(k, { featureIdx: fi, segIdx: si, sampleIdx: s, totalSamples })
         }
         current = profile.start
       }
@@ -437,7 +438,7 @@ export function clipperContourToProfilePreserving(
       })
       // Adjust: we'll treat indices >= n as wrapping (mod n)
       runs.length = 0
-      runs.push(...merged)
+      appendAll(runs, merged)
     }
   }
 
@@ -552,6 +553,278 @@ export function clipperContourToProfilePreserving(
   return { start: startVertex, segments, closed: true }
 }
 
+// ── Shared partial-run arc fitting ────────────────────────────────────────────
+// Extracted from the offset-simplification pipeline so G-code export can reuse
+// the same greedy sub-run search without depending on source-circle metadata,
+// Segment types, or Clipper internals.
+//
+// The function operates on a flat point sequence — no segment types, no
+// closed/open semantics. Callers adapt their data into Point[] and convert
+// the returned index ranges back into their own geometry descriptors.
+
+/** Options controlling the partial-run greedy arc search. */
+export interface PartialArcFitOptions {
+  /** Minimum number of points needed to attempt a fit (≥ 3). */
+  minArcPoints: number
+  /** Maximum absolute chordal deviation (radial residual) in project units.
+   *  Used only when {@link radiusToleranceFraction} is unset or zero. */
+  maxResidual: number
+  /** When > 0, the effective residual tolerance is
+   *  min(radiusToleranceFraction × radius, 0.05) instead of
+   *  {@link maxResidual}.  The editor offset path uses this so the
+   *  tolerance scales with feature size; export uses an absolute value. */
+  radiusToleranceFraction?: number
+  /** Maximum angular step between consecutive points, in degrees. Rejects
+   *  runs whose individual chord-to-chord angles exceed this threshold. */
+  maxSegmentAngleDeg: number
+  /** Minimum total angular sweep in radians to accept a fit (0 = skip).
+   *  Prevents fitting a huge-radius circle to a nearly-straight line —
+   *  a scale-independent gate.  0.5° ≈ 0.0087 rad is a reasonable default. */
+  minTotalSweepRad?: number
+  /** Minimum chord-length-to-radius ratio to accept a non-full-circle fit.
+   *  Set to 0 to skip this check.  Prevents fitting a tiny chord as an arc. */
+  minChordRatio: number
+  /** Optional maximum ratio between the largest fitted angular step and the
+   *  median step.  This rejects a long straight chord plus tiny neighbouring
+   *  curve chords that can otherwise pass an endpoint-only circle fit. */
+  maxAngularStepRatio?: number
+  /** Optional bound on radial error over each complete source segment.
+   *  The index refers to the segment's start in the original point array. */
+  maxSegmentDeviation?: (index: number) => number
+  /** Optional source-circle centers for anti-spurious validation.
+   *  When provided and non-empty, a fit whose center is farther than
+   *  min(0.01, radius×0.001) from any source center is rejected.
+   *  Pass an empty array to skip this check (export does this). */
+  sourceCenters?: Point[]
+  /** When true, each candidate's fitted centre is moved onto the
+   *  perpendicular bisector of its first and last point, so the accepted
+   *  circle passes *exactly* through both run endpoints.  Every gate then
+   *  validates that constrained circle, so the search naturally shortens a
+   *  run until the constrained fit is within tolerance.
+   *
+   *  The export path (issue #447) needs this: it emits one arc run per
+   *  fitted run, and adjacent runs share an endpoint index.  Without the
+   *  constraint each run projects that shared point radially onto its own
+   *  circle, so the two disagree about it by up to twice the residual
+   *  tolerance — which the controller then rejects as an invalid target.
+   *  The editor offset path re-fits whole profiles and leaves this off. */
+  endpointConstrained?: boolean
+}
+
+/** One contiguous arc sub-run found within a point sequence. */
+export interface FittedArcRun {
+  /** Index of the first point in the run (inclusive). */
+  startIndex: number
+  /** Index of the last point in the run (inclusive). */
+  endIndex: number
+  /** Fitted circle centre. */
+  center: Point
+  /** Fitted circle radius. */
+  radius: number
+  /** True when the arc turns clockwise (negative cross sum). */
+  clockwise: boolean
+}
+
+// Scanning every possible endpoint makes a long non-fitting polyline cubic.
+// The normal 5° flattener emits at most 73 points for a full circle, so 128
+// preserves that path while bounding the shared editor/export search. Exact
+// circles retain their fitted circle across windows; non-circular input can
+// produce tighter local fits that still use the existing validation gates.
+const MAX_ARC_FIT_CANDIDATE_POINTS = 128
+
+/** Height between a circular span and the chord joining its endpoints. */
+export function arcChordSagitta(radius: number, sweepRadians: number): number {
+  return 2 * radius * Math.sin(sweepRadians / 4) ** 2
+}
+
+function dist2D(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y)
+}
+
+/**
+ * Move a fitted circle onto the perpendicular bisector of `start`→`end`,
+ * returning the closest such circle to the original fit.  Both endpoints are
+ * then exactly equidistant from the centre, so an arc drawn on this circle
+ * passes through them rather than through radial projections of them.
+ *
+ * Returns null when the endpoints coincide (a closed run / full circle): the
+ * bisector is undefined there, and the unconstrained fit is already endpoint-
+ * continuous because start and end are the same point.
+ */
+function constrainCircleToEndpoints(
+  fit: { center: Point; radius: number },
+  start: Point,
+  end: Point,
+): { center: Point; radius: number } | null {
+  const dx = end.x - start.x
+  const dy = end.y - start.y
+  const chord2 = dx * dx + dy * dy
+  if (chord2 <= (fit.radius * 1e-6) ** 2) return null
+
+  // Bisector: point (mx, my) + t·(-dy, dx). Project the fitted centre onto it.
+  const mx = (start.x + end.x) / 2
+  const my = (start.y + end.y) / 2
+  const t = ((fit.center.x - mx) * -dy + (fit.center.y - my) * dx) / chord2
+  const center = { x: mx - dy * t, y: my + dx * t }
+  return { center, radius: dist2D(start, center) }
+}
+
+/**
+ * Greedy partial-run arc finder.
+ *
+ * Walks the point sequence from left to right. At each position it attempts
+ * the longest qualifying arc run within a bounded candidate window. When a
+ * fit passes all validation gates the run is recorded and the walker advances
+ * past it; otherwise the walker advances by one point.
+ *
+ * Points not covered by any returned {@link FittedArcRun} are linear.
+ */
+export function findArcRunsInPoints(
+  points: Point[],
+  opts: PartialArcFitOptions,
+): FittedArcRun[] {
+  const n = points.length
+  if (n < opts.minArcPoints) return []
+
+  const runs: FittedArcRun[] = []
+  let i = 0
+  // Honour a caller's minimum instead of creating an empty candidate range
+  // when it exceeds the default bounded window.
+  const candidatePointLimit = Math.max(MAX_ARC_FIT_CANDIDATE_POINTS, opts.minArcPoints)
+
+  while (i < n - opts.minArcPoints + 1) {
+    let best: FittedArcRun | null = null
+    const minEnd = i + opts.minArcPoints - 1
+    const maxEnd = Math.min(n - 1, i + candidatePointLimit - 1)
+
+    // Try the longest qualifying sub-run in the bounded window first (greedy).
+    for (let end = maxEnd; end >= minEnd; end -= 1) {
+      const sub = points.slice(i, end + 1)
+      let fit = fitCircleLeastSquares(sub)
+      if (!fit) continue
+
+      // Constrain before validating, so every gate — residual, chord ratio,
+      // segment angle, sweep — judges the circle that will actually be
+      // emitted rather than the looser unconstrained fit.
+      if (opts.endpointConstrained) {
+        fit = constrainCircleToEndpoints(fit, sub[0], sub[sub.length - 1]) ?? fit
+      }
+
+      if (!validateArcFitPoints(sub, fit, opts, i)) continue
+
+      const clockwise = arcSweepClockwise(sub, fit.center)
+      best = {
+        startIndex: i,
+        endIndex: end,
+        center: fit.center,
+        radius: fit.radius,
+        clockwise,
+      }
+      break // longest wins; stop trying shorter runs
+    }
+
+    if (best) {
+      runs.push(best)
+      i = best.endIndex // advance past the consumed arc run
+    } else {
+      i += 1
+    }
+  }
+
+  return runs
+}
+
+/** Shared arc-fit validation used by both the offset and export paths. */
+function validateArcFitPoints(
+  points: Point[],
+  fit: { center: Point; radius: number },
+  opts: PartialArcFitOptions,
+  startIndex: number,
+): boolean {
+  const { center, radius } = fit
+
+  // 1. Residual check — every point must lie within tolerance of the circle.
+  //    When radiusToleranceFraction is set, use radius-relative tolerance
+  //    (editor offset path); otherwise use the absolute maxResidual (export).
+  const tolerance = opts.radiusToleranceFraction && opts.radiusToleranceFraction > 0
+    ? Math.min(opts.radiusToleranceFraction * radius, 0.05)
+    : opts.maxResidual
+  for (const p of points) {
+    if (Math.abs(dist2D(p, center) - radius) > tolerance) return false
+  }
+
+  // 2. Source-centre anti-spurious safeguard (optional).
+  if (opts.sourceCenters && opts.sourceCenters.length > 0) {
+    const centerProximity = Math.min(0.01, radius * 0.001)
+    let nearSource = false
+    for (const sc of opts.sourceCenters) {
+      if (dist2D(center, sc) <= centerProximity) { nearSource = true; break }
+    }
+    if (!nearSource) return false
+  }
+
+  // 3. Per-segment angle check — individual chord-to-chord step must not
+  //    exceed maxSegmentAngleDeg.
+  const maxSegmentAngle = (opts.maxSegmentAngleDeg * Math.PI) / 180
+  const angularSteps: number[] = []
+  for (let k = 0; k < points.length - 1; k += 1) {
+    const a1 = Math.atan2(points[k].y - center.y, points[k].x - center.x)
+    const a2 = Math.atan2(points[k + 1].y - center.y, points[k + 1].x - center.x)
+    let da = Math.abs(a2 - a1)
+    if (da > Math.PI) da = 2 * Math.PI - da
+    if (da > maxSegmentAngle) return false
+    // The farthest point from the centre is an endpoint, already checked.
+    // Check the closest point too, where an apparently good fit can bow
+    // across a straight move between vertices (#1253).
+    if (opts.maxSegmentDeviation
+      && radius - segmentDistance(center, points[k], points[k + 1]) > opts.maxSegmentDeviation(startIndex + k)) {
+      return false
+    }
+    angularSteps.push(da)
+  }
+
+  // 4. Uniform-step guard — a true flattened arc has comparable angular
+  //    chord steps. A broad false fit can otherwise consume one long G1 plus
+  //    a few tiny corner chords: all endpoints are near the circle, but the
+  //    long source chord bows far away between its endpoints. The median
+  //    intentionally tolerates one small endpoint fragment.
+  if (opts.maxAngularStepRatio && opts.maxAngularStepRatio > 0) {
+    const sortedSteps = [...angularSteps].sort((a, b) => a - b)
+    const middle = Math.floor(sortedSteps.length / 2)
+    const medianStep = sortedSteps.length % 2 === 0
+      ? (sortedSteps[middle - 1] + sortedSteps[middle]) / 2
+      : sortedSteps[middle]
+    if (medianStep <= 1e-12 || sortedSteps[sortedSteps.length - 1] > medianStep * opts.maxAngularStepRatio) {
+      return false
+    }
+  }
+
+  // 5. Minimum total sweep gate — prevent fitting a huge-radius circle
+  //    to a nearly-straight line (scale-independent).
+  if (opts.minTotalSweepRad && opts.minTotalSweepRad > 0) {
+    let totalSweep = 0
+    for (let k = 0; k < points.length - 1; k += 1) {
+      const a0 = Math.atan2(points[k].y - center.y, points[k].x - center.x)
+      const a1 = Math.atan2(points[k + 1].y - center.y, points[k + 1].x - center.x)
+      let diff = a1 - a0
+      while (diff > Math.PI) diff -= 2 * Math.PI
+      while (diff <= -Math.PI) diff += 2 * Math.PI
+      totalSweep += Math.abs(diff)
+    }
+    if (totalSweep < opts.minTotalSweepRad) return false
+  }
+
+  // 6. Minimum chord ratio — prevent fitting a tiny chord as an arc.
+  //    Full circles (chord ≈ 0) are exempt.
+  if (opts.minChordRatio > 0) {
+    const chord = dist2D(points[0], points[points.length - 1])
+    const isFullCircle = chord <= radius * 1e-6
+    if (!isFullCircle && chord < radius * opts.minChordRatio) return false
+  }
+
+  return true
+}
+
 // ── Offset polyline simplification ────────────────────────────────────────────
 // Clipper offset emits dense polylines (a flattened source curve stays flat
 // after offsetting, and Clipper rebuilds the polygon from integer vertices).
@@ -577,10 +850,6 @@ const DEFAULT_OFFSET_FIT_OPTIONS: OffsetFitOptions = {
   minArcSegments: 6,
   radiusToleranceFraction: 0.01,
   maxSegmentAngleDeg: 20,
-}
-
-function dist2D(a: Point, b: Point): number {
-  return Math.hypot(a.x - b.x, a.y - b.y)
 }
 
 // Kasa least-squares circle fit. Returns null on near-collinear input.
@@ -713,56 +982,6 @@ function mergeCollinearLinesClosed(profile: SketchProfile): SketchProfile {
   return { ...profile, segments: merged }
 }
 
-interface ArcFitOutcome {
-  center: Point
-  clockwise: boolean
-}
-
-function tryFitArcRun(
-  points: Point[],
-  opts: OffsetFitOptions,
-  sourceCenters: Point[],
-): ArcFitOutcome | null {
-  if (points.length < opts.minArcSegments + 1) return null
-  if (sourceCenters.length === 0) return null
-
-  const fit = fitCircleLeastSquares(points)
-  if (!fit) return null
-
-  const { center, radius } = fit
-  const tolerance = Math.min(opts.radiusToleranceFraction * radius, 0.05)
-
-  for (const p of points) {
-    if (Math.abs(dist2D(p, center) - radius) > tolerance) return null
-  }
-
-  // Every legitimate offset arc is concentric with a source arc/circle. A
-  // Kasa fit whose center is far from any source center is geometrically
-  // valid math but spurious — typically a huge-radius circle fitted to a
-  // slightly-bowed straight run. Reject it.
-  const centerProximity = Math.min(0.01, radius * 0.001)
-  let nearSource = false
-  for (const sc of sourceCenters) {
-    if (dist2D(center, sc) <= centerProximity) { nearSource = true; break }
-  }
-  if (!nearSource) return null
-
-  const maxSegmentAngle = (opts.maxSegmentAngleDeg * Math.PI) / 180
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const a1 = Math.atan2(points[i].y - center.y, points[i].x - center.x)
-    const a2 = Math.atan2(points[i + 1].y - center.y, points[i + 1].x - center.x)
-    let da = Math.abs(a2 - a1)
-    if (da > Math.PI) da = 2 * Math.PI - da
-    if (da > maxSegmentAngle) return null
-  }
-
-  const chord = dist2D(points[0], points[points.length - 1])
-  const isFullCircle = chord <= radius * 1e-6
-  if (!isFullCircle && chord < radius * 0.15) return null
-
-  return { center, clockwise: arcSweepClockwise(points, center) }
-}
-
 function sliceLineRunVertices(profile: SketchProfile, startSeg: number, endSeg: number): Point[] {
   const origin: Point = startSeg === 0 ? profile.start : profile.segments[startSeg - 1].to
   const pts: Point[] = [origin]
@@ -785,6 +1004,15 @@ function fitArcsInLineRuns(
   if (segs.length < opts.minArcSegments) return profile
   if (sourceCenters.length === 0) return profile
 
+  const partialOpts: PartialArcFitOptions = {
+    minArcPoints: opts.minArcSegments + 1, // +1 for the run-start anchor vertex
+    maxResidual: 0,                        // unused — radiusToleranceFraction takes precedence
+    radiusToleranceFraction: opts.radiusToleranceFraction,
+    maxSegmentAngleDeg: opts.maxSegmentAngleDeg,
+    minChordRatio: 0.15,
+    sourceCenters,
+  }
+
   const out: Segment[] = []
   let i = 0
   while (i < segs.length) {
@@ -799,27 +1027,42 @@ function fitArcsInLineRuns(
       runEnd += 1
     }
 
-    let consumed = false
-    for (let end = runEnd; end >= i + opts.minArcSegments; end -= 1) {
-      const pts = sliceLineRunVertices(profile, i, end)
-      const fit = tryFitArcRun(pts, opts, sourceCenters)
-      if (fit) {
+    // Collect the flat vertex sequence for this line run, anchored at the
+    // start of the first segment so the shared finder sees the full path.
+    const verts = sliceLineRunVertices(profile, i, runEnd)
+    const arcRuns = findArcRunsInPoints(verts, partialOpts)
+
+    if (arcRuns.length === 0) {
+      // No arcs found — emit all line segments in this run unchanged.
+      for (let k = i; k < runEnd; k += 1) out.push(segs[k])
+    } else {
+      // Map arc-run vertex indices back to segment indices and emit arcs
+      // interspersed with the line segments they don't cover.
+      let pos = i
+      for (const arc of arcRuns) {
+        // Emit line segments between the previous position and the arc start.
+        while (pos < i + arc.startIndex) {
+          out.push(segs[pos])
+          pos += 1
+        }
+        // Emit the arc. arc.endIndex is a vertex index into verts, which
+        // corresponds to the end of segment i + arc.endIndex - 1.
         out.push({
           type: 'arc',
-          to: pts[pts.length - 1],
-          center: fit.center,
-          clockwise: fit.clockwise,
+          to: verts[arc.endIndex],
+          center: arc.center,
+          clockwise: arc.clockwise,
         })
-        i = end
-        consumed = true
-        break
+        pos = i + arc.endIndex
+      }
+      // Emit any remaining line segments after the last arc.
+      while (pos < runEnd) {
+        out.push(segs[pos])
+        pos += 1
       }
     }
 
-    if (!consumed) {
-      out.push(segs[i])
-      i += 1
-    }
+    i = runEnd
   }
 
   return { ...profile, segments: out }
@@ -839,27 +1082,71 @@ function perpendicularDistance(p: Point, a: Point, b: Point): number {
   return Math.abs(dy * p.x - dx * p.y + b.x * a.y - b.y * a.x) / Math.sqrt(len2)
 }
 
-function rdpSimplifyOpenRun(points: Point[], tolerance: number): Point[] {
+/**
+ * Distance from `p` to the *segment* a-b, clamped at both ends.
+ *
+ * `perpendicularDistance` above measures to the infinite line, which is the
+ * textbook RDP formulation and is what `applyRDPToLineRuns` has always used.
+ * It can under-report when the foot of the perpendicular falls outside the
+ * segment, so the tolerance it enforces is not a true Hausdorff bound. That is
+ * harmless for cosmetic profile tidying; it is not harmless for
+ * `simplifyClosedRing`, whose whole contract is that the simplified ring stays
+ * within `tolerance` of the original so a keep-out expanded by that same
+ * tolerance provably contains the original (issue #674).
+ */
+function segmentDistance(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const len2 = dx * dx + dy * dy
+  if (len2 < 1e-18) return Math.hypot(p.x - a.x, p.y - a.y)
+  const t = Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2))
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+}
+
+interface RdpRun {
+  points: Point[]
+  /**
+   * Greatest distance any *dropped* vertex sits from the polyline that replaced
+   * it, and 0 when nothing was dropped. This is the error the simplification
+   * actually introduced, which is at most `tolerance` but is usually far less —
+   * and is exactly 0 for a run whose every vertex is a corner.
+   */
+  deviation: number
+}
+
+function rdpSimplify(
+  points: Point[],
+  tolerance: number,
+  distance: (p: Point, a: Point, b: Point) => number,
+): RdpRun {
   const n = points.length
-  if (n < 3) return points
+  if (n < 3) return { points, deviation: 0 }
 
   // Iterative stack-based RDP to avoid stack overflow on long runs.
   const keep = new Uint8Array(n)
   keep[0] = 1
   keep[n - 1] = 1
   const stack: [number, number][] = [[0, n - 1]]
+  let deviation = 0
   while (stack.length > 0) {
     const [lo, hi] = stack.pop()!
     let maxDist = 0
     let maxIdx = -1
     for (let i = lo + 1; i < hi; i += 1) {
-      const d = perpendicularDistance(points[i], points[lo], points[hi])
+      const d = distance(points[i], points[lo], points[hi])
       if (d > maxDist) { maxDist = d; maxIdx = i }
     }
     if (maxDist > tolerance && maxIdx >= 0) {
       keep[maxIdx] = 1
       stack.push([lo, maxIdx])
       stack.push([maxIdx, hi])
+    } else if (hi > lo + 1 && maxDist > deviation) {
+      // This range is done: every interior point it still holds is dropped, and
+      // `maxDist` is how far the furthest of them sits from the segment that
+      // replaces them. A range with no interior points drops nothing and
+      // contributes no error, which is what keeps `deviation` exactly 0 on a
+      // contour RDP could not thin.
+      deviation = maxDist
     }
   }
 
@@ -867,7 +1154,81 @@ function rdpSimplifyOpenRun(points: Point[], tolerance: number): Point[] {
   for (let i = 0; i < n; i += 1) {
     if (keep[i]) result.push(points[i])
   }
-  return result
+  return { points: result, deviation }
+}
+
+function rdpSimplifyOpenRun(points: Point[], tolerance: number): Point[] {
+  return rdpSimplify(points, tolerance, perpendicularDistance).points
+}
+
+function ringSignedArea(cycle: Point[]): number {
+  let sum = 0
+  for (let i = 0; i < cycle.length; i += 1) {
+    const a = cycle[i]
+    const b = cycle[(i + 1) % cycle.length]
+    sum += a.x * b.y - b.x * a.y
+  }
+  return sum / 2
+}
+
+/**
+ * Douglas-Peucker for a *closed* ring, with a true `tolerance` bound.
+ *
+ * Lives beside the profile RDP above so there is one implementation of the
+ * recursion, but it is not the same operation: the caller is
+ * `slicePolygonsToClipperPaths` in `surfaceStepdown3d.ts`, thinning mesh-slice
+ * contours before they reach Clipper (issue #674). `applyRDPToLineRuns` and
+ * every 2.5D path through it are untouched.
+ *
+ * Accepts a ring either closed (last point repeats the first) or open, and
+ * returns it in the same closed form `toClipperPath` expects. A ring has no
+ * external anchors, so it is split at the vertex farthest from the start and
+ * each half simplified, exactly as the fully-closed profile case does.
+ *
+ * **Degeneracy falls back to the original ring, deliberately.** RDP can
+ * collapse a small island to under three vertices or to zero area, and that
+ * deletes protection outright rather than moving it by at most `tolerance` —
+ * no expansion afterwards brings back a keep-out that is no longer there.
+ * Keeping such a ring unsimplified costs a handful of vertices and preserves
+ * the containment guarantee the caller relies on.
+ *
+ * `deviation` is what the caller pays for, not `tolerance`: it is the error
+ * this call actually introduced, so a ring RDP could not thin — a rectangular
+ * cross-section, say — reports 0 and needs no safety margin at all.
+ */
+export interface SimplifiedRing {
+  points: Point[]
+  deviation: number
+}
+
+export function simplifyClosedRing(ring: Point[], tolerance: number): SimplifiedRing {
+  if (!(tolerance > 0) || ring.length < 4) return { points: ring, deviation: 0 }
+
+  const cycle = dist2D(ring[0], ring[ring.length - 1]) < 1e-12 ? ring.slice(0, -1) : ring
+  const n = cycle.length
+  if (n < 4) return { points: ring, deviation: 0 }
+
+  let splitIdx = 0
+  let maxD = 0
+  for (let i = 1; i < n; i += 1) {
+    const d = dist2D(cycle[i], cycle[0])
+    if (d > maxD) { maxD = d; splitIdx = i }
+  }
+  if (splitIdx < 2 || splitIdx > n - 2) return { points: ring, deviation: 0 }
+
+  const first = rdpSimplify(cycle.slice(0, splitIdx + 1), tolerance, segmentDistance)
+  const second = rdpSimplify([...cycle.slice(splitIdx), cycle[0]], tolerance, segmentDistance)
+  // `second` ends on the start vertex and begins on the split vertex, both of
+  // which `first` already carries.
+  const simplified = [...first.points, ...second.points.slice(1, -1)]
+
+  if (simplified.length < 3 || Math.abs(ringSignedArea(simplified)) <= 0) {
+    return { points: ring, deviation: 0 }
+  }
+  return {
+    points: [...simplified, simplified[0]],
+    deviation: Math.max(first.deviation, second.deviation),
+  }
 }
 
 function applyRDPToLineRuns(profile: SketchProfile, tolerance: number): SketchProfile {

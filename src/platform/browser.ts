@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
-import type { PlatformApi, OpenProjectResult, PickGeometryResult } from './api'
+import type { PlatformApi, OpenProjectResult } from './api'
+import { translate } from '../i18n/store'
 import { loadVersion } from '../utils/version'
+import { SUPPORTED_IMPORT_ACCEPT } from '../import/types'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -122,21 +124,18 @@ export const browserPlatform: PlatformApi = {
       const content = await readFileAsText(file)
       return { content, path: null }
     } catch {
-      throw new Error(`Failed to read "${file.name}". The file may be too large or inaccessible.`)
+      throw new Error(translate('platform.readFileError', { name: file.name }))
     }
   },
 
   async saveProjectFile(suggestedName: string, content: string): Promise<string | null> {
     const baseName = suggestedName.replace(/\.camj(\.json)?$/i, '')
 
-    // Desktop browsers with the File System Access API can handle the custom
-    // .camj extension natively.  On mobile/tablet browsers we save as
-    // .camj.json so iOS recognises the file in the picker (it needs a known
-    // UTI — .json qualifies, .camj alone does not).
-    if (typeof window.showSaveFilePicker === 'function') {
-      return saveFile(content, `${baseName}.camj`, 'application/json', 'PureCutCNC Project', ['.camj'])
-    }
-    return saveFile(content, `${baseName}.camj.json`, 'application/json', 'PureCutCNC Project', ['.camj.json'])
+    // iOS needs the registered .json UTI for a saved project to appear in its
+    // file picker. Desktop browsers can download a custom .camj extension
+    // regardless of File System Access API support.
+    const extension = window.matchMedia('(pointer: coarse)').matches ? '.camj.json' : '.camj'
+    return saveFile(content, `${baseName}${extension}`, 'application/json', 'PureCutCNC project', [extension])
   },
 
   async saveTextFile(
@@ -173,11 +172,8 @@ export const browserPlatform: PlatformApi = {
     return readFileAsText(file)
   },
 
-  async pickGeometryFile(): Promise<PickGeometryResult | null> {
-    const file = await pickFile('.svg,.dxf')
-    if (!file) return null
-    const content = await readFileAsText(file)
-    return { name: file.name, content }
+  async pickImportFile(): Promise<File | null> {
+    return pickFile(SUPPORTED_IMPORT_ACCEPT)
   },
 
   async revealInFileManager(): Promise<void> {
@@ -185,7 +181,7 @@ export const browserPlatform: PlatformApi = {
   },
 
   async confirmDiscardChanges(): Promise<boolean> {
-    return window.confirm('You have unsaved changes. Discard them and continue?')
+    return window.confirm(translate('platform.confirmDiscard'))
   },
 
   async getAppVersion(): Promise<string> {

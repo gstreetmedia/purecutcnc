@@ -14,12 +14,14 @@
  * limitations under the License.
  */
 
+import { stockAxisTarget } from '../../store/helpers/modelPlacement'
 import type { MouseEvent, MutableRefObject, RefObject } from 'react'
 import type {
   OpenProfileEndpoint,
   PendingAddTool,
   PendingConstraint,
   PendingDimensionTool,
+  PendingFeatureDistribution,
   PendingMoveTool,
   PendingOffsetTool,
   PendingShapeActionTool,
@@ -29,15 +31,23 @@ import type {
   SketchControlRef,
   SketchEditTool,
   TapeMeasureState,
+  PendingTextLayout,
 } from '../../store/types'
 import type { DimensionAnchor, DimensionAnnotation, Point, Project, SketchFeature } from '../../types/project'
 import type { FeatureClipboardPayload } from '../../platform/featureClipboard'
 import { formatLength, parseLengthInput } from '../../utils/units'
 import { chamferDistanceFromPoint, filletRadiusFromPoint } from '../../store/helpers/referenceTransforms'
-import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
+import { editableProjectFeatures } from '../../store/helpers/activeFace'
+import { aroundModelBandAt, aroundSheet } from './aroundSheet'
+import { referenceProjectFeatures } from '../../store/helpers/referenceFeatures'
+import type { ReferencePickIntent } from './referencePickIntent'
+import { resolveFeatureInstance, resolveFeatureInstances } from '../../store/helpers/resolveFeatures'
+import { projectedMoveTarget } from '../../store/helpers/rotaryMove'
+import { isCannedFeature } from '../../cannedShapes'
+import { useNoticeStore } from '../../store/noticeStore'
 import {
   canvasToWorld,
-  computeViewTransform,
+  computeSketchViewTransform,
 } from './viewTransform'
 import type { CanvasPoint, SketchViewState, ViewTransform } from './viewTransform'
 import { findSketchInsertTarget, isLoopCloseCandidate, projectPointOntoLine, resolveOffsetPreview } from './draftGeometry'
@@ -50,6 +60,7 @@ import {
   findHitClampId,
   findHitFeatureId,
   findHitTabId,
+  resolveFeatureSelectionHit,
   segmentHitTest,
 } from './hitTest'
 import { hitBackdrop } from './scenePrimitives'
@@ -67,6 +78,7 @@ import type { MoveWorkflow } from './useMoveWorkflow'
 import type { TransformExactWorkflow } from './useTransformExactWorkflow'
 import type { FilletWorkflow } from './useFilletWorkflow'
 import type { UseSnapPreviewReturn } from './useSnapPreview'
+import type { OverlapFeatureCandidate } from './useOverlapFeaturePicker'
 
 const POLYGON_CLOSE_RADIUS = 12
 
@@ -102,12 +114,17 @@ export interface ClickPlacementCtx {
   isDraggingNodeRef: MutableRefObject<boolean>
   zoomWindowActive: boolean
   multiSelectMode: boolean
+  clearOverlapFeaturePicker: () => void
+  openOverlapFeaturePicker: (candidates: readonly OverlapFeatureCandidate[], additive: boolean) => void
   selectionRef: MutableRefObject<SelectionState>
+  getReferencePickIntent: () => ReferencePickIntent
+  showOtherSide: () => boolean
   projectRef: MutableRefObject<Project>
   pendingAddRef: MutableRefObject<PendingAddTool | null>
   pendingMoveRef: MutableRefObject<PendingMoveTool | null>
   pendingTransformRef: MutableRefObject<PendingTransformTool | null>
   pendingOffsetRef: MutableRefObject<PendingOffsetTool | null>
+  pendingFeatureDistributionRef: MutableRefObject<PendingFeatureDistribution | null>
   pendingShapeActionRef: MutableRefObject<PendingShapeActionTool | null>
   viewStateRef: MutableRefObject<SketchViewState>
   pendingConstraintRef: MutableRefObject<PendingConstraint | null>
@@ -177,8 +194,8 @@ export interface ClickPlacementCtx {
   deleteDimensionAnnotation: (id: string) => void
   selectAnnotation: (id: string | null) => void
   selectFeature: (id: string | null, additive?: boolean) => void
-  selectTab: (id: string) => void
-  selectClamp: (id: string) => void
+  selectTab: (id: string, additive?: boolean) => void
+  selectClamp: (id: string, additive?: boolean) => void
   selectBackdrop: () => void
   setConstraintAnchor: (anchor: { point: Point; snapMode: ResolvedSnap['mode'] }) => void
   setConstraintReference: (reference: {
@@ -221,6 +238,11 @@ export interface ClickPlacementCtx {
   completePendingTransform: (point: Point) => void
   completePendingOffset: (distance: number) => void
   cancelPendingOffset: () => void
+  setFeatureDistributionGuide: (featureId: string) => void
+  setFeatureDistributionRadialCenter: (center: Point) => void
+  setTextLayoutGuide: (featureId: string) => void
+  setTextLayoutCenter: (center: Point | null) => void
+  pendingTextLayoutRef: MutableRefObject<PendingTextLayout | null>
   beginHistoryTransaction: () => void
 }
 
@@ -235,12 +257,17 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     isDraggingNodeRef,
     zoomWindowActive,
     multiSelectMode,
+    clearOverlapFeaturePicker,
+    openOverlapFeaturePicker,
     selectionRef,
     projectRef,
+    getReferencePickIntent,
+    showOtherSide,
     pendingAddRef,
     pendingMoveRef,
     pendingTransformRef,
     pendingOffsetRef,
+    pendingFeatureDistributionRef,
     pendingShapeActionRef,
     viewStateRef,
     pendingConstraintRef,
@@ -320,6 +347,11 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     completePendingTransform,
     completePendingOffset,
     cancelPendingOffset,
+    setFeatureDistributionGuide,
+    setFeatureDistributionRadialCenter,
+    setTextLayoutGuide,
+    setTextLayoutCenter,
+    pendingTextLayoutRef,
     beginHistoryTransaction,
   } = ctx
 
@@ -344,6 +376,7 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     const pendingMove = pendingMoveRef.current
     const pendingTransform = pendingTransformRef.current
     const pendingOffset = pendingOffsetRef.current
+    const pendingFeatureDistribution = pendingFeatureDistributionRef.current
     const pendingShapeAction = pendingShapeActionRef.current
     const viewState = viewStateRef.current
     const dimensionEdit = dimEdit.dimensionEditRef.current
@@ -353,14 +386,55 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     const canvas = canvasRef.current
     if (!canvas) return
 
-    const vt = computeViewTransform(project.stock, canvas.width, canvas.height, viewState)
+    clearOverlapFeaturePicker()
+
+    const vt = computeSketchViewTransform(project, canvas.width, canvas.height, viewState)
     const world = canvasToWorld(point.cx, point.cy, vt)
+    // The Around sheet folds a canned shape's drawing, so the hit tests below
+    // must fold the same way (issue #1112 L).
+    const sheet = aroundSheet(project)
     const pendingConstraint = pendingConstraintRef.current
     const constraintRefPickingClick = !!pendingConstraint && !!pendingConstraint.anchor && !pendingConstraint.reference
     const resolvedSnap = snap.resolveCurrentSketchSnap(world, vt, {
       excludeActiveEditGeometry: constraintRefPickingClick,
     })
     const pickedPoint = snap.requiresResolvedSnapForPointPick() && !resolvedSnap.mode ? null : resolvedSnap.point
+
+    if (pendingFeatureDistribution?.pickTarget === 'radial-center') {
+      setFeatureDistributionRadialCenter(pickedPoint ?? world)
+      return
+    }
+
+    if (pendingFeatureDistribution?.pickTarget === 'guide') {
+      const guideHit = resolveFeatureSelectionHit(world, getReferencePickIntent() ? referenceProjectFeatures(project, showOtherSide()) : editableProjectFeatures(project), vt, sheet)
+      if (guideHit.kind === 'direct') {
+        setFeatureDistributionGuide(guideHit.featureId)
+      } else if (guideHit.kind === 'ambiguous') {
+        const guideId = guideHit.candidateIds.find((id) => !pendingFeatureDistribution.sourceIds.includes(id))
+        if (guideId) setFeatureDistributionGuide(guideId)
+      }
+      return
+    }
+
+    // Picking a guide for text-on-path, or the centre for text-on-arc. The run
+    // being laid out is itself a feature now, so it has to be excluded from the
+    // guide hit — text cannot follow its own outline.
+    const pendingTextLayout = pendingTextLayoutRef.current
+    if (pendingTextLayout?.pickTarget === 'guide') {
+      const guideHit = resolveFeatureSelectionHit(world, getReferencePickIntent() ? referenceProjectFeatures(project, showOtherSide()) : editableProjectFeatures(project), vt, sheet)
+      if (guideHit.kind === 'direct' && guideHit.featureId !== pendingTextLayout.featureId) {
+        setTextLayoutGuide(guideHit.featureId)
+      } else if (guideHit.kind === 'ambiguous') {
+        const guideId = guideHit.candidateIds.find((id) => id !== pendingTextLayout.featureId)
+        if (guideId) setTextLayoutGuide(guideId)
+      }
+      return
+    }
+
+    if (pendingTextLayout?.pickTarget === 'center') {
+      setTextLayoutCenter(pickedPoint ?? world)
+      return
+    }
 
     // ── Delete-dimension mode: click a dimension to remove it (stays armed) ──
     if (!pendingAdd && dimensionDeleteArmedRef.current) {
@@ -517,7 +591,7 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
         return
       }
       const lockedPickedPoint = applyLock(pickedPoint, pendingConstraint.anchor.point)
-      const targetFeatureId = findHitFeatureId(lockedPickedPoint, resolvedProjectFeatures(project), vt)
+      const targetFeatureId = findHitFeatureId(lockedPickedPoint, editableProjectFeatures(project), vt, sheet)
       const targetId =
         targetFeatureId && targetFeatureId !== pendingConstraint.featureId
           ? targetFeatureId
@@ -632,13 +706,21 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
             return
           }
           if (pending && pending.phase === 'pick-reference' && pending.subject) {
-            const hit = segmentHitTest(world, project, vt, { openOnly: false })
+            const hit = segmentHitTest(world, project, vt, { openOnly: false, referenceFeatures: getReferencePickIntent() === 'segment' ? referenceProjectFeatures(project, showOtherSide()) : undefined })
             if (hit) {
               const ref = {
                 featureId: hit.featureId,
                 segmentIndex: hit.segmentIndex,
                 point: hit.point,
                 t: hit.t,
+              }
+              // A generated shape's stored profile is only its placement
+              // frame, so it cannot be a reference edge. Say why instead of
+              // treating the click as empty space (#1112 A2).
+              const refFeature = resolveFeatureInstance(project, ref.featureId)
+              if (isCannedFeature(refFeature)) {
+                useNoticeStore.getState().showNotice('sketch.canned.trimRefused')
+                return
               }
               if (pending.tool === 'trim') {
                 trimFeatureSegment(pending.subject, ref)
@@ -796,8 +878,12 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
           setPendingPreviewPointRef({ point: snapped, session: pendingAdd.session })
         }
       } else if (pendingAdd.shape === 'text') {
-        placePendingTextAt(snapped)
-        setPendingPreviewPointRef(null)
+        // A path layout is positioned by its baked guide, so a canvas click has
+        // nothing to say about it — that one commits from the panel instead.
+        if (pendingAdd.config.layout?.kind !== 'path') {
+          placePendingTextAt(snapped)
+          setPendingPreviewPointRef(null)
+        }
       } else if (pendingAdd.shape === 'composite') {
         const draftPoints = compositeDraftPoints(pendingAdd)
         const closeCandidate =
@@ -821,6 +907,10 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     }
 
     if (pendingMove) {
+      if (pendingMove.modelPlacementBounds && pendingMove.fromPoint) {
+        move.placeModelFromCanvas(resolvedSnap.point)
+        return
+      }
       if (!pickedPoint) {
         return
       }
@@ -832,12 +922,28 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
         setPendingMovePreviewPointRef({ point: snapped, session: pendingMove.session })
       } else if (!pendingMove.toPoint) {
         const lockedSnapped = applyLock(snapped, pendingMove.fromPoint)
-        move.beginMoveDistanceEntry(lockedSnapped)
+        // A canned rotary move only travels along the bar (issue #1112 rt6-d),
+        // so the target the distance panel measures from is already the
+        // committed one: one direction, one distance, one stored result.
+        move.beginMoveDistanceEntry(projectedMoveTarget(project, pendingMove, pendingMove.fromPoint, lockedSnapped))
       }
       return
     }
 
     if (pendingTransform) {
+      if (pendingTransform.modelAlignment) {
+        const reference = resolvedSnap.point
+        if (!pendingTransform.referenceStart) {
+          setPendingTransformReferenceStart(reference)
+          setPendingTransformPreviewPointRef({ point: reference, session: pendingTransform.session })
+        } else if (!pendingTransform.referenceEnd) {
+          const target = stockAxisTarget(pendingTransform.referenceStart, reference, 'x', false)
+          if (!target) return
+          setPendingTransformReferenceEnd(reference)
+          setPendingTransformPreviewPointRef({ point: target, session: pendingTransform.session })
+        }
+        return
+      }
       if (!pickedPoint) {
         return
       }
@@ -868,9 +974,7 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
     }
 
     if (pendingOffset) {
-      const sourceFeatures = pendingOffset.entityIds
-        .map((id) => project.features.find((f) => f.id === id) ?? null)
-        .filter((f): f is SketchFeature => f !== null)
+      const sourceFeatures = resolveFeatureInstances(project, pendingOffset.entityIds)
         .filter((f) => f.sketch.profile.closed)
       if (!pickedPoint) {
         return
@@ -893,7 +997,7 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
           point.cx >= rect.cx - rect.halfW && point.cx <= rect.cx + rect.halfW &&
           point.cy >= rect.cy - rect.halfH && point.cy <= rect.cy + rect.halfH
         ) {
-          const feature = project.features.find((f) => f.id === rect.featureId)
+          const feature = resolveFeatureInstance(project, rect.featureId)
           const foundConstraint = feature?.sketch.constraints.find((c) => c.id === rect.constraintId)
           if (foundConstraint && typeof foundConstraint.value === 'number') {
             constraint.setConstraintEdit({
@@ -907,22 +1011,59 @@ export function useClickPlacement(ctx: ClickPlacementCtx): UseClickPlacementRetu
       }
     }
 
-    const hitClampId = findHitClampId(world, project.clamps)
+    // Clamp bands and tabs are reference, not selection targets, on the sheet
+    // (issue #395): a click there falls through to features and empty space.
+    const hitClampId = sheet ? null : findHitClampId(world, project.clamps)
     if (hitClampId) {
-      selectClamp(hitClampId)
+      const additive = event.metaKey || event.ctrlKey || event.shiftKey || multiSelectMode
+      selectClamp(hitClampId, additive)
       return
     }
 
-    const hitTabId = findHitTabId(world, project.tabs)
+    const hitTabId = sheet ? null : findHitTabId(world, project.tabs)
     if (hitTabId) {
-      selectTab(hitTabId)
+      const additive = event.metaKey || event.ctrlKey || event.shiftKey || multiSelectMode
+      selectTab(hitTabId, additive)
       return
     }
 
-    const hitId = findHitFeatureId(world, resolvedProjectFeatures(project), vt)
+    // On Around a model is drawn and hit as a band, never as its flat
+    // footprint: leaving the footprint in this hit test lets it steal a click
+    // from a band that covers the same point (issue #1112 I2).
+    const resolvedFeatures = editableProjectFeatures(project).filter((feature) => !sheet || feature.kind !== 'stl')
+    const featureHit = resolveFeatureSelectionHit(world, resolvedFeatures, vt, sheet)
+    // A model's band is on the sheet itself, so it is checked only when no
+    // outline at the point claims the click first (issue #1112 I).
+    const bandModelId = sheet ? aroundModelBandAt(sheet, world) : null
     const additive = event.metaKey || event.ctrlKey || event.shiftKey || multiSelectMode || !!pendingShapeAction
-    if (hitId) {
-      selectFeature(hitId, additive)
+
+    if (featureHit.kind === 'direct') {
+      // A canned shape cannot enter a join/cut workflow: the store refuses the
+      // selection, so say why instead of leaving the click inert (#1112 A2).
+      if (pendingShapeAction) {
+        const hitFeature = resolvedFeatures.find((feature) => feature.id === featureHit.featureId)
+        if (hitFeature && isCannedFeature(hitFeature)) {
+          useNoticeStore.getState().showNotice('sketch.canned.actionRefused')
+          return
+        }
+      }
+      selectFeature(featureHit.featureId, additive)
+    } else if (featureHit.kind === 'ambiguous') {
+      const featuresById = new Map(resolvedFeatures.map((feature) => [feature.id, feature]))
+      const hitCandidates: OverlapFeatureCandidate[] = []
+      for (const id of featureHit.candidateIds) {
+        const feature = featuresById.get(id)
+        if (feature) {
+          hitCandidates.push({ id: feature.id, name: feature.name, kind: feature.kind })
+        }
+      }
+      openOverlapFeaturePicker(hitCandidates, additive)
+    } else if (bandModelId !== null) {
+      // A model inside the bar is drawn as a band on the sheet, so the band is
+      // its click target (issue #1112 I): anywhere along the model's extent
+      // selects the model the band names. A feature outline at the same point
+      // still wins above, because it is the more precise thing drawn there.
+      selectFeature(bandModelId, additive)
     } else if (project.backdrop?.visible && hitBackdrop(world, project.backdrop)) {
       selectBackdrop()
     } else if (!additive) {

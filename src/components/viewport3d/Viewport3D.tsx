@@ -14,18 +14,53 @@
  * limitations under the License.
  */
 
+import type { ModelPlacement3DRequest } from '../../app/useModelPlacementCommands'
+import { ModelRotateTool } from './ModelRotateTool'
+import { ModelLiftTool } from './ModelLiftTool'
+import { useModelLayFlat } from './useModelLayFlat'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { Icon } from '../Icon'
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js'
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js'
 import { ToolpathVisibilityPanel } from '../ToolpathVisibilityPanel'
-import type { ToolpathVisibility } from '../toolpathVisibility'
-import type { ToolpathResult } from '../../engine/toolpaths/types'
+import { toolpathHasEngagementTelemetry, feedColourLegendSteps as getFeedColourLegendSteps, type ToolpathVisibility } from '../toolpathVisibility'
+import { moveMatchesToolpathLevel } from '../toolpathLevels'
+import type { ToolpathMove, ToolpathMoveKind, ToolpathResult } from '../../engine/toolpaths/types'
 import { useProjectStore } from '../../store/projectStore'
 import { modelFeatures } from '../../store/helpers/featureRoles'
-import { applyClampHighlight, applyTabHighlight, buildOriginTriad, buildScene } from '../../engine/csg'
+import { resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
+import { applyClampHighlight, applyFeatureHighlights, applyTabHighlight, buildOriginTriad, buildScene } from '../../engine/csg'
 import { getStockBounds, rectProfile } from '../../types/project'
+import { getFeaturesWorldBounds } from '../canvas/scenePrimitives'
 import { getFeatureGeometryProfiles } from '../../text'
-import { buildToolpathLinePositionChunks, toolpathPointToWorldTuple } from './toolpathOverlay'
+import {
+  buildToolpathLinePositionChunks,
+  buildToolpathOverlayLayers,
+  displayToolpathLayerBuckets,
+  moveMatchesZFilter,
+  stockSpaceToolpath,
+  toolpathOverlayOpacity,
+  toolpathPointToWorldTuple,
+  type DisplayToolpath,
+  type ToolpathLayerBuckets,
+  type ToolpathLayerZFilter,
+  type ToolpathOverlayLayerKey,
+} from './toolpathOverlay'
+import { useTheme } from '../../theme/themeContext'
+import { feedColourStep, pocketSlotFeedPercent, threeFeedColour, type ThreeThemePalette } from '../../theme/palette'
+import { ARROW_KINDS, buildArrowBatch, type ArrowPlacement } from './arrowBatch'
+import { createOrbitControls, type OrbitControls } from './orbitControls'
+import type { FlatFace, SetupFace } from '../../types/project'
+import { activeFace } from '../../store/helpers/activeFace'
+import { mutedToolpathOperationIds } from '../toolpathSetupMuting'
+import type { ViewPreset } from './viewPresets'
+import { ViewPresetMenu } from './ViewPresetMenu'
+import { attachWebglContextGuard } from './webglContextGuard'
+import { createViewportRenderer, type WebglStatus } from './webglRenderer'
+import { WebglStatusOverlay } from './WebglStatusOverlay'
+import { plasmaKerfGeometry, plasmaKerfWidth } from '../plasmaKerfPreview'
+import { buildPlasmaKerfObjects, disposePlasmaKerfMaterial } from './plasmaKerfObjects'
 
 function configureGridMaterial(material: THREE.Material | THREE.Material[]) {
   const materials = Array.isArray(material) ? material : [material]
@@ -38,53 +73,21 @@ function configureGridMaterial(material: THREE.Material | THREE.Material[]) {
   }
 }
 
-const DEFAULT_CAMERA_SPHERICAL = {
-  theta: Math.PI / 4,
-  phi: Math.PI / 3,
-  radius: 250,
+/** Bounds of the visible objects, or null when there is nothing to frame. */
+function visibleBounds(objects: readonly THREE.Object3D[]): THREE.Box3 | null {
+  const bounds = new THREE.Box3()
+  for (const object of objects) {
+    if (object.visible) bounds.expandByObject(object)
+  }
+  return bounds.isEmpty() ? null : bounds
 }
 
-const MIN_CAMERA_RADIUS = 0.1
-const MAX_CAMERA_RADIUS = 10000
-
-type ViewPreset = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'right' | 'left'
-
-const VIEW_PRESETS: Record<ViewPreset, { theta: number; phi: number; up: THREE.Vector3Tuple }> = {
-  iso: {
-    theta: DEFAULT_CAMERA_SPHERICAL.theta,
-    phi: DEFAULT_CAMERA_SPHERICAL.phi,
-    up: [0, 1, 0],
-  },
-  top: {
-    theta: 0,
-    phi: 0.05,
-    up: [0, 0, -1],
-  },
-  bottom: {
-    theta: 0,
-    phi: Math.PI - 0.05,
-    up: [0, 0, 1],
-  },
-  front: {
-    theta: 0,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  back: {
-    theta: Math.PI,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  right: {
-    theta: Math.PI / 2,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
-  left: {
-    theta: (3 * Math.PI) / 2,
-    phi: Math.PI / 2,
-    up: [0, 1, 0],
-  },
+/**
+ * The far clip plane follows the scene's extent (#967), so report it after
+ * anything is added to the scene — grid, toolpaths and origin included.
+ */
+function reportSceneBounds(controls: OrbitControls | null, scene: THREE.Scene) {
+  controls?.setSceneBounds(new THREE.Box3().setFromObject(scene))
 }
 
 export interface Viewport3DHandle {
@@ -92,7 +95,14 @@ export interface Viewport3DHandle {
 }
 
 interface Viewport3DProps {
+  layFlatRequest?: ModelPlacement3DRequest | null
+  onModelPoseClose?: (overhang?: boolean) => void
+  modelPlacementBack?: boolean
+  onLayFlatClose?: () => void
   toolpaths?: ToolpathResult[]
+  /** False while another centre tab is showing. Gates the render loop only —
+   *  the scene stays built so a tab switch shows the current state at once. */
+  isActive?: boolean
   selectedOperationId?: string | null
   collidingClampIds?: string[]
   originVisible?: boolean
@@ -100,17 +110,21 @@ interface Viewport3DProps {
   onZoomWindowComplete?: () => void
   toolpathVisibility: ToolpathVisibility
   onToolpathVisibilityChange: (visibility: ToolpathVisibility) => void
+  toolpathPanelExpanded: boolean
+  onToolpathPanelExpandedChange: (expanded: boolean) => void
+  toolpathLevel?: number | null
+  toolpathLevelValues?: readonly number[]
+  onToolpathLevelChange?: (level: number | null) => void
 }
 
 function disposeObject3D(object: THREE.Object3D) {
   object.traverse((entry) => {
-    if (entry instanceof THREE.Mesh || entry instanceof THREE.Line) {
+    // `LineSegments2` extends `Mesh`, so the band's geometry and material take
+    // this branch too. `Points` is the pierce markers, whose material owns the
+    // one texture in the kerf preview.
+    if (entry instanceof THREE.Mesh || entry instanceof THREE.Line || entry instanceof THREE.Points) {
       entry.geometry.dispose()
-      if (Array.isArray(entry.material)) {
-        entry.material.forEach((material) => material.dispose())
-      } else {
-        entry.material.dispose()
-      }
+      disposePlasmaKerfMaterial(entry.material)
     }
   })
 }
@@ -119,17 +133,45 @@ function toolpathPointToWorld(point: ToolpathResult['moves'][number]['from']): T
   return new THREE.Vector3(...toolpathPointToWorldTuple(point))
 }
 
+/**
+ * The generated move a drawn piece came from (the piece itself when the path
+ * is not wrapped). Level filtering and the rapid split read this, because a
+ * wrapped piece's Z is the physical height on the bar, not the machining level
+ * (issue #395).
+ */
+function generatedMoveAt(toolpath: DisplayToolpath, index: number): ToolpathMove {
+  return toolpath.sources?.[index] ?? toolpath.moves[index]
+}
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-function buildToolpathEndpointMarkers(toolpath: ToolpathResult, emphasized: boolean): THREE.Object3D[] {
-  if (toolpath.moves.length === 0) {
+/**
+ * True for the workspace faces the camera has a named preset for. Around
+ * (issue #395) is not one: the 3D view keeps showing the physical bar, so
+ * switching to it moves nothing.
+ */
+function isFlatFace(face: SetupFace): face is FlatFace {
+  return face === 'top' || face === 'bottom'
+}
+
+function buildToolpathEndpointMarkers(toolpath: DisplayToolpath, emphasized: boolean, palette: ThreeThemePalette, selectedLevel: number | null): THREE.Object3D[] {
+  // Chosen by the generated move's level, drawn at the stock-space piece that
+  // move produced (issue #395).
+  let first: ToolpathMove | undefined
+  let last: ToolpathMove | undefined
+  for (let index = 0; index < toolpath.moves.length; index += 1) {
+    if (!moveMatchesToolpathLevel(generatedMoveAt(toolpath, index), selectedLevel)) continue
+    if (!first) first = toolpath.moves[index]
+    last = toolpath.moves[index]
+  }
+  if (!first || !last) {
     return []
   }
 
-  const firstPoint = toolpathPointToWorld(toolpath.moves[0].from)
-  const lastPoint = toolpathPointToWorld(toolpath.moves[toolpath.moves.length - 1].to)
+  const firstPoint = toolpathPointToWorld(first.from)
+  const lastPoint = toolpathPointToWorld(last.to)
   const bounds = toolpath.bounds
   const span = bounds
     ? Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY, bounds.maxZ - bounds.minZ)
@@ -143,7 +185,7 @@ function buildToolpathEndpointMarkers(toolpath: ToolpathResult, emphasized: bool
     new THREE.Vector3(0, -1, 0),
     firstPoint.clone().add(new THREE.Vector3(0, markerLength, 0)),
     markerLength,
-    0xd583df,
+    palette.toolpathPlunge,
     headLength,
     headWidth,
   )
@@ -151,7 +193,7 @@ function buildToolpathEndpointMarkers(toolpath: ToolpathResult, emphasized: bool
     new THREE.Vector3(0, 1, 0),
     lastPoint,
     markerLength,
-    0x78b8de,
+    palette.toolpathRapid,
     headLength,
     headWidth,
   )
@@ -175,9 +217,11 @@ function buildToolpathEndpointMarkers(toolpath: ToolpathResult, emphasized: bool
 }
 
 function buildToolpathDirectionMarkers(
-  toolpath: ToolpathResult,
+  toolpath: DisplayToolpath,
   emphasized: boolean,
   visibility: ToolpathVisibility,
+  palette: ThreeThemePalette,
+  selectedLevel: number | null,
 ): THREE.Object3D[] {
   if (!emphasized || toolpath.moves.length === 0) {
     return []
@@ -195,9 +239,11 @@ function buildToolpathDirectionMarkers(
     cut: 0,
     rapid: 0,
   }
+  const placements: Record<'cut' | 'rapid', ArrowPlacement[]> = { cut: [], rapid: [] }
 
-  function getHorizontalDirection(move: ToolpathResult['moves'][number] | undefined): THREE.Vector3 | null {
-    if (!move || (move.kind !== 'cut' && move.kind !== 'rapid')) {
+  function getHorizontalDirection(moveIndex: number): THREE.Vector3 | null {
+    const move = toolpath.moves[moveIndex]
+    if (!move || (move.kind !== 'cut' && move.kind !== 'rapid') || !moveMatchesToolpathLevel(generatedMoveAt(toolpath, moveIndex), selectedLevel)) {
       return null
     }
 
@@ -216,11 +262,18 @@ function buildToolpathDirectionMarkers(
     if (move.kind !== 'cut' && move.kind !== 'rapid') {
       continue
     }
+    // The generated move's own Z is the machining level and the rapid's real
+    // direction; the drawn piece's Z is the bar's surface (issue #395).
+    const generated = generatedMoveAt(toolpath, moveIndex)
+    if (!moveMatchesToolpathLevel(generated, selectedLevel)) continue
 
     // Respect visibility toggles
     if (move.kind === 'cut' && !visibility.cuts) continue
     if (move.kind === 'rapid') {
-      const isRetraction = move.to.z > move.from.z + 1e-9
+      // Same split as the line layers, via the same predicate on the same
+      // generated move — the arrow code having its own copy is how the two
+      // fell out of step (issue #482).
+      const isRetraction = moveMatchesZFilter(generated, 'retract')
       if (isRetraction && !visibility.retractions) continue
       if (!isRetraction && !visibility.rapids) continue
     }
@@ -241,8 +294,8 @@ function buildToolpathDirectionMarkers(
     const direction = delta.clone().normalize()
     distanceSinceLastArrowByKind[move.kind] += length
 
-    const previousDirection = getHorizontalDirection(toolpath.moves[moveIndex - 1])
-    const nextDirection = getHorizontalDirection(toolpath.moves[moveIndex + 1])
+    const previousDirection = getHorizontalDirection(moveIndex - 1)
+    const nextDirection = getHorizontalDirection(moveIndex + 1)
     const directionTurn =
       previousDirection && nextDirection
         ? Math.min(
@@ -267,30 +320,16 @@ function buildToolpathDirectionMarkers(
     const headWidth = markerLength * 0.18
     const center = from.clone().add(to).multiplyScalar(0.5)
     const origin = center.clone().sub(direction.clone().multiplyScalar(markerLength * 0.5))
-    const color = move.kind === 'rapid' ? 0x78b8de : 0xff735c
-    const arrow = new THREE.ArrowHelper(
-      direction,
-      origin,
-      markerLength,
-      color,
-      headLength,
-      headWidth,
-    )
-
-    arrow.traverse((entry) => {
-      if (entry instanceof THREE.Line || entry instanceof THREE.Mesh) {
-        const material = Array.isArray(entry.material) ? entry.material : [entry.material]
-        material.forEach((item) => {
-          item.transparent = true
-          item.opacity = 0.95
-          item.depthWrite = false
-          item.depthTest = false
-        })
-      }
-    })
-
-    objects.push(arrow)
+    placements[move.kind].push({ origin, direction, markerLength, headLength, headWidth })
     distanceSinceLastArrowByKind[move.kind] = 0
+  }
+
+  // One batch per kind rather than one `ArrowHelper` per arrow (issue #664).
+  for (const kind of ARROW_KINDS) {
+    const batch = placements[kind]
+    if (batch.length === 0) continue
+    const color = kind === 'rapid' ? palette.toolpathRapid : palette.toolpathCut
+    objects.push(...buildArrowBatch(batch, color))
   }
 
   return objects
@@ -301,365 +340,143 @@ function buildToolpathDirectionMarkers(
 // Only rendered when operation.debugToolpath is enabled.
 // ---------------------------------------------------------------------------
 
+/** What one generated toolpath puts on screen (issue #395 review). */
+export interface ToolpathOverlayStats {
+  /** Line segments drawn for the toolpath's own layers. */
+  segments: number
+  /** Lowest and highest Z of the drawn points, or null when nothing is drawn. */
+  minZ: number | null
+  maxZ: number | null
+}
+
 function buildToolpathOverlay(
   toolpath: ToolpathResult,
+  /** The same path ready to draw: stock-space for a wrapped Around toolpath
+   *  (issue #395), the toolpath itself otherwise. */
+  display: DisplayToolpath,
+  /** The layer split from the generated moves, already level-filtered and
+   *  mapped to stock space (issue #395 review). */
+  buckets: ToolpathLayerBuckets,
   emphasized: boolean,
   visibility: ToolpathVisibility,
-): THREE.Object3D[] {
+  palette: ThreeThemePalette,
+  resolution: THREE.Vector2,
+  slotScale: number,
+  selectedLevel: number | null,
+  // Cut in a setup the workspace is not on (issue #947): faint and thin, so
+  // the active setup's passes read through the other setup's.
+  muted = false,
+): { objects: THREE.Object3D[]; stats: ToolpathOverlayStats } {
+  const schemaLayers = buildToolpathOverlayLayers(visibility)
   const layers: Array<{
-    kinds: ToolpathResult['moves'][number]['kind'][]
+    key: ToolpathOverlayLayerKey
+    kinds: ToolpathMoveKind[]
     color: number
     opacity: number
+    linewidth: number
     visible: boolean
-    horizontalOnly?: boolean
-    retractOnly?: boolean
-  }> = [
-    { kinds: ['cut', 'lead_in', 'lead_out'], color: 0xff735c, opacity: 0.98, visible: visibility.cuts },
-    { kinds: ['rapid'], color: 0x78b8de, opacity: 0.75, visible: visibility.rapids, horizontalOnly: true },
-    { kinds: ['plunge'], color: 0xd583df, opacity: 0.9, visible: visibility.plunges },
-    { kinds: ['rapid'], color: 0x78b8de, opacity: 0.75, visible: visibility.retractions, retractOnly: true },
-  ]
+    zFilter?: ToolpathLayerZFilter
+  }> = schemaLayers.map((layer) => {
+    const color =
+      layer.key === 'cuts' || layer.key === 'leadIns' ? palette.toolpathCut
+      : layer.key === 'rapids' || layer.key === 'retractions' ? palette.toolpathRapid
+      : palette.toolpathPlunge
+    const opacity =
+      layer.key === 'cuts' || layer.key === 'leadIns' ? 0.98
+      : layer.key === 'rapids' || layer.key === 'retractions' ? 0.75
+      : 0.9
+    const baseLinewidth =
+      layer.key === 'cuts' || layer.key === 'leadIns' ? 2.5
+      : layer.key === 'rapids' || layer.key === 'retractions' ? 1.8
+      : 2.0
+    const linewidth = emphasized ? baseLinewidth + 0.5 : muted ? 1 : Math.max(1.2, baseLinewidth - 0.5)
+    return { key: layer.key, kinds: layer.kinds, color, opacity, linewidth, visible: layer.visible, zFilter: layer.zFilter }
+  })
+  // Feed colours are on when the toggle says so, or by default for the
+  // selected engagement-mode operation (issue #498 S4). A move whose
+  // feedScale is absent or 1 maps to step 0, which is toolpathCut exactly.
+  // The ladder is derived from the toolpath's own slot feed (S5), so the
+  // thresholds match what the engine emitted for this toolpath.
+  const feedColoursOn = visibility.feedColours ?? (emphasized && toolpathHasEngagementTelemetry(toolpath))
 
+  // The caller already bucketed the generated moves, filtered each layer by
+  // the generated level and mapped the survivors to stock space (issue #395
+  // review), so the lines are built from exactly those moves.
   const objects: THREE.Object3D[] = []
+  const stats: ToolpathOverlayStats = { segments: 0, minZ: null, maxZ: null }
   for (const layer of layers) {
     if (!layer.visible) continue
 
-    let moves = toolpath.moves.filter((move) => layer.kinds.includes(move.kind))
-
-    if (layer.horizontalOnly) {
-      moves = moves.filter((move) => Math.abs(move.from.z - move.to.z) < 1e-9)
-    }
-    if (layer.retractOnly) {
-      moves = moves.filter((move) => move.to.z > move.from.z + 1e-9)
-    }
+    const moves = buckets[layer.key]
 
     if (moves.length === 0) {
       continue
     }
 
-    const material = new THREE.LineBasicMaterial({
-      color: layer.color,
-      transparent: true,
-      opacity: emphasized ? layer.opacity : Math.max(layer.opacity * 0.55, 0.45),
-      depthWrite: false,
-      depthTest: false,
-    })
-
-    for (const chunk of buildToolpathLinePositionChunks(moves)) {
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3))
-      geometry.computeBoundingSphere()
-
-      objects.push(new THREE.LineSegments(geometry, material))
+    for (const move of moves) {
+      for (const point of [move.from, move.to]) {
+        stats.minZ = stats.minZ === null ? point.z : Math.min(stats.minZ, point.z)
+        stats.maxZ = stats.maxZ === null ? point.z : Math.max(stats.maxZ, point.z)
+      }
     }
+
+    const pushLines = (layerMoves: readonly ToolpathMove[], color: number): void => {
+      const material = new LineMaterial({
+        color,
+        linewidth: layer.linewidth,
+        worldUnits: false,
+        resolution,
+        transparent: true,
+        opacity: toolpathOverlayOpacity(layer.opacity, emphasized, muted),
+        depthWrite: false,
+        depthTest: false,
+      })
+
+      for (const chunk of buildToolpathLinePositionChunks(layerMoves)) {
+        stats.segments += chunk.segmentCount
+        const geometry = new LineSegmentsGeometry()
+        geometry.setPositions(chunk.positions)
+        objects.push(new LineSegments2(geometry, material))
+      }
+    }
+
+    if (layer.key === 'cuts' && feedColoursOn) {
+      // One material per emitted feed bucket. Cuts only — lead-ins, rapids,
+      // plunges and retractions keep their existing tokens.
+      const byStep = new Map<number, ToolpathMove[]>()
+      for (const move of moves) {
+        const step = feedColourStep(move.feedScale, slotScale)
+        const stepMoves = byStep.get(step)
+        if (stepMoves) {
+          stepMoves.push(move)
+        } else {
+          byStep.set(step, [move])
+        }
+      }
+      for (const [step, stepMoves] of byStep) {
+        pushLines(stepMoves, threeFeedColour(step, palette))
+      }
+      continue
+    }
+
+    pushLines(moves, layer.color)
   }
 
   if (emphasized && visibility.directions) {
-    objects.push(...buildToolpathDirectionMarkers(toolpath, emphasized, visibility))
-    objects.push(...buildToolpathEndpointMarkers(toolpath, emphasized))
+    objects.push(...buildToolpathDirectionMarkers(display, emphasized, visibility, palette, selectedLevel))
+    objects.push(...buildToolpathEndpointMarkers(display, emphasized, palette, selectedLevel))
   }
 
-  return objects
-}
-
-function createOrbitControls(
-  camera: THREE.PerspectiveCamera,
-  domElement: HTMLElement,
-  onChange: () => void,
-  onPresetChange: (preset: ViewPreset | null) => void,
-  isInteractionBlocked: () => boolean,
-) {
-  let dragMode: 'rotate' | 'pan' | null = null
-  let lastX = 0
-  let lastY = 0
-  let spherical = { ...DEFAULT_CAMERA_SPHERICAL }
-  let cameraUp: THREE.Vector3Tuple = [...VIEW_PRESETS.iso.up]
-  const target = new THREE.Vector3(50, 0, 40)
-  const pointerNdc = new THREE.Vector2()
-  const raycaster = new THREE.Raycaster()
-  const designPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0)
-  const beforeZoomPoint = new THREE.Vector3()
-  const afterZoomPoint = new THREE.Vector3()
-  const panRight = new THREE.Vector3()
-  const panUp = new THREE.Vector3()
-  const cameraDirection = new THREE.Vector3()
-  const touchPointers = new Map<number, { x: number; y: number }>()
-  let gestureState: { centerX: number; centerY: number; distance: number } | null = null
-
-  function applyDefaultOrientation(preserveRadius = true) {
-    applyPreset('iso', preserveRadius, false)
-  }
-
-  function applyPreset(preset: ViewPreset, preserveRadius = true, render = true) {
-    const presetState = VIEW_PRESETS[preset]
-    spherical = {
-      theta: presetState.theta,
-      phi: presetState.phi,
-      radius: preserveRadius ? spherical.radius : DEFAULT_CAMERA_SPHERICAL.radius,
-    }
-    cameraUp = [...presetState.up]
-    onPresetChange(preset)
-    if (render) {
-      updateCamera()
-    }
-  }
-
-  function updateCamera() {
-    camera.up.set(cameraUp[0], cameraUp[1], cameraUp[2])
-    camera.position.set(
-      target.x + spherical.radius * Math.sin(spherical.phi) * Math.sin(spherical.theta),
-      target.y + spherical.radius * Math.cos(spherical.phi),
-      target.z + spherical.radius * Math.sin(spherical.phi) * Math.cos(spherical.theta)
-    )
-    camera.lookAt(target)
-    camera.updateMatrixWorld()
-    onChange()
-  }
-
-  function getPointerDesignPlanePoint(clientX: number, clientY: number, out: THREE.Vector3) {
-    const bounds = domElement.getBoundingClientRect()
-    if (bounds.width <= 0 || bounds.height <= 0) {
-      return false
-    }
-
-    pointerNdc.x = ((clientX - bounds.left) / bounds.width) * 2 - 1
-    pointerNdc.y = -(((clientY - bounds.top) / bounds.height) * 2 - 1)
-    raycaster.setFromCamera(pointerNdc, camera)
-    return raycaster.ray.intersectPlane(designPlane, out) !== null
-  }
-
-  function panByPixels(deltaX: number, deltaY: number) {
-    const bounds = domElement.getBoundingClientRect()
-    if (bounds.height <= 0) {
-      return
-    }
-
-    const worldUnitsPerPixel =
-      (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * spherical.radius) / bounds.height
-
-    camera.getWorldDirection(cameraDirection)
-    panRight.crossVectors(cameraDirection, camera.up).normalize()
-    panUp.crossVectors(panRight, cameraDirection).normalize()
-
-    target.addScaledVector(panRight, -deltaX * worldUnitsPerPixel)
-    target.addScaledVector(panUp, deltaY * worldUnitsPerPixel)
-  }
-
-  function onContextMenu(e: MouseEvent) {
-    e.preventDefault()
-  }
-
-  function onPointerDown(e: PointerEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    if (e.pointerType === 'touch') {
-      touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-      if (touchPointers.size >= 2) {
-        dragMode = null
-        const points = [...touchPointers.values()]
-        gestureState = {
-          centerX: (points[0].x + points[1].x) / 2,
-          centerY: (points[0].y + points[1].y) / 2,
-          distance: Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y),
-        }
-        onPresetChange(null)
-        return
-      }
-    }
-
-    const nextDragMode =
-      e.button === 0 && !e.shiftKey ? 'rotate'
-      : e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey) ? 'pan'
-      : null
-
-    if (!nextDragMode) {
-      return
-    }
-
-    e.preventDefault()
-    dragMode = nextDragMode
-    lastX = e.clientX
-    lastY = e.clientY
-    domElement.setPointerCapture?.(e.pointerId)
-  }
-
-  function onPointerUp(e: PointerEvent) {
-    if (e.pointerType === 'touch') {
-      touchPointers.delete(e.pointerId)
-      if (touchPointers.size < 2) {
-        gestureState = null
-      }
-    }
-    dragMode = null
-    if (domElement.hasPointerCapture?.(e.pointerId)) {
-      domElement.releasePointerCapture(e.pointerId)
-    }
-  }
-
-  function onPointerMove(e: PointerEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    if (e.pointerType === 'touch' && touchPointers.has(e.pointerId)) {
-      touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-      if (touchPointers.size >= 2 && gestureState) {
-        const points = [...touchPointers.values()]
-        const newCenterX = (points[0].x + points[1].x) / 2
-        const newCenterY = (points[0].y + points[1].y) / 2
-        const newDistance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y)
-        if (gestureState.distance > 0 && newDistance > 0) {
-          spherical.radius = Math.max(MIN_CAMERA_RADIUS, Math.min(MAX_CAMERA_RADIUS, spherical.radius * (gestureState.distance / newDistance)))
-        }
-        panByPixels(newCenterX - gestureState.centerX, newCenterY - gestureState.centerY)
-        gestureState = { centerX: newCenterX, centerY: newCenterY, distance: newDistance }
-        updateCamera()
-        return
-      }
-    }
-
-    if (!dragMode) return
-    e.preventDefault()
-    const dx = e.clientX - lastX
-    const dy = e.clientY - lastY
-    lastX = e.clientX
-    lastY = e.clientY
-
-    if (dragMode === 'rotate') {
-      onPresetChange(null)
-      spherical.theta -= dx * 0.01
-      spherical.phi = Math.max(0.05, Math.min(Math.PI - 0.05, spherical.phi + dy * 0.01))
-    } else {
-      onPresetChange(null)
-      panByPixels(dx, dy)
-    }
-
-    updateCamera()
-  }
-
-  function onWheel(e: WheelEvent) {
-    if (isInteractionBlocked()) {
-      return
-    }
-
-    e.preventDefault()
-    e.stopPropagation()
-    onPresetChange(null)
-
-    const hadAnchor = getPointerDesignPlanePoint(e.clientX, e.clientY, beforeZoomPoint)
-    const nextRadius = Math.max(MIN_CAMERA_RADIUS, Math.min(MAX_CAMERA_RADIUS, spherical.radius * Math.exp(e.deltaY * 0.0015)))
-    if (Math.abs(nextRadius - spherical.radius) < 0.001) {
-      return
-    }
-
-    spherical.radius = nextRadius
-    updateCamera()
-
-    if (hadAnchor && getPointerDesignPlanePoint(e.clientX, e.clientY, afterZoomPoint)) {
-      target.add(beforeZoomPoint).sub(afterZoomPoint)
-    }
-
-    updateCamera()
-  }
-
-  domElement.addEventListener('pointerdown', onPointerDown)
-  domElement.addEventListener('pointerup', onPointerUp)
-  domElement.addEventListener('pointercancel', onPointerUp)
-  domElement.addEventListener('pointermove', onPointerMove)
-  domElement.addEventListener('wheel', onWheel, { passive: false })
-  domElement.addEventListener('contextmenu', onContextMenu)
-
-  updateCamera()
-
-  return {
-    dispose: () => {
-      domElement.removeEventListener('pointerdown', onPointerDown)
-      domElement.removeEventListener('pointerup', onPointerUp)
-      domElement.removeEventListener('pointercancel', onPointerUp)
-      domElement.removeEventListener('pointermove', onPointerMove)
-      domElement.removeEventListener('wheel', onWheel)
-      domElement.removeEventListener('contextmenu', onContextMenu)
-    },
-    reset: () => {
-      applyDefaultOrientation(false)
-    },
-    setPreset: (preset: ViewPreset) => {
-      applyPreset(preset, true)
-    },
-    setTarget: (x: number, y: number, z: number) => {
-      target.set(x, y, z)
-      updateCamera()
-    },
-    fitToBounds: (bounds: THREE.Box3, alignToDefault = false) => {
-      const size = bounds.getSize(new THREE.Vector3())
-      const center = bounds.getCenter(new THREE.Vector3())
-      const radius = Math.max(size.length() / 2, 1)
-      const aspect = Math.max(camera.aspect, 1e-3)
-      const verticalDistance = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov) / 2)
-      const horizontalFov = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * aspect)
-      const horizontalDistance = radius / Math.sin(horizontalFov / 2)
-
-      if (alignToDefault) {
-        applyDefaultOrientation(true)
-      }
-
-      spherical.radius = Math.max(
-        MIN_CAMERA_RADIUS,
-        Math.min(MAX_CAMERA_RADIUS, Math.max(verticalDistance, horizontalDistance) * 1.15),
-      )
-      target.copy(center)
-      updateCamera()
-    },
-    fitToScreenRect: (startX: number, startY: number, endX: number, endY: number) => {
-      const minX = Math.min(startX, endX)
-      const maxX = Math.max(startX, endX)
-      const minY = Math.min(startY, endY)
-      const maxY = Math.max(startY, endY)
-      const rectWidth = maxX - minX
-      const rectHeight = maxY - minY
-      if (rectWidth < 6 || rectHeight < 6) {
-        return
-      }
-
-      const bounds = domElement.getBoundingClientRect()
-      if (bounds.width <= 0 || bounds.height <= 0) {
-        return
-      }
-
-      const viewCenterX = bounds.width / 2
-      const viewCenterY = bounds.height / 2
-      const rectCenterX = minX + rectWidth / 2
-      const rectCenterY = minY + rectHeight / 2
-      const deltaX = rectCenterX - viewCenterX
-      const deltaY = rectCenterY - viewCenterY
-      const scaleFactor = Math.min(bounds.width / rectWidth, bounds.height / rectHeight)
-      if (!Number.isFinite(scaleFactor) || scaleFactor <= 0) {
-        return
-      }
-
-      const worldUnitsPerPixel =
-        (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * spherical.radius) / bounds.height
-
-      camera.getWorldDirection(cameraDirection)
-      panRight.crossVectors(cameraDirection, camera.up).normalize()
-      panUp.crossVectors(panRight, cameraDirection).normalize()
-
-      onPresetChange(null)
-      target.addScaledVector(panRight, deltaX * worldUnitsPerPixel)
-      target.addScaledVector(panUp, -deltaY * worldUnitsPerPixel)
-      spherical.radius = Math.max(
-        MIN_CAMERA_RADIUS,
-        Math.min(MAX_CAMERA_RADIUS, spherical.radius / scaleFactor),
-      )
-      updateCamera()
-    },
-  }
+  return { objects, stats }
 }
 
 export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function Viewport3D({
+  layFlatRequest = null,
+  modelPlacementBack,
+  onLayFlatClose,
+  onModelPoseClose,
   toolpaths = [],
+  isActive = true,
   selectedOperationId = null,
   collidingClampIds = [],
   originVisible = true,
@@ -667,35 +484,98 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   onZoomWindowComplete,
   toolpathVisibility,
   onToolpathVisibilityChange,
+  toolpathPanelExpanded,
+  onToolpathPanelExpandedChange,
+  toolpathLevel = null,
+  toolpathLevelValues = [],
+  onToolpathLevelChange,
 }, ref) {
+  const { palette } = useTheme()
+  const threePalette = palette.three
+  // Mirrored into a ref because the render loop is raw RAF, not React-driven.
+  const isActiveRef = useRef(isActive)
+  isActiveRef.current = isActive
+  const threePaletteRef = useRef(threePalette)
   const mountRef = useRef<HTMLDivElement>(null)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
   const gridRef = useRef<THREE.Group | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
-  const controlsRef = useRef<ReturnType<typeof createOrbitControls> | null>(null)
+  const controlsRef = useRef<OrbitControls | null>(null)
   const frameRef = useRef<number>(0)
   const objectsRef = useRef<THREE.Object3D[]>([])
   // The most recently built fixture meshes, keyed by id, so selection/collision
   // highlight can recolor them in place without a full scene rebuild (issue #261).
   const clampMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map())
   const tabMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map())
+  // The most recently built feature meshes, keyed by the id they were drawn
+  // under, so selection/hover highlight can recolor them in place as well
+  // (issue #1112 F5: a Turn or Polygon is drawn from its own mesh).
+  const featureMeshesRef = useRef<Map<string, THREE.Object3D>>(new Map())
   const toolpathObjectsRef = useRef<THREE.Object3D[]>([])
   const originObjectRef = useRef<THREE.Object3D | null>(null)
   const buildRequestRef = useRef(0)
-  const activePresetRef = useRef<ViewPreset | null>('iso')
+  // Set when a project is created or loaded; the scene build that lands next
+  // frames it. See the projectKey effect below.
+  const fitPendingRef = useRef(false)
+  const [activePreset, setActivePreset] = useState<ViewPreset | null>('iso')
+  // The presets follow the workspace face (issues #945, #947): a view parked
+  // on Top or Bottom turns over with the stock, the isometric view moves to
+  // the side of the stock the active setup cuts from, and any other view is
+  // left where the user put it.
+  const activePresetRef = useRef(activePreset)
+  activePresetRef.current = activePreset
+  const [webglStatus, setWebglStatus] = useState<WebglStatus>('ok')
+  // The overlay's own drawn totals, published on the panel for the 3D smoke
+  // (issue #395 review): a spec can then assert the wrap is really drawn
+  // rather than regenerating the path beside it.
+  const [toolpathStats, setToolpathStats] = useState<ToolpathOverlayStats>({ segments: 0, minZ: null, maxZ: null })
+  // The model mesh's own triangle count, published for the Around 3D smoke
+  // (issue #395): `null` when the scene built no model at all.
+  const [modelTriangles, setModelTriangles] = useState<number | null>(null)
   const zoomWindowActiveRef = useRef(zoomWindowActive)
   const [zoomWindowBox, setZoomWindowBox] = useState<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null)
   const zoomWindowBoxRef = useRef<{ startX: number; startY: number; currentX: number; currentY: number } | null>(null)
 
   const { project, selection, projectKey } = useProjectStore()
+  const placement = isActive && layFlatRequest?.source === project ? layFlatRequest : null
+  const layFlat = useModelLayFlat({
+    request: placement?.mode === 'layFlat' || placement?.mode === 'alignZ' ? placement : null,
+    onClose: onLayFlatClose, back: modelPlacementBack, containerRef: mountRef, sceneRef,
+    markerColor: threePalette.meshFeatureSelected, webglReady: webglStatus === 'ok',
+  })
+  const sceneProject = layFlat.previewProject ?? project
+  const workspaceFace = activeFace(project)
+  const workspaceFaceRef = useRef(workspaceFace)
+  workspaceFaceRef.current = workspaceFace
+  const mutedKey = [...mutedToolpathOperationIds(project)].join('\n')
+  const presetFaceRef = useRef(workspaceFace)
+  useEffect(() => {
+    if (presetFaceRef.current === workspaceFace) return
+    presetFaceRef.current = workspaceFace
+    // Around has no camera preset: the 3D view keeps showing the real bar
+    // (issue #395), so turning the workspace to it leaves the camera alone.
+    if (!isFlatFace(workspaceFace)) return
+    const preset = activePresetRef.current
+    if ((preset === 'top' || preset === 'bottom') && preset !== workspaceFace) {
+      controlsRef.current?.setPreset(workspaceFace)
+    } else if (preset === 'iso') {
+      controlsRef.current?.setPreset('iso')
+    }
+  }, [workspaceFace])
+  // The toolpath overlay effect reads the project through this ref so the
+  // per-toolpath slot-feed lookup stays fresh without rebuilding overlays on
+  // unrelated project edits (toolpaths already change when the slot feed does).
+  const projectRef = useRef(project)
   // Mirror the zoom-window state into refs for the orbit-controls callback and
   // pointer handlers (which read them outside render). Write after commit, not
   // during render, so we don't touch refs while rendering.
   useLayoutEffect(() => {
+    threePaletteRef.current = threePalette
+    projectRef.current = project
     zoomWindowActiveRef.current = zoomWindowActive
     zoomWindowBoxRef.current = zoomWindowBox
-  }, [zoomWindowActive, zoomWindowBox])
+  }, [threePalette, zoomWindowActive, zoomWindowBox, project])
 
   // Reset the zoom-window box during render when the tool deactivates (React-
   // recommended adjust-state-during-render; the ref mirror above nulls
@@ -711,34 +591,28 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   }, [project.grid.visible])
 
   const zoomToModel = useCallback(() => {
-    const controls = controlsRef.current
-    if (!controls || objectsRef.current.length === 0) return
-
-    const bounds = new THREE.Box3()
-    let hasRenderableObject = false
-
-    for (const object of objectsRef.current) {
-      if (!object.visible) continue
-      bounds.expandByObject(object)
-      hasRenderableObject = true
-    }
-
-    if (!hasRenderableObject || bounds.isEmpty()) return
-    controls.fitToBounds(bounds)
+    const bounds = visibleBounds(objectsRef.current)
+    if (bounds) controlsRef.current?.fitToBounds(bounds)
   }, [])
 
   useEffect(() => {
     const mount = mountRef.current
     if (!mount) return
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-    })
+    const created = createViewportRenderer('Viewport3D')
+    if (!created) {
+      // No WebGL2 context: skip the scene. Sibling effects and the view handle
+      // already guard on its refs, so the 2D workspace keeps working and the
+      // overlay explains the empty view instead of the app error screen (#786).
+      setWebglStatus('unavailable')
+      // Grid visibility re-runs this effect; each attempt reports afresh.
+      return () => setWebglStatus('ok')
+    }
+    // Re-bound so the hoisted `animate` declaration below sees a non-null type.
+    const renderer = created
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.setSize(mount.clientWidth, mount.clientHeight)
-    renderer.setClearColor(0x141820, 1)
+    renderer.setClearColor(threePaletteRef.current.background, 1)
     renderer.domElement.style.display = 'block'
     renderer.domElement.style.touchAction = 'none'
     mount.appendChild(renderer.domElement)
@@ -747,12 +621,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const scene = new THREE.Scene()
     sceneRef.current = scene
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.6)
+    const ambient = new THREE.AmbientLight(0xffffff, 0.6) // theme-exempt: scene lighting rig
     scene.add(ambient)
-    const dir = new THREE.DirectionalLight(0xffffff, 0.8)
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8) // theme-exempt: scene lighting rig
     dir.position.set(100, 200, 100)
     scene.add(dir)
-    const dir2 = new THREE.DirectionalLight(0x8899ff, 0.3)
+    const dir2 = new THREE.DirectionalLight(0x8899ff, 0.3) // theme-exempt: scene lighting rig
     dir2.position.set(-100, 50, -100)
     scene.add(dir2)
 
@@ -769,16 +643,35 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     )
     cameraRef.current = camera
 
-    const controls = createOrbitControls(camera, renderer.domElement, () => {
-      renderer.render(scene, camera)
-    }, (preset) => {
-      activePresetRef.current = preset
-      syncGridVisibility()
-    }, () => zoomWindowActiveRef.current)
+    const controls = createOrbitControls(camera, renderer.domElement, {
+      onChange: () => {
+        renderer.render(scene, camera)
+      },
+      onPresetChange: (preset) => {
+        setActivePreset(preset)
+        syncGridVisibility()
+      },
+      isInteractionBlocked: () => zoomWindowActiveRef.current,
+      initialTarget: [50, 0, 40],
+      presetFace: () => workspaceFaceRef.current,
+    })
     controlsRef.current = controls
+
+    // three rebuilds its GL state itself when the browser returns the context;
+    // this only drives the overlay while the context is gone.
+    const detachContextGuard = attachWebglContextGuard(renderer.domElement, {
+      onLost: () => setWebglStatus('context-lost'),
+      onRestored: () => setWebglStatus('ok'),
+    })
 
     function animate() {
       frameRef.current = requestAnimationFrame(animate)
+      // Skip the GPU draw while another centre tab is showing (issue #664).
+      // All three tab panels stay mounted — `AppShell` hides them with CSS —
+      // so without this the 3D scene was re-submitted at 60 Hz behind the 2D
+      // sketch for the life of the session. The scene itself stays built, so
+      // switching back shows the current state on the very next frame.
+      if (!isActiveRef.current) return
       renderer.render(scene, camera)
     }
     animate()
@@ -793,20 +686,25 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     return () => {
       cancelAnimationFrame(frameRef.current)
+      detachContextGuard()
       controls.dispose()
       ro.disconnect()
+      for (const object of objectsRef.current) {
+        scene.remove(object)
+        disposeObject3D(object)
+      }
+      objectsRef.current = []
       renderer.dispose()
       mount.removeChild(renderer.domElement)
+      // The next run gets a fresh context; a stale 'context-lost' must not outlive this one.
+      setWebglStatus('ok')
     }
   }, [syncGridVisibility])
 
   const disposeObjectMaterial = useCallback((material: THREE.Material | THREE.Material[]) => {
-    if (Array.isArray(material)) {
-      material.forEach((entry) => entry.dispose())
-      return
-    }
-
-    material.dispose()
+    // Also drops a `PointsMaterial`'s sprite texture (the pierce ring); the
+    // band and line materials carry none.
+    disposePlasmaKerfMaterial(material)
   }, [])
 
   const rebuildGridHelpers = useCallback(() => {
@@ -829,19 +727,45 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     syncGridVisibility()
     if (!project.grid.visible) return
 
-    const extent = Math.max(project.grid.extent, project.grid.minorSpacing)
+    const defaultExtent = Math.max(project.grid.extent, project.grid.minorSpacing)
+    let extent = defaultExtent
+
+    // Dynamically extend the grid to cover feature geometry on all sides.
+    // Around features are unrolled onto the bar's surface (issue #395), so
+    // their sheet coordinates must not stretch the grid around the solid.
+    const featureWorldBounds = getFeaturesWorldBounds(
+      resolvedProjectFeatures(project).filter((feature) => feature.authoringFace !== 'around'),
+    )
+    if (featureWorldBounds) {
+      const toLeft = Math.abs(featureWorldBounds.minX - centerX)
+      const toRight = Math.abs(featureWorldBounds.maxX - centerX)
+      const toTop = Math.abs(featureWorldBounds.minY - centerZ)
+      const toBottom = Math.abs(featureWorldBounds.maxY - centerZ)
+      const neededReach = Math.max(toLeft, toRight, toTop, toBottom)
+      const padding = project.grid.majorSpacing
+      extent = Math.max(defaultExtent, (neededReach + padding) * 2)
+    }
+
+    // THREE.GridHelper expects total extent, not half-extent.
     const minorDivisions = Math.max(1, Math.round(extent / project.grid.minorSpacing))
     const majorDivisions = Math.max(1, Math.round(extent / project.grid.majorSpacing))
 
-    const minorGrid = new THREE.GridHelper(extent, minorDivisions, 0x223344, 0x223344)
-    const majorGrid = new THREE.GridHelper(extent, majorDivisions, 0x334455, 0x51657a)
+    const palette = threePaletteRef.current
+    const minorGrid = new THREE.GridHelper(extent, minorDivisions, palette.gridMinorCenter, palette.gridMinor)
+    const majorGrid = new THREE.GridHelper(extent, majorDivisions, palette.gridMajorCenter, palette.gridMajor)
     configureGridMaterial(minorGrid.material)
     configureGridMaterial(majorGrid.material)
     majorGrid.position.y = 0.001
 
     gridGroup.add(minorGrid)
     gridGroup.add(majorGrid)
-  }, [disposeObjectMaterial, project.grid.extent, project.grid.majorSpacing, project.grid.minorSpacing, project.grid.visible, project.stock, syncGridVisibility])
+  }, [disposeObjectMaterial, project, syncGridVisibility])
+
+  useEffect(() => {
+    rendererRef.current?.setClearColor(threePalette.background, 1)
+    rebuildGridHelpers()
+    if (sceneRef.current) reportSceneBounds(controlsRef.current, sceneRef.current)
+  }, [rebuildGridHelpers, threePalette])
 
   const clearRenderedObjects = useCallback((scene: THREE.Scene) => {
     for (const object of objectsRef.current) {
@@ -854,11 +778,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const clearToolpathObjects = useCallback((scene: THREE.Scene) => {
     for (const object of toolpathObjectsRef.current) {
       scene.remove(object)
-      if (object instanceof THREE.LineSegments) {
+      if (object instanceof LineSegments2) {
+        object.geometry.dispose()
+        disposeObjectMaterial(object.material)
+      } else if (object instanceof THREE.LineSegments) {
         object.geometry.dispose()
         disposeObjectMaterial(object.material)
       } else if (object instanceof THREE.Mesh) {
-        // Mesh geometries are shared/cached so only dispose material.
+        // Mesh geometries are shared/cached so only dispose material — except
+        // the plasma kerf band, which owns the flat mesh geometry it built.
+        if (object.userData.plasmaKerfBand) {
+          object.geometry.dispose()
+        }
+        disposeObjectMaterial(object.material)
+      } else if (object instanceof THREE.Points) {
+        // The plasma pierce markers: geometry is per-object and the material
+        // owns the ring texture.
+        object.geometry.dispose()
         disposeObjectMaterial(object.material)
       } else if (object instanceof THREE.Sprite) {
         object.material.dispose()
@@ -884,11 +820,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const applyFixtureHighlights = useCallback(() => {
     const collidingClampIdSet = new Set(collidingClampIds)
     for (const [id, mesh] of clampMeshesRef.current) {
-      applyClampHighlight(mesh, id === selectedClampId, collidingClampIdSet.has(id))
+      applyClampHighlight(mesh, id === selectedClampId, collidingClampIdSet.has(id), threePalette)
     }
     for (const [id, mesh] of tabMeshesRef.current) {
-      applyTabHighlight(mesh, id === selectedTabId)
+      applyTabHighlight(mesh, id === selectedTabId, threePalette)
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette changes only on theme toggle; adding it would force fixture rebuilds
   }, [collidingClampIds, selectedClampId, selectedTabId])
 
   // Mirror the latest highlighter into a ref so the async scene-build callback can
@@ -904,6 +841,29 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     applyFixtureHighlights()
   }, [applyFixtureHighlights])
 
+  // Feature meshes follow the same in-place rule: a canned model (Turn,
+  // Polygon) is drawn from its own mesh (issue #1112 F5), so selecting or
+  // hovering its row tints that mesh instead of rebuilding the scene. The 2D
+  // canvas reads the same two primitives, so both views highlight alike.
+  const selectedFeatureIds = selection.selectedFeatureIds
+  const hoveredFeatureId = selection.hoveredFeatureId
+  const applyFeatureHighlightsToScene = useCallback(() => {
+    applyFeatureHighlights(featureMeshesRef.current, { selectedFeatureIds, hoveredFeatureId }, threePalette)
+  }, [selectedFeatureIds, hoveredFeatureId, threePalette])
+
+  // Mirrored for the async scene-build callback, exactly as fixtures are: the
+  // ref keeps the current selection off that effect's dependency list, so a
+  // selection change can never rebuild the model.
+  const applyFeatureHighlightsRef = useRef(applyFeatureHighlightsToScene)
+  useEffect(() => {
+    applyFeatureHighlightsRef.current = applyFeatureHighlightsToScene
+  }, [applyFeatureHighlightsToScene])
+
+  // Recolor the feature meshes whenever selection/hover changes — no rebuild.
+  useEffect(() => {
+    applyFeatureHighlightsToScene()
+  }, [applyFeatureHighlightsToScene])
+
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
@@ -914,7 +874,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     const timeout = window.setTimeout(() => {
       void (async () => {
-        const nextSceneObjects = await buildScene(project)
+        const nextSceneObjects = await buildScene(sceneProject, threePaletteRef.current)
 
         if (cancelled || buildRequestRef.current !== buildRequestId) {
           nextSceneObjects.stockMesh.geometry.dispose()
@@ -936,10 +896,21 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             clampMesh.geometry.dispose()
             disposeObjectMaterial(clampMesh.material)
           }
+          for (const clearanceBox of nextSceneObjects.clampClearanceBoxes) {
+            disposeObject3D(clearanceBox)
+          }
+          for (const line of nextSceneObjects.batchedLines) {
+            disposeObject3D(line)
+          }
           return
         }
 
         clearRenderedObjects(scene)
+        setModelTriangles(
+          nextSceneObjects.modelMesh
+            ? nextSceneObjects.modelMesh.geometry.getAttribute('position').count / 3
+            : null,
+        )
 
         scene.add(nextSceneObjects.stockMesh)
         scene.add(nextSceneObjects.stockWireframe)
@@ -955,9 +926,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           objectsRef.current.push(featureMesh)
         }
 
-        for (const openLine of nextSceneObjects.openFeatureLines.values()) {
-          scene.add(openLine)
-          objectsRef.current.push(openLine)
+        for (const line of nextSceneObjects.batchedLines) {
+          scene.add(line)
+          objectsRef.current.push(line)
         }
 
         for (const tabMesh of nextSceneObjects.tabMeshes.values()) {
@@ -970,18 +941,29 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           objectsRef.current.push(clampMesh)
         }
 
+        // The keep-out the collision test uses, not the clamp box. It carries no
+        // selection state, so it is added and disposed but never recolored.
+        for (const clearanceBox of nextSceneObjects.clampClearanceBoxes) {
+          scene.add(clearanceBox)
+          objectsRef.current.push(clearanceBox)
+        }
+
         // Track the freshly-built fixtures and immediately tint them to the
         // current selection/collision — buildScene builds them unhighlighted,
         // and selection may not have changed since the last rebuild (issue #261).
         clampMeshesRef.current = nextSceneObjects.clampMeshes
         tabMeshesRef.current = nextSceneObjects.tabMeshes
+        featureMeshesRef.current = nextSceneObjects.featureMeshes
         applyFixtureHighlightsRef.current()
+        applyFeatureHighlightsRef.current()
 
           const controls = controlsRef.current
         if (controls) {
           // Construction geometry is absent from the 3D scene — keep it out of
-          // the camera-fit bounds as well (issue #199).
-          const visibleFeatures = modelFeatures(project.features).filter((feature) => feature.visible)
+          // the camera-fit bounds as well (issue #199), and keep unrolled
+          // Around features out for the same reason (issue #395).
+          const sceneFeatures = resolvedProjectFeatures(project).filter((feature) => feature.authoringFace !== 'around')
+          const visibleFeatures = modelFeatures(sceneFeatures).filter((feature) => feature.visible)
           const visibleTabs = project.tabs.filter((tab) => tab.visible)
           const visibleClamps = project.clamps.filter((clamp) => clamp.visible)
           const profiles =
@@ -1032,6 +1014,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
           controls.setTarget(centerX, centerY, centerZ)
           rebuildGridHelpers()
+          reportSceneBounds(controls, scene)
+
+          if (fitPendingRef.current) {
+            fitPendingRef.current = false
+            const bounds = visibleBounds(objectsRef.current)
+            if (bounds) {
+              controls.fitToBounds(bounds, true)
+            } else {
+              controls.reset()
+            }
+          }
         }
       })()
     }, 150)
@@ -1041,9 +1034,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       window.clearTimeout(timeout)
     }
     // Keyed on geometry inputs only. Selection and collision no longer rebuild
-    // the CSG model — a separate effect recolors fixtures via applyFixtureHighlights
-    // (issue #261). applyFixtureHighlightsRef is a stable ref, so it's omitted.
-  }, [clearRenderedObjects, disposeObjectMaterial, originVisible, project, rebuildGridHelpers])
+    // the CSG model — separate effects recolor fixtures and feature meshes via
+    // applyFixtureHighlights / applyFeatureHighlights (issues #261, #1112 F5).
+    // Both ...Ref helpers are stable refs, so they are omitted.
+  }, [clearRenderedObjects, disposeObjectMaterial, originVisible, project, rebuildGridHelpers, sceneProject])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1053,8 +1047,79 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     clearToolpathObjects(scene)
 
-    const nextObjects = toolpaths.flatMap((toolpath) => (
-      toolpath.moves.length > 0 ? buildToolpathOverlay(toolpath, toolpath.operationId === selectedOperationId, toolpathVisibility) : []
+    const mount = mountRef.current
+    const resolution = new THREE.Vector2(
+      mount?.clientWidth || window.innerWidth,
+      mount?.clientHeight || window.innerHeight,
+    )
+    // Every setup's passes, in stock space as generated: a Bottom pass comes
+    // from under the stock. Another setup's are muted (issue #947). A wrapped
+    // Around pass is drawn wrapped around the bar (issue #395).
+    const muted = mutedToolpathOperationIds(projectRef.current)
+    const stock = projectRef.current.stock
+    // What the overlay really put on screen, published on the panel for the
+    // 3D smoke (issue #395 review): the segment count and the lowest and
+    // highest drawn point, so a missing overlay cannot pass the spec.
+    const stats: ToolpathOverlayStats = { segments: 0, minZ: null, maxZ: null }
+    const mergeStats = (next: ToolpathOverlayStats): void => {
+      stats.segments += next.segments
+      if (next.minZ !== null) stats.minZ = stats.minZ === null ? next.minZ : Math.min(stats.minZ, next.minZ)
+      if (next.maxZ !== null) stats.maxZ = stats.maxZ === null ? next.maxZ : Math.max(stats.maxZ, next.maxZ)
+    }
+    const nextObjects = toolpaths.flatMap((toolpath) => {
+      if (toolpath.moves.length === 0) {
+        return []
+      }
+      const emphasized = toolpath.operationId === selectedOperationId
+      const isMuted = muted.has(toolpath.operationId)
+      // A wrapped Around toolpath is drawn wrapped around the bar (issue
+      // #395); every other toolpath is drawn from its own moves unchanged.
+      const display = stockSpaceToolpath(toolpath, stock)
+      // The split, the level filter and the retract split all run on the
+      // generated moves — whose Z is the machining level — and the surviving
+      // moves are drawn in stock space (issue #395 review). `stockSpaceToolpath`
+      // caches the subdivision, and the buckets are cached per level, so a
+      // rebuild redoes neither.
+      const buckets = displayToolpathLayerBuckets(toolpath, stock, emphasized ? toolpathLevel : null)
+      // Colour rungs derive from the toolpath's own operation slot feed so the
+      // thresholds match the scales that operation emitted (issue #498 S5).
+      const slotFeedPercent = pocketSlotFeedPercent(projectRef.current.operations.find((op) => op.id === toolpath.operationId))
+      // Plasma kerf band and pierce markers for a `plasma_profile` operation,
+      // drawn BEFORE that toolpath's lines so the centre line stays on top
+      // (issue #961). A non-plasma toolpath gets none and draws as before.
+      const kerfWidth = plasmaKerfWidth(projectRef.current, toolpath.operationId)
+      const kerfObjects = kerfWidth === null
+        ? []
+        : buildPlasmaKerfObjects(plasmaKerfGeometry(toolpath), {
+            width: kerfWidth,
+            topZ: projectRef.current.stock.thickness,
+            cutColor: threePalette.toolpathCut,
+            leadColor: threePalette.toolpathPlunge,
+            emphasized,
+            muted: isMuted,
+            showContour: toolpathVisibility.cuts,
+            showLeads: toolpathVisibility.leadIns,
+            showPierces: toolpathVisibility.plunges,
+          })
+      const overlay = buildToolpathOverlay(
+        toolpath,
+        display,
+        buckets,
+        emphasized,
+        toolpathVisibility,
+        threePalette,
+        resolution,
+        slotFeedPercent === null ? 1 : slotFeedPercent / 100,
+        toolpathLevel,
+        isMuted,
+      )
+      mergeStats(overlay.stats)
+      return [...kerfObjects, ...overlay.objects]
+    })
+    setToolpathStats((current) => (
+      current.segments === stats.segments && current.minZ === stats.minZ && current.maxZ === stats.maxZ
+        ? current
+        : stats
     ))
     if (nextObjects.length === 0) {
       return
@@ -1063,11 +1128,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       scene.add(object)
     }
     toolpathObjectsRef.current = nextObjects
+    reportSceneBounds(controlsRef.current, scene)
 
     return () => {
       clearToolpathObjects(scene)
     }
-  }, [clearToolpathObjects, selectedOperationId, toolpaths, toolpathVisibility])
+  // threePalette is stable per theme; adding it would recreate the overlay on a
+  // theme toggle. mutedKey stands in for the muted set read through projectRef:
+  // a face switch changes it without changing toolpaths (issue #947).
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- see above
+  }, [clearToolpathObjects, selectedOperationId, toolpaths, toolpathVisibility, toolpathLevel, mutedKey])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -1084,38 +1154,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     const stockWidth = stockBounds.maxX - stockBounds.minX
     const stockHeight = stockBounds.maxY - stockBounds.minY
     const axisSize = Math.max(Math.max(stockWidth, stockHeight, project.stock.thickness) * 0.05, 0.05)
-    const triad = buildOriginTriad(project.origin, axisSize)
+    const triad = buildOriginTriad(project.origin, axisSize, threePalette)
     scene.add(triad)
     originObjectRef.current = triad
+    reportSceneBounds(controlsRef.current, scene)
 
     return () => {
       clearOriginObject(scene)
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- threePalette is stable per theme; adding would rebuild triad on theme toggle
   }, [clearOriginObject, originVisible, project.origin, project.stock])
-// Reset to default isometric view when a new project is created/loaded
+// Reset to the default isometric view when a new project is created/loaded.
+// The scene is rebuilt asynchronously, so the fit is left to that build: a
+// timer here fired first and framed the previous project's objects, leaving a
+// sheet-sized project zoomed in at the old project's distance (#967).
 useEffect(() => {
   if (projectKey === 0) return
-  const controls = controlsRef.current
-  if (!controls) return
-
-  // Scene objects are rebuilt in a separate effect with a 150ms timeout.
-  // Wait for them to be available before fitting to bounds.
-  const timer = setTimeout(() => {
-    const bounds = new THREE.Box3()
-    let hasRenderableObject = false
-    for (const object of objectsRef.current) {
-      if (!object.visible) continue
-      bounds.expandByObject(object)
-      hasRenderableObject = true
-    }
-    if (!hasRenderableObject || bounds.isEmpty()) {
-      controls.reset()
-      return
-    }
-    controls.fitToBounds(bounds, true)
-  }, 250)
-
-  return () => clearTimeout(timer)
+  fitPendingRef.current = true
 }, [projectKey])
 
 useImperativeHandle(ref, () => ({
@@ -1131,9 +1186,46 @@ useImperativeHandle(ref, () => ({
       }
     : null
 
+  // The feed-colour toggle's auto default: on when the selected operation is
+  // an engagement-mode pocket, off otherwise (issue #498 S4). The legend
+  // describes only the selected operation's toolpath — one ladder, no union
+  // across operations, so duplicate labels and non-monotonic ramps are
+  // unreachable (issue #622). The per-toolpath scan is cached by toolpath
+  // identity, so no move scan runs on this render path.
+  const selectedToolpathForLegend = toolpaths.find((toolpath) => toolpath.operationId === selectedOperationId) ?? null
+  const feedColoursDefault = selectedToolpathForLegend !== null && toolpathHasEngagementTelemetry(selectedToolpathForLegend)
+  const feedColourLegendSteps = selectedToolpathForLegend !== null
+    ? getFeedColourLegendSteps(selectedToolpathForLegend, (() => {
+        const percent = pocketSlotFeedPercent(project.operations.find((op) => op.id === selectedOperationId))
+        return percent === null ? 1 : percent / 100
+      })())
+    : []
+
   return (
-    <div style={{ width: '100%', height: '100%', position: 'relative' }}>
+    <div
+      className="viewport-3d"
+      style={{ width: '100%', height: '100%', position: 'relative' }}
+      // Read by the Around 3D smoke (issue #395 review): what the overlay drew,
+      // without sampling WebGL pixels. Same naming as `data-simulation-*`.
+      data-toolpath-segments={toolpathStats.segments}
+      data-toolpath-min-z={toolpathStats.minZ === null ? undefined : toolpathStats.minZ.toFixed(3)}
+      data-toolpath-max-z={toolpathStats.maxZ === null ? undefined : toolpathStats.maxZ.toFixed(3)}
+      // The model mesh's triangle count, absent when there is no model (issue
+      // #395 review of the Around model).
+      data-model-triangles={modelTriangles === null ? undefined : modelTriangles}
+      data-model-placement-preview={layFlat.previewProject ? 'true' : undefined}
+    >
       <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
+      {layFlat.panel}
+      {placement?.mode === 'rotate' && onModelPoseClose && (
+        <ModelRotateTool request={placement} containerRef={mountRef} cameraRef={cameraRef}
+          featureMeshes={featureMeshesRef} onClose={onModelPoseClose} />
+      )}
+      {placement?.mode === 'lift' && onModelPoseClose && (
+        <ModelLiftTool request={placement} containerRef={mountRef} cameraRef={cameraRef} sceneRef={sceneRef}
+          axisColor={threePalette.originAxisZ} featureMeshes={featureMeshesRef} onClose={onModelPoseClose} back={modelPlacementBack} />
+      )}
+      <WebglStatusOverlay status={webglStatus} view="view3d" />
       {zoomWindowActive && (
         <div
           className="viewport-zoom-select-overlay"
@@ -1187,32 +1279,26 @@ useImperativeHandle(ref, () => ({
         <ToolpathVisibilityPanel
           visibility={toolpathVisibility}
           onChange={onToolpathVisibilityChange}
+          expanded={toolpathPanelExpanded}
+          onExpandedChange={onToolpathPanelExpandedChange}
+          feedColoursDefault={feedColoursDefault}
+          legendSteps={feedColourLegendSteps}
+          levelValues={toolpathLevelValues}
+          selectedLevel={toolpathLevel}
+          onLevelChange={onToolpathLevelChange}
+          units={project.meta.units}
         />
       )}
       <div className="viewport-presets">
-        <div className="preset-btn-panel">
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('top')} title="Top view" type="button">
-            <Icon id="view-top" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('bottom')} title="Bottom view" type="button">
-            <Icon id="view-bottom" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('front')} title="Front view" type="button">
-            <Icon id="view-front" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('back')} title="Back view" type="button">
-            <Icon id="view-back" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('right')} title="Right view" type="button">
-            <Icon id="view-right" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('left')} title="Left view" type="button">
-            <Icon id="view-left" size={16} />
-          </button>
-          <button className="preset-btn preset-btn--icon" onClick={() => controlsRef.current?.setPreset('iso')} title="Isometric view" type="button">
-            <Icon id="view-iso" size={16} />
-          </button>
-        </div>
+        <ViewPresetMenu
+          activePreset={activePreset}
+          onSelect={(preset) => controlsRef.current?.setPreset(preset)}
+          onFit={() => zoomToModel()}
+          onReset={() => {
+            controlsRef.current?.reset()
+            zoomToModel()
+          }}
+        />
       </div>
     </div>
   )

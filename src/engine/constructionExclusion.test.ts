@@ -30,8 +30,8 @@
  *      never be (or become) an operation target.
  *   4. getOperationAddHint — a selection containing construction is rejected
  *      for every operation kind.
- *   5. isFirstFeatureValid — construction does not count as the first
- *      machining feature.
+ *   5. isFirstFeatureValid — construction and line features do not count as
+ *      the first solid feature.
  *   6. (structural) csg.ts buildScene and Viewport3D route their feature
  *      lists through modelFeatures(), which strips construction.
  *
@@ -49,6 +49,10 @@ import { fallbackOperationTarget, isOperationTargetValid } from '../store/helper
 import { isFirstFeatureValid } from '../store/helpers/normalize'
 import { getOperationAddHint } from '../components/cam/operationValidity'
 import type { SelectionState } from '../store/types'
+import { referenceProjectFeatures } from '../store/helpers/referenceFeatures'
+import { modelFeatures } from '../store/helpers/featureRoles'
+import { DEFAULT_SETUP_ID } from '../types/project'
+import { BOTTOM_SETUP_ID, withBottomSetup, projectWithFeatures } from '../test/projectFixtures'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${message}`)
@@ -83,15 +87,16 @@ function makeFeature(id: string, operation: SketchFeature['operation'], circle =
 }
 
 function makeProject(): Project {
-  const project = newProject('Construction Guard', 'mm')
-  project.features = [
+  const features = [
     makeFeature('f-add', 'add'),
     makeFeature('f-subtract', 'subtract'),
     makeFeature('f-region', 'region'),
     makeFeature('f-construction', 'construction'),
   ]
-  project.featureTree = project.features.map((feature) => ({ type: 'feature', featureId: feature.id }))
-  return project
+  return projectWithFeatures({
+    ...newProject('Construction Guard', 'mm'),
+    featureTree: features.map((feature) => ({ type: 'feature', featureId: feature.id })),
+  }, features)
 }
 
 const project = makeProject()
@@ -138,7 +143,7 @@ const ALL_KINDS: OperationKind[] = [
   'edge_route_inside',
   'edge_route_outside',
   'v_carve',
-  'v_carve_recursive',
+  'v_carve_medial',
   'surface_clean',
   'follow_line',
   'drilling',
@@ -155,9 +160,11 @@ for (const kind of ALL_KINDS) {
 
 // fallbackOperationTarget never picks construction: in a construction-only
 // project every kind must fall back to stock or find nothing.
-const constructionOnly = newProject('Construction Only', 'mm')
-constructionOnly.features = [makeFeature('f-c1', 'construction'), makeFeature('f-c2', 'construction')]
-constructionOnly.featureTree = constructionOnly.features.map((feature) => ({ type: 'feature', featureId: feature.id }))
+const constructionOnlyFeatures = [makeFeature('f-c1', 'construction'), makeFeature('f-c2', 'construction')]
+const constructionOnly = projectWithFeatures({
+  ...newProject('Construction Only', 'mm'),
+  featureTree: constructionOnlyFeatures.map((feature) => ({ type: 'feature', featureId: feature.id })),
+}, constructionOnlyFeatures)
 for (const kind of ALL_KINDS) {
   const fallback = fallbackOperationTarget(constructionOnly, kind)
   if (fallback.source === 'features') {
@@ -175,6 +182,8 @@ function selectionOf(ids: string[]): SelectionState {
     mode: 'feature',
     selectedFeatureId: ids[0] ?? null,
     selectedFeatureIds: ids,
+    selectedTabIds: [],
+    selectedClampIds: [],
     selectedNode: null,
     hoveredFeatureId: null,
     sketchEditTool: null,
@@ -191,7 +200,7 @@ assert(
   'pocket on a plain subtract feature stays valid',
 )
 
-// ── 5. isFirstFeatureValid skips construction ─────────────────────
+// ── 5. isFirstFeatureValid skips construction and line ────────────
 
 assert(
   isFirstFeatureValid([makeFeature('c', 'construction'), makeFeature('a', 'add')]),
@@ -199,7 +208,22 @@ assert(
 )
 assert(
   !isFirstFeatureValid([makeFeature('c', 'construction'), makeFeature('s', 'subtract')]),
-  'construction must not satisfy the first-machining-feature-is-add rule',
+  'construction must not satisfy the first-solid-feature-is-add rule',
+)
+// Line features are path geometry, not solid — they must not gate the
+// base-solid rule (issue #270).
+assert(
+  isFirstFeatureValid([makeFeature('l', 'line'), makeFeature('a', 'add')]),
+  'line first + add second is a valid tree',
+)
+assert(
+  !isFirstFeatureValid([makeFeature('l', 'line'), makeFeature('s', 'subtract')]),
+  'line must not satisfy the first-solid-feature-is-add rule',
+)
+// A Lines-only project is valid.
+assert(
+  isFirstFeatureValid([makeFeature('l', 'line')]),
+  'lines-only project is valid',
 )
 
 // ── 6. Structural: the CSG scene and 3D camera route through modelFeatures ──
@@ -212,13 +236,54 @@ assert(
   'csg.ts must import modelFeatures from featureRoles',
 )
 assert(
-  /const visibleFeatures = modelFeatures\(project\.features\)/.test(csgSource),
+  /const sceneFeatures = resolvedProjectFeatures\(project\)\.filter\(\(feature\) => feature\.authoringFace !== 'around'\)/.test(csgSource),
+  'csg.ts buildScene must drop the unrolled Around features before the model filter (issue #395)',
+)
+assert(
+  /const visibleFeatures = modelFeatures\(sceneFeatures\)/.test(csgSource),
   'csg.ts buildScene must filter its feature list through modelFeatures()',
 )
 const viewportSource = readFileSync(resolve(root, 'src/components/viewport3d/Viewport3D.tsx'), 'utf8')
 assert(
-  viewportSource.includes('modelFeatures(project.features)'),
+  viewportSource.includes('modelFeatures(sceneFeatures)'),
   'Viewport3D camera-fit must exclude construction via modelFeatures()',
 )
+assert(
+  viewportSource.includes("filter((feature) => feature.authoringFace !== 'around')"),
+  'Viewport3D must keep unrolled Around features out of the 3D scene and its bounds (issue #395)',
+)
+// Around is not a camera preset: the view keeps showing the physical bar, so
+// the workspace-face effect must leave the camera alone on Around (#395).
+assert(
+  /if \(!isFlatFace\(workspaceFace\)\) return/.test(viewportSource),
+  'Viewport3D must not apply a camera preset when the workspace face is Around',
+)
+assert(
+  !/setPreset\(workspaceFace as FlatFace\)/.test(viewportSource),
+  'Viewport3D must not cast the Around face to a flat preset name',
+)
+
+// #994 reference eligibility never changes machining, region or model eligibility.
+for (const face of ['top', 'bottom'] as const) {
+  const foreign = face === 'top' ? 'bottom' : 'top'
+  const project = withBottomSetup(projectWithFeatures(newProject(), [
+    { ...makeFeature('foreign-guide', 'construction'), authoringFace: foreign },
+  ]))
+  project.activeSetupId = face === 'top' ? DEFAULT_SETUP_ID : BOTTOM_SETUP_ID
+  const references = referenceProjectFeatures(project, true)
+  assert(references.length === 1, 'fixture: foreign construction is a reference candidate')
+  assert(modelFeatures([...references]).length === 0, 'reference candidates still cannot contribute CSG/simulation geometry')
+  const split = splitFeatureTargets(project, ['foreign-guide'])
+  assert(split.machiningFeatures.length === 0 && split.regionFeatures.length === 0, 'reference candidates are neither machining targets nor region masks')
+  // The existing single-target fast path retains the operation; target splitting
+  // is still authoritative and yields no machining geometry from that reference.
+  for (const op of perFeatureOperations({ ...multiOperation, target: { source: 'features', featureIds: ['foreign-guide'] } }, project)) {
+    assert(op.target.source === 'features' && splitFeatureTargets(project, op.target.featureIds).machiningFeatures.length === 0, 'per-feature reference operations have no machining geometry')
+  }
+  for (const kind of ALL_KINDS) {
+    assert(!isOperationTargetValid(project, kind, { source: 'features', featureIds: ['foreign-guide'] }), `${face}/${kind}: reference picking does not broaden CAM eligibility`)
+    assert(getOperationAddHint(project, selectionOf(['foreign-guide']), kind) !== null, `${face}/${kind}: reference cannot be added to CAM`)
+  }
+}
 
 console.log('constructionExclusion.test.ts passed')

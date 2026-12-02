@@ -16,4 +16,10 @@
 
 export * from './types'
 export * from './definitions'
+export * from './utils'
+export * from './arcFitting'
+export * from './gcodeMotionParser'
+export * from './sbpMotionParser'
+export * from './motionDebug'
+export * from './setupPrograms'
 export { runPostProcessor } from './postprocessor'

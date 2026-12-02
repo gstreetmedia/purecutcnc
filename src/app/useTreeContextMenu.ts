@@ -17,11 +17,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import { validQuickOperationsForFeature, type QuickOperation } from '../components/cam/operationValidity'
+import { validQuickOperationsForFeatureOnActiveFace } from '../components/cam/operationAddEntries'
+import { activeFace } from '../store/helpers/activeFace'
+import { addToOperationCandidates, removeFromOperationCandidates, type RemoveFromOperationCandidate } from '../components/cam/operationTargetLists'
 import { useOutsideDismiss } from '../hooks/useOutsideDismiss'
 import { useProjectStore } from '../store/projectStore'
 import { getDefinitionId, getInstanceIdsForDefinition } from '../store/helpers/featureDefinitions'
 import { commonSectionOfIds } from '../store/helpers/featureRoles'
-import type { Clamp, Project, SketchFeature, Tab } from '../types/project'
+import type { Clamp, Operation, Project, SketchFeature, Tab } from '../types/project'
+import { resolveFeatureInstance } from '../store/helpers/resolveFeatures'
 
 export interface TreeContextMenuState {
   entityType: 'feature' | 'tab' | 'clamp'
@@ -43,6 +47,12 @@ export interface QuickOpsSubmenuPosition {
 }
 
 export interface FolderSubmenuPosition {
+  top: number
+  left: number
+  side: 'right' | 'left'
+}
+
+export interface OperationTargetSubmenuPosition {
   top: number
   left: number
   side: 'right' | 'left'
@@ -88,11 +98,24 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
   menuTab: Tab | null
   menuClamp: Clamp | null
   menuQuickOperations: QuickOperation[]
+  /**
+   * True when the menu's feature is authored on another face but an operation
+   * on the current face can still target it (a through cut, a model), so its
+   * menu is the normal one with only its editable items refused (issue #1112
+   * F2). False for a plain ghost, whose menu is the way to its own face.
+   */
+  menuFeatureTargetableFromFace: boolean
   quickOpsSubmenu: QuickOpsSubmenuPosition | null
   setQuickOpsSubmenu: Dispatch<SetStateAction<QuickOpsSubmenuPosition | null>>
   addToFolderSubmenu: FolderSubmenuPosition | null
   setAddToFolderSubmenu: Dispatch<SetStateAction<FolderSubmenuPosition | null>>
   menuFeatureFolders: MenuFolderEntry[]
+  menuAddToOperationCandidates: Operation[]
+  menuRemoveFromOperationCandidates: RemoveFromOperationCandidate[]
+  addToOperationSubmenu: OperationTargetSubmenuPosition | null
+  setAddToOperationSubmenu: Dispatch<SetStateAction<OperationTargetSubmenuPosition | null>>
+  removeFromOperationSubmenu: OperationTargetSubmenuPosition | null
+  setRemoveFromOperationSubmenu: Dispatch<SetStateAction<OperationTargetSubmenuPosition | null>>
   menuSelectionInGroupedFolder: boolean
   menuSelectionSectionsMixed: boolean
   menuSelectionIsGroup: boolean
@@ -106,19 +129,23 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
   closeTreeContextMenu: () => void
   openQuickOpsSubmenu: (trigger: HTMLElement) => void
   openAddToFolderSubmenu: (trigger: HTMLElement) => void
+  openAddToOperationSubmenu: (trigger: HTMLElement) => void
+  openRemoveFromOperationSubmenu: (trigger: HTMLElement) => void
 } {
   const [treeContextMenu, setTreeContextMenu] = useState<TreeContextMenuState | null>(null)
   const [menuPosition, setMenuPosition] = useState<MenuPosition | null>(null)
   const [quickOpsSubmenu, setQuickOpsSubmenu] = useState<QuickOpsSubmenuPosition | null>(null)
   const [addToFolderSubmenu, setAddToFolderSubmenu] = useState<FolderSubmenuPosition | null>(null)
+  const [addToOperationSubmenu, setAddToOperationSubmenu] = useState<OperationTargetSubmenuPosition | null>(null)
+  const [removeFromOperationSubmenu, setRemoveFromOperationSubmenu] = useState<OperationTargetSubmenuPosition | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
 
   const menuFeature = useMemo(
     () =>
       treeContextMenu?.entityType === 'feature'
-        ? project.features.find((feature) => feature.id === treeContextMenu.primaryId) ?? null
+        ? resolveFeatureInstance(project, treeContextMenu.primaryId)
         : null,
-    [treeContextMenu, project.features]
+    [treeContextMenu, project]
   )
 
   const menuClamp = useMemo(
@@ -137,12 +164,50 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     [treeContextMenu, project.tabs]
   )
 
+  // A feature authored on another face can still be cut from the face in
+  // view — a through cut, a model — and then its menu is the normal one with
+  // the editable items refused (issue #1112 F2). The Add menu's own list for
+  // that face and stock decides: an empty list means this face has no
+  // operation for the feature at all, and the menu stays the way to its face.
+  const workspaceFace = activeFace(project)
+  const menuFeatureOnOtherFace = menuFeature !== null
+    && (menuFeature.authoringFace ?? 'top') !== workspaceFace
+  const menuFeatureFaceOperations = useMemo<QuickOperation[]>(
+    () => (
+      menuFeature && menuFeatureOnOtherFace
+        ? validQuickOperationsForFeatureOnActiveFace(project, menuFeature.id)
+        : []
+    ),
+    [menuFeature, menuFeatureOnOtherFace, project],
+  )
+
   const menuQuickOperations = useMemo<QuickOperation[]>(
-    () =>
+    () => (
       menuFeature && (treeContextMenu?.ids.length ?? 1) <= 1
-        ? validQuickOperationsForFeature(project, menuFeature.id)
-        : [],
-    [menuFeature, treeContextMenu, project]
+        ? menuFeatureOnOtherFace
+          ? menuFeatureFaceOperations
+          : validQuickOperationsForFeature(project, menuFeature.id)
+        : []
+    ),
+    [menuFeature, menuFeatureOnOtherFace, menuFeatureFaceOperations, treeContextMenu, project]
+  )
+
+  const menuAddToOperationCandidates = useMemo<Operation[]>(
+    () => (
+      treeContextMenu?.entityType === 'feature'
+        ? addToOperationCandidates(project, treeContextMenu.ids)
+        : []
+    ),
+    [treeContextMenu, project],
+  )
+
+  const menuRemoveFromOperationCandidates = useMemo<RemoveFromOperationCandidate[]>(
+    () => (
+      treeContextMenu?.entityType === 'feature'
+        ? removeFromOperationCandidates(project, treeContextMenu.ids)
+        : []
+    ),
+    [treeContextMenu, project],
   )
 
   const openFeatureContextMenu = useCallback((featureId: string, x: number, y: number) => {
@@ -155,19 +220,29 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
   }, [])
 
   const openClampContextMenu = useCallback((clampId: string, x: number, y: number) => {
+    const nextSelection = useProjectStore.getState().selection
+    const clampIds = nextSelection.selectedClampIds.includes(clampId)
+      ? nextSelection.selectedClampIds
+      : [clampId]
     setMenuPosition(null)
-    setTreeContextMenu({ entityType: 'clamp', ids: [clampId], primaryId: clampId, x, y })
+    setTreeContextMenu({ entityType: 'clamp', ids: clampIds, primaryId: clampId, x, y })
   }, [])
 
   const openTabContextMenu = useCallback((tabId: string, x: number, y: number) => {
+    const nextSelection = useProjectStore.getState().selection
+    const tabIds = nextSelection.selectedTabIds.includes(tabId)
+      ? nextSelection.selectedTabIds
+      : [tabId]
     setMenuPosition(null)
-    setTreeContextMenu({ entityType: 'tab', ids: [tabId], primaryId: tabId, x, y })
+    setTreeContextMenu({ entityType: 'tab', ids: tabIds, primaryId: tabId, x, y })
   }, [])
 
   const closeTreeContextMenu = useCallback(() => {
     setTreeContextMenu(null)
     setMenuPosition(null)
     setQuickOpsSubmenu(null)
+    setAddToOperationSubmenu(null)
+    setRemoveFromOperationSubmenu(null)
   }, [])
 
   const openQuickOpsSubmenu = useCallback((trigger: HTMLElement) => {
@@ -190,6 +265,26 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     })
   }, [])
 
+  const openAddToOperationSubmenu = useCallback((trigger: HTMLElement) => {
+    const rect = trigger.getBoundingClientRect()
+    const openLeft = rect.right + 200 > window.innerWidth
+    setAddToOperationSubmenu({
+      top: rect.top,
+      left: openLeft ? rect.left : rect.right,
+      side: openLeft ? 'left' : 'right',
+    })
+  }, [])
+
+  const openRemoveFromOperationSubmenu = useCallback((trigger: HTMLElement) => {
+    const rect = trigger.getBoundingClientRect()
+    const openLeft = rect.right + 200 > window.innerWidth
+    setRemoveFromOperationSubmenu({
+      top: rect.top,
+      left: openLeft ? rect.left : rect.right,
+      side: openLeft ? 'left' : 'right',
+    })
+  }, [])
+
   useOutsideDismiss({
     open: treeContextMenu !== null,
     refs: menuRef,
@@ -197,7 +292,7 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     onDismiss: closeTreeContextMenu,
   })
 
-  const menuHasMultipleSelection = treeContextMenu?.entityType === 'feature' && (treeContextMenu?.ids.length ?? 0) > 1
+  const menuHasMultipleSelection = (treeContextMenu?.ids.length ?? 0) > 1
   const menuCanUseAsStock =
     treeContextMenu?.entityType === 'feature' &&
     !menuHasMultipleSelection &&
@@ -300,6 +395,11 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     menuHasMultipleSelection,
     menuCanUseAsStock,
     menuHasLockedSelection,
+    menuAddToOperationCandidates.length,
+    menuRemoveFromOperationCandidates.length,
+    // The menu is a different height as a ghost than as a full menu, and the
+    // Create-operation list changes its height too (issue #1112 F2).
+    menuQuickOperations.length,
   ])
 
   useEffect(() => {
@@ -319,11 +419,18 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     menuTab,
     menuClamp,
     menuQuickOperations,
+    menuFeatureTargetableFromFace: menuFeatureOnOtherFace && menuFeatureFaceOperations.length > 0,
     quickOpsSubmenu,
     setQuickOpsSubmenu,
     addToFolderSubmenu,
     setAddToFolderSubmenu,
     menuFeatureFolders,
+    menuAddToOperationCandidates,
+    menuRemoveFromOperationCandidates,
+    addToOperationSubmenu,
+    setAddToOperationSubmenu,
+    removeFromOperationSubmenu,
+    setRemoveFromOperationSubmenu,
     menuSelectionInGroupedFolder,
     menuSelectionSectionsMixed,
     menuSelectionIsGroup,
@@ -337,5 +444,7 @@ export function useTreeContextMenu({ project }: UseTreeContextMenuArgs): {
     closeTreeContextMenu,
     openQuickOpsSubmenu,
     openAddToFolderSubmenu,
+    openAddToOperationSubmenu,
+    openRemoveFromOperationSubmenu,
   }
 }

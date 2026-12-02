@@ -49,7 +49,9 @@
     "cwArcCommand": "G2",
     "ccwArcCommand": "G3",
     "arcFormat": "ij",
-    "modalMotion": true
+    "modalMotion": true,
+    "arcInterpolation": true,
+    "machineSafeZ": 0
   },
   "feedSpeed": {
     "feedCommand": "F",

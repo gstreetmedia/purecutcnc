@@ -15,8 +15,11 @@
  */
 
 import { isConstruction } from '../../store/helpers/featureRoles'
+import { resolvedFeatureMap } from '../../store/helpers/resolveFeatures'
 import type { Operation, Project } from '../../types/project'
 import type { PocketToolpathResult, ToolpathBounds, ToolpathPoint, ToolpathResult } from './types'
+import { greedyNearestNeighbor } from './geometry'
+import { appendAll } from './appendAll'
 
 interface MergeToolpathOptions {
   orderBlocks?: 'input' | 'nearest'
@@ -32,16 +35,17 @@ interface IndexedToolpathPart<T extends ToolpathResult> {
 export function perFeatureOperations(operation: Operation, project?: Project): Operation[] {
   if (operation.target.source !== 'features') return [operation]
   if (operation.target.featureIds.length <= 1) return [operation]
-  const regionFeatureIds = project
+  const featuresById = project ? resolvedFeatureMap(project) : null
+  const regionFeatureIds = featuresById
     ? operation.target.featureIds.filter((featureId) => (
-      project.features.find((feature) => feature.id === featureId)?.operation === 'region'
+      featuresById.get(featureId)?.operation === 'region'
     ))
     : []
   // Construction geometry is neither a machining target nor a region mask —
   // drop it from the per-feature split entirely (issue #199).
-  const constructionFeatureIds = project
+  const constructionFeatureIds = featuresById
     ? operation.target.featureIds.filter((featureId) => {
-      const feature = project.features.find((entry) => entry.id === featureId)
+      const feature = featuresById.get(featureId)
       return feature !== undefined && isConstruction(feature)
     })
     : []
@@ -55,10 +59,25 @@ export function perFeatureOperations(operation: Operation, project?: Project): O
   }))
 }
 
-export function isFeatureFirst(operation: Operation): boolean {
+export function isFeatureFirst(operation: Operation, project?: Project): boolean {
   if ((operation.machiningOrder ?? 'level_first') !== 'feature_first') return false
   if (operation.target.source !== 'features') return false
-  return operation.target.featureIds.length > 1
+  if (operation.target.featureIds.length <= 1) return false
+  // V-carve operations that target a closed line must be processed together
+  // — line-line even-odd fill cannot survive when targets are split across
+  // separate per-feature sub-operations (issue #340). This applies only when
+  // a line target is actually present: other v-carve targets (e.g. multiple
+  // disjoint subtracts) still split per feature as usual.
+  if (operation.kind === 'v_carve' || operation.kind === 'v_carve_medial') {
+    // Without a project we cannot inspect the targets — be safe, don't split.
+    if (!project) return false
+    const featuresById = resolvedFeatureMap(project)
+    const hasLineTarget = operation.target.featureIds.some(
+      (id) => featuresById.get(id)?.operation === 'line',
+    )
+    if (hasLineTarget) return false
+  }
+  return true
 }
 
 function mergeBounds(a: ToolpathBounds | null, b: ToolpathBounds | null): ToolpathBounds | null {
@@ -85,12 +104,6 @@ function blockEnd(part: ToolpathResult): ToolpathPoint | null {
   return part.moves.at(-1)?.to ?? null
 }
 
-function xyDistanceSquared(a: ToolpathPoint, b: ToolpathPoint): number {
-  const dx = b.x - a.x
-  const dy = b.y - a.y
-  return dx * dx + dy * dy
-}
-
 function samePoint(a: ToolpathPoint, b: ToolpathPoint): boolean {
   return a.x === b.x && a.y === b.y && a.z === b.z
 }
@@ -104,30 +117,11 @@ function orderPartsByNearestBlock<T extends ToolpathResult>(parts: T[]): T[] {
   }, [])
   if (blocks.length <= 1) return parts
 
-  const ordered: IndexedToolpathPart<T>[] = [blocks[0]]
-  const remaining = blocks.slice(1)
-  let current = blocks[0].end
-
-  while (remaining.length > 0) {
-    let bestIndex = 0
-    let bestDistance = xyDistanceSquared(current, remaining[0].start)
-    for (let i = 1; i < remaining.length; i += 1) {
-      const distance = xyDistanceSquared(current, remaining[i].start)
-      if (
-        distance < bestDistance
-        || (distance === bestDistance && remaining[i].originalIndex < remaining[bestIndex].originalIndex)
-      ) {
-        bestIndex = i
-        bestDistance = distance
-      }
-    }
-
-    const [next] = remaining.splice(bestIndex, 1)
-    ordered.push(next)
-    current = next.end
-  }
-
-  return ordered.map((block) => block.part)
+  return greedyNearestNeighbor(blocks, {
+    positionOf: (block) => block.start,
+    exitOf: (block) => block.end,
+    tieBreakOf: (block) => block.originalIndex,
+  }).map((block) => block.part)
 }
 
 function mergeMoves(parts: ToolpathResult[], normalizeTransitions: boolean): ToolpathResult['moves'] {
@@ -150,7 +144,7 @@ function mergeMoves(parts: ToolpathResult[], normalizeTransitions: boolean): Too
     } else {
       moves.push(firstMove)
     }
-    moves.push(...remainingMoves)
+    appendAll(moves, remainingMoves)
     previousEnd = part.moves.at(-1)?.to ?? previousEnd
   }
 

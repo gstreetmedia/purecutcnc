@@ -20,7 +20,6 @@ import { BackdropEditActions } from './BackdropEditActions'
 import { CreationActions } from './CreationActions'
 import { FeatureEditActions } from './FeatureEditActions'
 import { ShapeToolActions } from './ShapeToolActions'
-import { SketchEditActions } from './SketchEditActions'
 import { ToolbarDialog } from './ToolbarDialog'
 import { useToolbarState } from './useToolbarState'
 import type { CreationToolbarProps, ToolbarProps } from './shared'
@@ -55,6 +54,7 @@ export function CreationToolbar({
         />
         <ShapeToolActions
           pendingShapeAction={toolbar.sketchCommands.boolean.join.active ? 'join' : toolbar.sketchCommands.boolean.cut.active ? 'cut' : null}
+          hasCannedSelection={toolbar.sketchCommands.predicates.hasCannedSelectedFeatures}
           tooltipSide={layout === 'vertical' ? 'right' : 'bottom'}
           onJoin={toolbar.sketchCommands.boolean.join.onActivate}
           onCut={toolbar.sketchCommands.boolean.cut.onActivate}
@@ -63,6 +63,9 @@ export function CreationToolbar({
           enabled={toolbar.sketchCommands.predicates.hasSelectedFeatures}
           hasLockedSelection={toolbar.sketchCommands.predicates.hasLockedSelectedFeatures}
           hasClosedSelection={toolbar.sketchCommands.predicates.hasOffsetEligibleSelectedFeatures}
+          hasCannedSelection={toolbar.sketchCommands.predicates.hasCannedSelectedFeatures}
+          hasRotaryCannedSelection={toolbar.sketchCommands.predicates.hasRotaryCannedSelectedFeatures}
+          rotaryCannedShapeLabelKey={toolbar.sketchCommands.predicates.rotaryCannedShapeLabelKey}
           pendingMoveMode={toolbar.sketchCommands.transform.move.active ? 'move' : toolbar.sketchCommands.transform.copy.active ? 'copy' : null}
           pendingTransformMode={toolbar.sketchCommands.transform.resize.active ? 'resize' : toolbar.sketchCommands.transform.rotate.active ? 'rotate' : toolbar.sketchCommands.transform.mirror.active ? 'mirror' : null}
           pendingOffset={toolbar.sketchCommands.boolean.offset.active}
@@ -83,23 +86,16 @@ export function CreationToolbar({
           onAlign={toolbar.sketchCommands.arrange.alignFeature}
         />
         <DistributionActions
-          enabled={toolbar.sketchCommands.predicates.canDistributeSelectedFeatures}
+          enabled={toolbar.sketchCommands.predicates.hasSelectedFeatures}
           tooltipSide={layout === 'vertical' ? 'right' : 'bottom'}
+          canDistributeEvenly={toolbar.sketchCommands.predicates.canDistributeSelectedFeatures}
+          canCreatePattern={toolbar.sketchCommands.predicates.canCreateFeatureDistribution}
           onDistribute={toolbar.sketchCommands.arrange.distributeFeatures}
-        />
-        <SketchEditActions
-          enabled={toolbar.sketchCommands.predicates.featureSketchEditActive}
-          activeTool={toolbar.sketchCommands.sketchEdit.add_point.active ? 'add_point' : toolbar.sketchCommands.sketchEdit.delete_point.active ? 'delete_point' : toolbar.sketchCommands.sketchEdit.delete_segment.active ? 'delete_segment' : toolbar.sketchCommands.sketchEdit.disconnect.active ? 'disconnect' : toolbar.sketchCommands.sketchEdit.fillet.active ? 'fillet' : toolbar.sketchCommands.sketchEdit.chamfer.active ? 'chamfer' : toolbar.sketchCommands.sketchEdit.trim.active ? 'trim' : toolbar.sketchCommands.sketchEdit.extend.active ? 'extend' : null}
-          tooltipSide={layout === 'vertical' ? 'right' : 'bottom'}
-          onAddPoint={toolbar.sketchCommands.sketchEdit.add_point.onActivate}
-          onDeletePoint={toolbar.sketchCommands.sketchEdit.delete_point.onActivate}
-          onDeleteSegment={toolbar.sketchCommands.sketchEdit.delete_segment.onActivate}
-          onDisconnect={toolbar.sketchCommands.sketchEdit.disconnect.onActivate}
-          onFillet={toolbar.sketchCommands.sketchEdit.fillet.onActivate}
-          onChamfer={toolbar.sketchCommands.sketchEdit.chamfer.onActivate}
-          onTrim={toolbar.sketchCommands.sketchEdit.trim.onActivate}
-          onExtend={toolbar.sketchCommands.sketchEdit.extend.onActivate}
-          trimExtendDisabled={!toolbar.sketchCommands.sketchEdit.trim.enabled}
+          onCreatePattern={toolbar.sketchCommands.arrange.startFeatureDistribution}
+          canLayOutText={toolbar.sketchCommands.predicates.canLayOutText}
+          onLayOutText={toolbar.sketchCommands.arrange.startTextLayout}
+          canNest={toolbar.sketchCommands.predicates.canNest}
+          onNest={toolbar.sketchCommands.arrange.startNest}
         />
         <BackdropEditActions
           enabled={toolbar.hasSelectedBackdrop}

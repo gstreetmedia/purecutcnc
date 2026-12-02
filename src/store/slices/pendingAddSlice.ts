@@ -19,11 +19,23 @@ import { convertLength } from '../../utils/units'
 import type { Clamp, Segment, SketchFeature, Tab } from '../../types/project'
 import { cloneProject, syncFeatureTreeProject } from '../helpers/normalize'
 import { nextPlacementSession, nextUniqueGeneratedId } from '../helpers/ids'
-import { createDefinitionForFeature } from '../helpers/featureDefinitions'
-import { IDENTITY_MATRIX } from '../../types/project'
+import { createDefinitionForFeature, createFeatureInstance } from '../helpers/featureDefinitions'
+import { buildShapeFeature } from '../helpers/buildShapeFeature'
 import { createTextFeatureAt } from '../helpers/naming'
-import { isConstruction, isRegion } from '../helpers/featureRoles'
-import { clonePoint, pointsEqual } from '../helpers/geometry'
+import { isConstruction } from '../helpers/featureRoles'
+import { inferLineTopZFromEnclosingFeature } from '../helpers/manualFeatureOperation'
+import {
+  activeFace,
+  aroundSketchAuthoringAvailable,
+  aroundSketchAuthoringRefused,
+  aroundSheetTargetRefused,
+  aroundUnavailableReason,
+  faceArtworkTransform,
+  newFeatureSpan,
+} from '../helpers/activeFace'
+import { resolvedProjectFeatures, resolveFeatureInstance } from '../helpers/resolveFeatures'
+import { clonePoint } from '../../geometry/profile'
+import { pointsEqual } from '../helpers/geometry'
 import {
   appendSplineDraftSegment,
   buildArcSegmentFromThreePoints,
@@ -31,7 +43,7 @@ import {
   resolveCompositeDraftSegments,
   resolveOpenCompositeDraftSegments,
 } from '../helpers/profileEdit'
-import type { CompositeSegmentMode, ProjectStore } from '../types'
+import type { CompositeSegmentMode, PendingAddTool, ProjectStore } from '../types'
 import {
   defaultGearCreationParams,
   normalizeGearCreationParams,
@@ -54,6 +66,9 @@ export type PendingAddSlice = Pick<
   | 'startAddGearPlacement'
   | 'startAddRoundRectPlacement'
   | 'startAddChamferRectPlacement'
+  | 'beginCannedShapeEdit'
+  | 'startAddRotarySolidPlacement'
+  | 'startAddRotaryPatternPlacement'
   | 'cancelPendingAdd'
   | 'setPendingAddAnchor'
   | 'placePendingAddAt'
@@ -86,6 +101,71 @@ function resetFeaturePlacementSelection(selection: ProjectStore['selection']): P
   }
 }
 
+/**
+ * True when arming a drawing tool must be refused: the workspace is on a
+ * square blank's Around sheet, which is round-only for hand-drawn geometry
+ * (issue #1016 C2-U1). Clamps stay allowed (they are workholding, not sheet
+ * geometry) and the tab tool keeps its own Around refusal. A region or a
+ * construction line draws there — it never cuts the sheet, and a region is how
+ * a rotary operation is limited to part of it (issue #1112 decision 17) — so
+ * the answer follows the active creation target.
+ */
+function refusesSquareAroundSketch(state: Pick<ProjectStore, 'project' | 'creationTarget'>): boolean {
+  return aroundSheetTargetRefused(state.project, activeFace(state.project), state.creationTarget)
+}
+
+/**
+ * True when a text run must be refused: the workspace is on a square blank's
+ * Around sheet. Text is the one creation tool that does not author the selected
+ * creation target — {@link createTextFeatureAt} stamps the run's own operation
+ * (`add`/`subtract`) on it, so a placed run always cuts the sheet — and the
+ * placement writes its row directly instead of going through `addFeature`,
+ * whose operation guard would otherwise catch it. Judging it by the creation
+ * target therefore let a region or construction target arm the tool and place a
+ * cutting run on the sheet (rt2-c review finding 1), so text keeps the sheet
+ * rule itself: {@link aroundSketchAuthoringRefused}, at arming and completion.
+ */
+function refusesSquareAroundText(state: Pick<ProjectStore, 'project'>): boolean {
+  return aroundSketchAuthoringRefused(state.project, activeFace(state.project))
+}
+
+function rearmPendingAdd(current: PendingAddTool): PendingAddTool {
+  const session = nextPlacementSession()
+  switch (current.shape) {
+    case 'rect':
+    case 'circle':
+    case 'ellipse':
+    case 'tab':
+    case 'clamp':
+      return { shape: current.shape, anchor: null, session }
+    case 'roundrect':
+      return { shape: 'roundrect', anchor: null, corner: current.corner, session }
+    case 'chamferrect':
+      return { shape: 'chamferrect', anchor: null, corner: current.corner, session }
+    case 'polygon':
+    case 'spline':
+      return { shape: current.shape, points: [], session }
+    case 'slot':
+      return { shape: 'slot', points: [], session }
+    case 'ngon':
+      return { shape: 'ngon', anchor: null, sides: current.sides, session }
+    case 'gear':
+      return { shape: 'gear', anchor: null, outsideRadius: null, params: current.params, session }
+    case 'composite':
+      return { shape: 'composite', start: null, lastPoint: null, segments: [], currentMode: current.currentMode, pendingArcEnd: null, closed: false, session }
+    case 'text':
+      return { shape: 'text', config: current.config, session }
+    case 'canned-edit':
+      return { shape: 'canned-edit', featureId: current.featureId, session }
+    case 'rotary-solid':
+      return { shape: 'rotary-solid', kind: current.kind, session }
+    case 'rotary-pattern':
+      return { shape: 'rotary-pattern', kind: current.kind, session }
+    case 'origin':
+      return { shape: 'origin', session }
+  }
+}
+
 export function createPendingAddSlice(
   set: Parameters<StateCreator<ProjectStore>>[0],
   get: Parameters<StateCreator<ProjectStore>>[1],
@@ -94,7 +174,7 @@ export function createPendingAddSlice(
     pendingAdd: null,
 
     startAddRectPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'rect', anchor: null, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -104,7 +184,7 @@ export function createPendingAddSlice(
       })),
 
     startAddTabPlacement: () =>
-      set((s) => ({
+      set((s) => activeFace(s.project) === 'around' ? {} : ({
         pendingAdd: { shape: 'tab', anchor: null, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -114,6 +194,8 @@ export function createPendingAddSlice(
           ...resetFeaturePlacementSelection(s.selection),
           selectedFeatureId: null,
           selectedFeatureIds: [],
+          selectedTabIds: [],
+          selectedClampIds: [],
           selectedNode: { type: 'tabs_root' },
         },
       })),
@@ -122,17 +204,21 @@ export function createPendingAddSlice(
       set((s) => ({
         pendingAdd: { shape: 'clamp', anchor: null, session: nextPlacementSession() },
         pendingMove: null,
+        pendingTransform: null,
+        pendingOffset: null,
         sketchEditSession: null,
         selection: {
           ...resetFeaturePlacementSelection(s.selection),
           selectedFeatureId: null,
           selectedFeatureIds: [],
+          selectedTabIds: [],
+          selectedClampIds: [],
           selectedNode: { type: 'clamps_root' },
         },
       })),
 
     startAddCirclePlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'circle', anchor: null, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -142,7 +228,7 @@ export function createPendingAddSlice(
       })),
 
     startAddEllipsePlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'ellipse', anchor: null, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -152,7 +238,7 @@ export function createPendingAddSlice(
       })),
 
     startAddPolygonPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'polygon', points: [], session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -162,7 +248,7 @@ export function createPendingAddSlice(
       })),
 
     startAddSplinePlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'spline', points: [], session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -172,7 +258,7 @@ export function createPendingAddSlice(
       })),
 
     startAddCompositePlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: {
           shape: 'composite',
           start: null,
@@ -191,7 +277,7 @@ export function createPendingAddSlice(
       })),
 
     startAddTextPlacement: (config) =>
-      set((s) => ({
+      set((s) => refusesSquareAroundText(s) ? {} : ({
         pendingAdd: { shape: 'text', config, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -201,7 +287,7 @@ export function createPendingAddSlice(
       })),
 
     startAddSlotPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'slot', points: [], session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -211,7 +297,7 @@ export function createPendingAddSlice(
       })),
 
     startAddNgonPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'ngon', anchor: null, sides: 6, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -221,7 +307,7 @@ export function createPendingAddSlice(
       })),
 
     startAddGearPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: {
           shape: 'gear',
           anchor: null,
@@ -237,7 +323,7 @@ export function createPendingAddSlice(
       })),
 
     startAddRoundRectPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'roundrect', anchor: null, corner: s.project.meta.units === 'mm' ? 5 : 0.2, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
@@ -247,11 +333,77 @@ export function createPendingAddSlice(
       })),
 
     startAddChamferRectPlacement: () =>
-      set((s) => ({
+      set((s) => refusesSquareAroundSketch(s) ? {} : ({
         pendingAdd: { shape: 'chamferrect', anchor: null, corner: s.project.meta.units === 'mm' ? 5 : 0.2, session: nextPlacementSession() },
         pendingMove: null,
         pendingTransform: null,
         pendingOffset: null,
+        sketchEditSession: null,
+        selection: resetFeaturePlacementSelection(s.selection),
+      })),
+
+    /**
+     * Reopen an existing canned shape in the canvas creation side panel. The
+     * panel reads the stored parameters itself, so this only arms the pending
+     * session and selects the row; Apply is a single `updateFeature` write.
+     */
+    beginCannedShapeEdit: (featureId) =>
+      set((s) => {
+        const feature = resolveFeatureInstance(s.project, featureId)
+        if (!feature?.canned) return {}
+        return {
+          pendingAdd: { shape: 'canned-edit', featureId, session: nextPlacementSession() },
+          pendingMove: null,
+          pendingTransform: null,
+          pendingOffset: null,
+          pendingShapeAction: null,
+          pendingFeatureDistribution: null,
+          pendingTextLayout: null,
+          sketchEditSession: null,
+          selection: {
+            ...resetFeaturePlacementSelection(s.selection),
+            selectedFeatureId: featureId,
+            selectedFeatureIds: [featureId],
+            selectedNode: { type: 'feature', featureId },
+            mode: 'feature',
+          },
+        }
+      }),
+
+    /**
+     * Open the Turn/Polygon creation panel (issue #1112 rt2-b). The two canned
+     * models belong to the bar, not to a face, so the panel is offered on every
+     * face of a bar-stock rotary project — the model made from Top or Bottom is
+     * the same model and lands in the same feature-tree place as one made on
+     * Around (item 20). A block is still refused: there is no bar to turn.
+     */
+    startAddRotarySolidPlacement: (kind) =>
+      set((s) => aroundUnavailableReason(s.project) !== null ? {} : ({
+        pendingAdd: { shape: 'rotary-solid', kind, session: nextPlacementSession() },
+        pendingMove: null,
+        pendingTransform: null,
+        pendingOffset: null,
+        pendingShapeAction: null,
+        pendingFeatureDistribution: null,
+        pendingTextLayout: null,
+        sketchEditSession: null,
+        selection: resetFeaturePlacementSelection(s.selection),
+      })),
+
+    /**
+     * Open the Thread/Flutes creation panel. These are unrolled-sheet geometry,
+     * so they keep the round-bar Around rule the dialog had: on any other face
+     * or a square blank the entry is absent and this arms nothing.
+     */
+    startAddRotaryPatternPlacement: (kind) =>
+      set((s) => (activeFace(s.project) !== 'around' || !aroundSketchAuthoringAvailable(s.project)) ? {} : ({
+        pendingAdd: { shape: 'rotary-pattern', kind, session: nextPlacementSession() },
+        pendingMove: null,
+        pendingTransform: null,
+        pendingOffset: null,
+        pendingShapeAction: null,
+        pendingFeatureDistribution: null,
+        pendingTextLayout: null,
         sketchEditSession: null,
         selection: resetFeaturePlacementSelection(s.selection),
       })),
@@ -286,6 +438,7 @@ export function createPendingAddSlice(
         const height = Math.max(Math.abs(y2 - y1), minSize)
 
         if (state.pendingAdd.shape === 'tab') {
+          if (activeFace(state.project) === 'around') return
           const id = nextUniqueGeneratedId(state.project, 'tb')
           const tabEntry: Tab = {
             id,
@@ -300,6 +453,7 @@ export function createPendingAddSlice(
               state.project.stock.thickness,
             ),
             visible: true,
+            shape: 'rect',
           }
 
           set((s) => ({
@@ -308,11 +462,13 @@ export function createPendingAddSlice(
               tabs: [...s.project.tabs, tabEntry],
               meta: { ...s.project.meta, modified: new Date().toISOString() },
             },
-            pendingAdd: null,
+            pendingAdd: rearmPendingAdd(state.pendingAdd!),
             selection: {
               ...s.selection,
               selectedFeatureId: null,
               selectedFeatureIds: [],
+              selectedTabIds: [id],
+              selectedClampIds: [],
               selectedNode: { type: 'tab', tabId: id },
               mode: 'feature',
               activeControl: null,
@@ -349,11 +505,13 @@ export function createPendingAddSlice(
               clamps: [...s.project.clamps, clampEntry],
               meta: { ...s.project.meta, modified: new Date().toISOString() },
             },
-            pendingAdd: null,
+            pendingAdd: rearmPendingAdd(state.pendingAdd!),
             selection: {
               ...s.selection,
               selectedFeatureId: null,
               selectedFeatureIds: [],
+              selectedTabIds: [],
+              selectedClampIds: [id],
               selectedNode: { type: 'clamp', clampId: id },
               mode: 'feature',
               activeControl: null,
@@ -383,12 +541,19 @@ export function createPendingAddSlice(
         state.addCircleFeature(`Circle ${state.project.features.length + 1}`, anchor.x, anchor.y, radius, depth)
       }
 
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     placePendingTextAt: (point) => {
       const state = get()
       if (state.pendingAdd?.shape !== 'text') {
+        return []
+      }
+      // A run started on a round bar and completed after the blank became
+      // square is refused here, before any project, history or selection write.
+      // The run's own operation cuts the sheet whatever target is selected, so
+      // this is the sheet rule and not the creation-target one.
+      if (refusesSquareAroundText(state)) {
         return []
       }
 
@@ -402,11 +567,13 @@ export function createPendingAddSlice(
       // creation path. Without this, reference copies point at a missing
       // definition and become un-resolvable / un-selectable (issue #228).
       const minted = createDefinitionForFeature(state.project, baseFeature)
-      const createdFeature: SketchFeature = {
-        ...baseFeature,
-        definitionId: minted.definitionId,
-        transform: IDENTITY_MATRIX,
-      } as SketchFeature & { definitionId: string; transform: typeof IDENTITY_MATRIX }
+      // On Bottom the run is drawn on the turned-over stock: it belongs to
+      // that face and is mirrored once so it reads correctly from below (#945).
+      const createdFeature = createFeatureInstance(
+        { ...baseFeature, authoringFace: activeFace(state.project) },
+        minted.definitionId,
+        faceArtworkTransform(state.project, point) ?? undefined,
+      )
 
       set((s) => {
         const nextProject = syncFeatureTreeProject({
@@ -420,7 +587,7 @@ export function createPendingAddSlice(
         const primaryId = createdFeature.id
         return {
           project: nextProject,
-          pendingAdd: null,
+          pendingAdd: rearmPendingAdd(state.pendingAdd!),
           selection: {
             ...s.selection,
             selectedFeatureId: primaryId,
@@ -464,6 +631,7 @@ export function createPendingAddSlice(
     completePendingPolygon: () => {
       const state = get()
       if (!state.pendingAdd || !('points' in state.pendingAdd) || state.pendingAdd.points.length < 3) return
+      if (refusesSquareAroundSketch(state)) return
 
       const depth = Math.min(state.project.stock.thickness, 10)
       if (state.pendingAdd.shape === 'spline') {
@@ -479,16 +647,22 @@ export function createPendingAddSlice(
           depth,
         )
       }
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     completePendingOpenPath: () => {
       const state = get()
       if (!state.pendingAdd || !('points' in state.pendingAdd)) return
       if (state.creationTarget === 'region') return
+      if (refusesSquareAroundSketch(state)) return
 
       const depth = Math.min(state.project.stock.thickness, 10)
       const openPathOperation = state.creationTarget === 'construction' ? 'construction' as const : 'line' as const
+      // A Line engraves on its enclosing solid's surface (pocket floor or
+      // add top); inherit that Z so Follow Line doesn't carve in the air
+      // inside a pocket. Construction paths keep the stock-derived default.
+      // The inference runs on the actual committed profile (spline-segment
+      // or line-segment) so containment is computed against the real curve.
       if (state.pendingAdd.shape === 'spline') {
         if (state.pendingAdd.points.length < 2) return
         const id = nextUniqueGeneratedId(state.project, 'f')
@@ -497,28 +671,31 @@ export function createPendingAddSlice(
         for (let index = 1; index < points.length; index += 1) {
           segments = appendSplineDraftSegment(points[0], segments, points[index])
         }
+        const profile = {
+          start: points[0],
+          segments,
+          closed: false,
+        }
+        const lineTopZ = openPathOperation === 'line'
+          ? inferLineTopZFromEnclosingFeature(state.project, profile, depth)
+          : depth
 
         const feature: SketchFeature = {
           id,
           name: openPathOperation === 'construction'
-            ? `Construction ${state.project.features.filter(isConstruction).length + 1}`
+            ? `Construction ${resolvedProjectFeatures(state.project).filter(isConstruction).length + 1}`
             : `Spline ${state.project.features.length + 1}`,
           kind: 'spline',
           folderId: null,
           sketch: {
-            profile: {
-              start: points[0],
-              segments,
-              closed: false,
-            },
+            profile,
             origin: { x: 0, y: 0 },
             orientationAngle: 90,
             dimensions: [],
             constraints: [],
           },
           operation: openPathOperation,
-          z_top: depth,
-          z_bottom: 0,
+          ...newFeatureSpan(state.project, lineTopZ),
           visible: true,
           locked: false,
         }
@@ -531,33 +708,36 @@ export function createPendingAddSlice(
           type: 'line' as const,
           to: point,
         }))
+        const profile = {
+          start,
+          segments,
+          closed: false,
+        }
+        const lineTopZ = openPathOperation === 'line'
+          ? inferLineTopZFromEnclosingFeature(state.project, profile, depth)
+          : depth
         const feature: SketchFeature = {
           id,
           name: openPathOperation === 'construction'
-            ? `Construction ${state.project.features.filter(isConstruction).length + 1}`
+            ? `Construction ${resolvedProjectFeatures(state.project).filter(isConstruction).length + 1}`
             : `Polyline ${state.project.features.length + 1}`,
           kind: 'polygon',
           folderId: null,
           sketch: {
-            profile: {
-              start,
-              segments,
-              closed: false,
-            },
+            profile,
             origin: { x: 0, y: 0 },
             orientationAngle: 90,
             dimensions: [],
             constraints: [],
           },
           operation: openPathOperation,
-          z_top: depth,
-          z_bottom: 0,
+          ...newFeatureSpan(state.project, lineTopZ),
           visible: true,
           locked: false,
         }
         state.addFeature(feature)
       }
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     setPendingCompositeMode: (mode: CompositeSegmentMode) =>
@@ -716,6 +896,7 @@ export function createPendingAddSlice(
       if (state.pendingAdd?.shape !== 'composite' || !state.pendingAdd.start) {
         return
       }
+      if (refusesSquareAroundSketch(state)) return
 
       const closedSegments = resolveCompositeDraftSegments(state.pendingAdd)
       if (!closedSegments) {
@@ -723,39 +904,21 @@ export function createPendingAddSlice(
       }
 
       const depth = Math.min(state.project.stock.thickness, 10)
-      const id = nextUniqueGeneratedId(state.project, 'f')
-      const operation = state.creationTarget === 'region' ? 'region'
-        : state.creationTarget === 'construction' ? 'construction'
-        : 'subtract'
-      const feature: SketchFeature = {
-        id,
-        name: operation === 'region'
-          ? `Region ${state.project.features.filter(isRegion).length + 1}`
-          : operation === 'construction'
-            ? `Construction ${state.project.features.filter(isConstruction).length + 1}`
-            : `Composite ${state.project.features.length + 1}`,
-        kind: 'composite',
-        folderId: null,
-        sketch: {
-          profile: {
-            start: clonePoint(state.pendingAdd.start),
-            segments: closedSegments.map(cloneSegment),
-            closed: true,
-          },
-          origin: { x: 0, y: 0 },
-          orientationAngle: 90,
-          dimensions: [],
-          constraints: [],
+      const feature = buildShapeFeature(
+        state.project,
+        state.creationTarget,
+        'composite',
+        {
+          start: clonePoint(state.pendingAdd.start),
+          segments: closedSegments.map(cloneSegment),
+          closed: true,
         },
-        operation,
-        z_top: depth,
-        z_bottom: 0,
-        visible: true,
-        locked: false,
-      }
+        `Composite ${state.project.features.length + 1}`,
+        depth,
+      )
 
       state.addFeature(feature)
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     completePendingOpenComposite: () => {
@@ -764,6 +927,7 @@ export function createPendingAddSlice(
         return
       }
       if (state.creationTarget === 'region') return
+      if (refusesSquareAroundSketch(state)) return
 
       const openSegments = resolveOpenCompositeDraftSegments(state.pendingAdd)
       if (!openSegments) {
@@ -773,33 +937,39 @@ export function createPendingAddSlice(
       const depth = Math.min(state.project.stock.thickness, 10)
       const id = nextUniqueGeneratedId(state.project, 'f')
       const openCompositeOperation = state.creationTarget === 'construction' ? 'construction' as const : 'line' as const
+      const profile = {
+        start: clonePoint(state.pendingAdd.start),
+        segments: openSegments.map(cloneSegment),
+        closed: false,
+      }
+      // A Line engraves on its enclosing solid's surface (pocket floor or
+      // add top); inherit that Z so Follow Line doesn't carve in the air
+      // inside a pocket. Construction paths keep the stock-derived default.
+      const lineTopZ = openCompositeOperation === 'line'
+        ? inferLineTopZFromEnclosingFeature(state.project, profile, depth)
+        : depth
       const feature: SketchFeature = {
         id,
         name: openCompositeOperation === 'construction'
-          ? `Construction ${state.project.features.filter(isConstruction).length + 1}`
+          ? `Construction ${resolvedProjectFeatures(state.project).filter(isConstruction).length + 1}`
           : `Composite ${state.project.features.length + 1}`,
         kind: 'composite',
         folderId: null,
         sketch: {
-          profile: {
-            start: clonePoint(state.pendingAdd.start),
-            segments: openSegments.map(cloneSegment),
-            closed: false,
-          },
+          profile,
           origin: { x: 0, y: 0 },
           orientationAngle: 90,
           dimensions: [],
           constraints: [],
         },
         operation: openCompositeOperation,
-        z_top: depth,
-        z_bottom: 0,
+        ...newFeatureSpan(state.project, lineTopZ),
         visible: true,
         locked: false,
       }
 
       state.addFeature(feature)
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     setPendingNgonSides: (n) =>
@@ -811,18 +981,24 @@ export function createPendingAddSlice(
       })),
 
     setPendingGearParams: (patch) =>
-      set((s) => ({
-        pendingAdd:
-          s.pendingAdd?.shape === 'gear'
-            ? {
-                ...s.pendingAdd,
-                params: normalizeGearCreationParams({
-                  ...s.pendingAdd.params,
-                  ...patch,
-                }),
-              }
-            : s.pendingAdd,
-      })),
+      set((s) => {
+        if (s.pendingAdd?.shape !== 'gear') return {}
+        const merged = { ...s.pendingAdd.params, ...patch }
+        const params = normalizeGearCreationParams(merged)
+        return {
+          pendingAdd: {
+            ...s.pendingAdd,
+            // A bore the user cleared over a value arrives as `NaN`: it is the
+            // draft-level refusal the gear validator reports (issue #1112 R2
+            // item 12), so the creation clamp must not turn it into a valid
+            // zero and hide the error. Every other value keeps its clamp, and a
+            // typed bore replaces the refusal in the same call.
+            params: Number.isFinite(merged.boreDiameter)
+              ? params
+              : { ...params, boreDiameter: Number.NaN },
+          },
+        }
+      }),
 
     setPendingGearRadiusAt: (point) =>
       set((s) => {
@@ -850,6 +1026,7 @@ export function createPendingAddSlice(
       if (state.pendingAdd?.shape !== 'gear' || !state.pendingAdd.anchor || state.pendingAdd.outsideRadius === null) {
         return []
       }
+      if (refusesSquareAroundSketch(state)) return []
       const depth = Math.min(state.project.stock.thickness, 10)
       const createdIds = state.addGearFeature(
         `Gear ${state.project.features.length + 1}`,
@@ -859,7 +1036,7 @@ export function createPendingAddSlice(
         depth,
       )
       if (createdIds.length > 0) {
-        set({ pendingAdd: null })
+        set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
       }
       return createdIds
     },
@@ -890,7 +1067,7 @@ export function createPendingAddSlice(
 
       const depth = Math.min(state.project.stock.thickness, 10)
       state.addSlotFeature(`Slot ${state.project.features.length + 1}`, p1, p2, width, depth)
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
 
     placePendingNgonAt: (point) => {
@@ -909,7 +1086,7 @@ export function createPendingAddSlice(
       const baseName = NGON_NAMES[sides] ?? `Polygon${sides}`
       const name = `${baseName} ${state.project.features.length + 1}`
       state.addNgonFeature(name, anchor.x, anchor.y, sides, circumradius, firstVertexAngle, depth)
-      set({ pendingAdd: null })
+      set({ pendingAdd: rearmPendingAdd(state.pendingAdd) })
     },
   }
 }

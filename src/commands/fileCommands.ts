@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+import { useI18n } from '../i18n/i18nContext'
 import { useFileActions } from '../platform/useFileActions'
+import { activeFace } from '../store/helpers/activeFace'
 import { useProjectStore } from '../store/projectStore'
 
 export type FileCommandId =
@@ -54,8 +56,13 @@ export function useFileCommands({
   historyFutureLength: number
   commands: Record<FileCommandId, FileCommandDescriptor>
 } {
+  const { t } = useI18n()
   const fileActions = useFileActions()
-  const { dirty, history, undo, redo } = useProjectStore()
+  const { dirty, history, undo, redo, project } = useProjectStore()
+  // Print and the design SVG export show the flat faces only: on Around they
+  // are disabled and each says why in its own words (issue #395) — one shared
+  // sentence spoke about printing on the Export model command.
+  const flatFaceOnly = activeFace(project) === 'around'
 
   async function handleNewProject() {
     const ok = await fileActions.confirmDiscardIfDirty()
@@ -80,7 +87,7 @@ export function useFileCommands({
       newProject: {
         id: 'newProject',
         icon: 'new',
-        label: 'New project',
+        label: t('file.newProject'),
         enabled: true,
         active: false,
         onActivate: handleNewProject,
@@ -88,7 +95,7 @@ export function useFileCommands({
       openProject: {
         id: 'openProject',
         icon: 'open',
-        label: 'Open project',
+        label: t('file.openProject'),
         enabled: true,
         active: false,
         onActivate: handleOpenProject,
@@ -96,7 +103,7 @@ export function useFileCommands({
       importGeometry: {
         id: 'importGeometry',
         icon: 'import',
-        label: 'Import geometry',
+        label: t('file.importGeometry'),
         enabled: true,
         active: false,
         onActivate: onImportGeometry,
@@ -104,23 +111,23 @@ export function useFileCommands({
       exportModel: {
         id: 'exportModel',
         icon: 'export',
-        label: 'Export model',
-        enabled: true,
+        label: flatFaceOnly ? t('file.exportModelFlatFacesOnly') : t('file.exportModel'),
+        enabled: !flatFaceOnly,
         active: false,
         onActivate: onExportModel,
       },
       printDesign: {
         id: 'printDesign',
         icon: 'print',
-        label: 'Print design',
-        enabled: true,
+        label: flatFaceOnly ? t('file.flatFacesOnly') : t('file.printDesign'),
+        enabled: !flatFaceOnly,
         active: false,
         onActivate: onPrintDesign,
       },
       saveProject: {
         id: 'saveProject',
         icon: 'save',
-        label: dirty ? 'Save project with unsaved changes' : 'Save project',
+        label: dirty ? t('file.saveProjectDirty') : t('file.saveProject'),
         enabled: true,
         active: false,
         onActivate: handleSaveProject,
@@ -128,7 +135,7 @@ export function useFileCommands({
       undo: {
         id: 'undo',
         icon: 'undo',
-        label: 'Undo',
+        label: t('file.undo'),
         enabled: history.past.length > 0,
         active: false,
         onActivate: undo,
@@ -136,7 +143,7 @@ export function useFileCommands({
       redo: {
         id: 'redo',
         icon: 'redo',
-        label: 'Redo',
+        label: t('file.redo'),
         enabled: history.future.length > 0,
         active: false,
         onActivate: redo,

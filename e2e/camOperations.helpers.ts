@@ -34,10 +34,8 @@ function buildCamQuickOperationProjectJson(): string {
   const now = '2026-01-01T00:00:00.000Z'
   const stockW = 180
   const stockH = 120
-  const featureProfile = resolvedRectProfile(30, 30, 60, 40)
-
   return JSON.stringify({
-    version: '2.0',
+    version: '3.0',
     meta: {
       name: 'CAM Quick Operation E2E Fixture',
       created: now,
@@ -84,27 +82,100 @@ function buildCamQuickOperationProjectJson(): string {
         stl: null,
         operation: 'add',
       },
+      'def-carve-target': {
+        id: 'def-carve-target',
+        kind: 'rect',
+        profile: resolvedRectProfile(0, 0, 40, 8),
+        dimensions: [],
+        text: null,
+        stl: null,
+        operation: 'subtract',
+      },
+      'def-drill-target': {
+        id: 'def-drill-target',
+        kind: 'circle',
+        profile: {
+          start: { x: 10, y: 0 },
+          segments: [
+            { type: 'circle', center: { x: 0, y: 0 }, to: { x: 10, y: 0 }, clockwise: true },
+          ],
+          closed: true,
+        },
+        dimensions: [],
+        text: null,
+        stl: null,
+        operation: 'subtract',
+      },
+      // An imported model — the only feature kind that offers 3D surface
+      // quick operations, so the 2D/3D grouping has something to group.
+      'def-imported-model': {
+        id: 'def-imported-model',
+        kind: 'stl',
+        profile: resolvedRectProfile(0, 0, 40, 20),
+        dimensions: [],
+        text: null,
+        stl: {
+          format: 'stl',
+          scale: 1,
+          axisSwap: 'none',
+          silhouettePaths: [[
+            { x: 0, y: 0 },
+            { x: 40, y: 0 },
+            { x: 40, y: 20 },
+            { x: 0, y: 20 },
+          ]],
+        },
+        operation: 'model',
+      },
     },
     features: [
       {
         id: 'f-machinable-add',
         name: 'Machinable Add',
-        kind: 'rect',
+        definitionId: 'def-machinable-add',
+        transform: { a: 1, b: 0, c: 0, d: 1, e: 30, f: 30 },
+        constraints: [],
         folderId: null,
-        sketch: {
-          profile: featureProfile,
-          origin: { x: 0, y: 0 },
-          orientationAngle: 0,
-          dimensions: [],
-          constraints: [],
-        },
-        operation: 'add',
         z_top: 5,
         z_bottom: 0,
         visible: true,
         locked: false,
-        definitionId: 'def-machinable-add',
-        transform: { a: 1, b: 0, c: 0, d: 1, e: 30, f: 30 },
+      },
+      {
+        id: 'f-carve-target',
+        name: 'Carve Target',
+        definitionId: 'def-carve-target',
+        transform: { a: 1, b: 0, c: 0, d: 1, e: 100, f: 30 },
+        constraints: [],
+        folderId: null,
+        z_top: 2,
+        z_bottom: 1.5,
+        visible: true,
+        locked: false,
+      },
+      {
+        id: 'f-drill-target',
+        name: 'Drill Target',
+        definitionId: 'def-drill-target',
+        transform: { a: 1, b: 0, c: 0, d: 1, e: 140, f: 60 },
+        constraints: [],
+        folderId: null,
+        z_top: 2,
+        z_bottom: 1,
+        visible: true,
+        locked: false,
+      },
+      {
+        id: 'f-imported-model',
+        name: 'Imported Model',
+        definitionId: 'def-imported-model',
+        transform: { a: 1, b: 0, c: 0, d: 1, e: 30, f: 80 },
+        constraints: [],
+        folderId: null,
+        z_top: 5,
+        z_bottom: 0,
+        visible: true,
+        locked: false,
       },
     ],
     featureFolders: [],
@@ -120,6 +191,38 @@ function buildCamQuickOperationProjectJson(): string {
 
 const CAM_QUICK_OPERATION_FIXTURE_JSON = buildCamQuickOperationProjectJson()
 
+/**
+ * The fixture's raw JSON, for specs that need to vary it (issue #1028's
+ * project-type smoke seeds it with a machine and a stored project type).
+ */
+export const camQuickOperationProjectJson = CAM_QUICK_OPERATION_FIXTURE_JSON
+
 export async function seedCamQuickOperationProject(page: Page): Promise<void> {
   await seedProject(page, CAM_QUICK_OPERATION_FIXTURE_JSON)
+}
+
+/**
+ * The same project with one tab under Carve Target that sits below any cut a
+ * pocket makes there (tab z 0 -> 1, cut z 1.5 -> 2), so an operation on that
+ * feature reliably reports a toolpath warning (#837).
+ */
+export async function seedCamQuickOperationProjectWithLowTab(page: Page): Promise<void> {
+  const project = JSON.parse(CAM_QUICK_OPERATION_FIXTURE_JSON) as { tabs: unknown[] }
+  project.tabs = [{
+    id: 'tb-low', name: 'Low Tab', x: 95, y: 25, w: 10, h: 10, z_top: 1, z_bottom: 0, visible: true,
+  }]
+  await seedProject(page, JSON.stringify(project))
+}
+
+/**
+ * The same project with Carve Target shrunk to 4 x 2 in. A seeded-circle
+ * pocket on the full 40 x 8 in target is ~283k moves and ~42 s of synchronous
+ * generation (#908); this size still generates real seeded toolpaths in ~1 s.
+ */
+export async function seedCamQuickOperationProjectWithSmallCarveTarget(page: Page): Promise<void> {
+  const project = JSON.parse(CAM_QUICK_OPERATION_FIXTURE_JSON) as {
+    featureDefinitions: Record<string, { profile: unknown }>
+  }
+  project.featureDefinitions['def-carve-target'].profile = resolvedRectProfile(0, 0, 4, 2)
+  await seedProject(page, JSON.stringify(project))
 }

@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+import { buildSurfaceSlopeDomain, createSurfaceDomainLinkCheck, intersectSurfaceSlopeDomain } from './finishSurfaceSlope'
 import ClipperLib from 'clipper-lib'
+import type { ToolpathWarning } from './warningCodes'
 import type { CutDirection, Operation, Project, SketchFeature } from '../../types/project'
 import { convertLength } from '../../utils/units'
 
@@ -33,6 +35,7 @@ import {
   toClipperPath,
 } from './geometry'
 import { getMeshSliceIndex, sliceMeshAtZ } from './meshSlicing'
+import { simplifyClosedRing } from './arcReconstruction'
 import {
   chooseHeightMapCellSize,
   computeXYBounds,
@@ -42,25 +45,228 @@ import {
   type HeightMap,
 } from './finishSurfaceParallel'
 import {
+  appendClampBlockedWarnings,
   buildProtectedFootprintPaths,
+  clampsBlockingArea,
   differenceClipperPaths,
   intersectClipperPaths,
   offsetClipperPaths,
   pathsContainEnvelope,
   pointInClipperPaths,
+  safeSubtractBottomZAtPoint,
   unionClipperPaths,
   unionClipperPathsEvenOdd,
 } from './modelProtection'
 import { retractToSafe, rotateContourToNearestEntry, toClosedCutMoves, toOpenCutMoves, transitionToCutEntry } from './pocket'
-import { buildRegionMask, clipToolpathResultToRegionMask } from './regions'
+import { resolveRegionDomainCentre } from './regionDomain'
+import { buildRegionMask } from './regions'
 import type { ClipperPath, NormalizedTool, ToolpathMove, ToolpathPoint } from './types'
+import { appendAll } from './appendAll'
+import { finishScallopSpacing, finishScallopWaterlineStepdown } from './scallopHeight'
+import type { RetainedMaterialCheck } from './retainedMaterial'
+import type { FinishModelSurface } from './finishModelSurface'
+import { refineSurfacePathAtCliffs } from './surfacePathCliffs'
 
 const WATERLINE_LENGTH_EPSILON_MM = 0.01
-const WATERLINE_PROJECTED_MAX_RINGS_PER_BAND = 96
-const WATERLINE_PROJECTED_MAX_TOTAL_RINGS = 1000
+
+/**
+ * How many times over the adaptive refinement may cover the model footprint
+ * (issue #698).
+ *
+ * The refinement's cost is the length of path it emits, and covering an area
+ * `A` at spacing `s` costs `A / s` of path. So the bound is stated as an area
+ * ratio, with the spacing cancelling out of it: the refinement may cover
+ * `WATERLINE_REFINEMENT_COVERAGE * footprintArea`, and when the bands and caps
+ * it has to fill add up to more than that, every one of them is machined at a
+ * proportionally coarser spacing
+ *
+ *     effective = requested * demandArea / (COVERAGE * footprintArea)
+ *
+ * rather than the first ones getting everything they ask for and the rest
+ * getting nothing.
+ *
+ * **What this replaces was a single global ring counter spent top-down**, which
+ * made a finer Adaptive spacing produce *worse* coverage: halving the spacing
+ * doubled what each band consumed, so the counter ran out higher up the model
+ * and everything below it was left uncut. On a synthetic hills-and-flats
+ * fixture (3 mm ball, 0.5 mm stepdown) the share of flat area never cut ran
+ * 14.3 / 14.3 / 16.2 / 33.9 % at 1.20 / 0.60 / 0.30 / 0.15 mm — backwards, and
+ * at 0.15 mm no better than switching adaptive refinement off entirely.
+ *
+ * Stating the bound this way fixes that by construction rather than by tuning.
+ * `demandArea` is a property of the model and the coarse level set, not of the
+ * spacing — measured at 1.00x footprint on the hills fixture at 0.30 mm and the
+ * same 1.00x at 0.15 mm — so `effective` is a *fixed multiple* of `requested`.
+ * Halving Adaptive spacing halves the spacing actually machined, budget or no
+ * budget. It is also scale-free, which a ring count is not: a 600 mm part gets
+ * 100x the budget of a 60 mm one, so the same setting means the same thing on
+ * both.
+ *
+ * Measured demand, i.e. what each fixture would need for the budget never to
+ * bind at all:
+ *
+ *     hills fixture, 0.30 mm and 0.15 mm    1.00x footprint
+ *     hills fixture, 0.25 mm stepdown       3.43x footprint
+ *     Makera_Model.camj, default            4.56x footprint
+ *
+ * 2 sits well above the first and below the last on purpose. The hills fixture
+ * is the one whose acceptance criterion is monotone coverage, and it clears the
+ * bound at every spacing tested, so its refinement is never coarsened. Makera
+ * is the one that pays, and what it buys there is the pair of criteria that
+ * pull against each other, since cusp height goes as the *square* of spacing:
+ *
+ *                      spacing            flat p90   never cut   moves     gen
+ *     shipped          0.0100 in          0.992 mm      0.3 %  115,828    8.6 s
+ *     COVERAGE 3       0.0100 -> 0.0152   0.048 mm      0.0 %  177,119   24.2 s
+ *     COVERAGE 2       0.0100 -> 0.0228   0.064 mm      0.0 %  117,791   14.1 s
+ *     COVERAGE 1.5     0.0100 -> 0.0304   0.098 mm      0.0 %   90,157   11.8 s
+ *     no bound         0.0100             0.041 mm      0.0 %  271,836   33.1 s
+ *
+ * 3 costs 2.8x the shipped generation time, and 1.5 lands on the 0.10 mm cusp
+ * budget with nothing to spare. 2 is the only row with room on both.
+ */
+const WATERLINE_REFINEMENT_COVERAGE = 2
+
+/**
+ * Catastrophic backstop on inserted rings — **not** the allocator (issue #698).
+ *
+ * `WATERLINE_REFINEMENT_COVERAGE` bounds the refinement's total path length but
+ * not the number of rings that length is cut into, and a model dense in tiny
+ * peaks emits very short rings that each still cost a Clipper offset and a
+ * link. This stops that case spinning, and nothing else — it sits an order of
+ * magnitude above both calibration fixtures (2,199 rings on the hills fixture
+ * at 0.15 mm, 2,888 on Makera with no bound at all), so an ordinary model never
+ * reaches it. When it does fire the operation says so with
+ * `waterlineRefinementTruncated`, because unlike coarsening it leaves the
+ * surface uneven rather than uniformly rougher.
+ */
+const WATERLINE_PROJECTED_MAX_TOTAL_RINGS = 20_000
 const WATERLINE_ADAPTIVE_Z_KEY_DECIMALS = 6
 const WATERLINE_PROJECTED_MIN_BBOX_OVERLAP = 0.05
 const WATERLINE_PROJECTED_PARENT_MAX_AREA_RATIO = 8
+
+/**
+ * Deviation a waterline finish contour may carry, in mm (issue #685).
+ *
+ * `sliceMeshAtZDetailed` emits one contour vertex per triangle-edge crossing
+ * and nothing downstream thinned it — `cleanClipperPath(path, 1.0)` drops
+ * vertices closer than 0.1 um at `DEFAULT_CLIPPER_SCALE`, i.e. nothing for a
+ * real mesh. Every one of them then entered a `ClipperOffset.Execute` per Z
+ * level over a shadow that only ever grows, and that cost is superlinear in the
+ * total: the mesh behind #673 handed 3,978,229 contour vertices to Clipper and
+ * spent 177.9 s of a 305.2 s run inside that one offset.
+ *
+ * **This is not #677's tolerance and cannot be argued the way #677's was.** In
+ * roughing the contours are a keep-out, so thinning could be paid for by
+ * expanding the keep-out by the error measured — the error always moves the
+ * boundary away from the model and the worst case is extra stock. Here the
+ * offset contours *are* the cut path, so the error lands in the finished
+ * surface and can go either way.
+ *
+ * **The obvious bound is wrong, and measuring it is what found that out.**
+ * `simplifyClosedRing` reports a true Hausdorff bound, and it is tempting to
+ * conclude that a constant offset carries it through to the ring. It does not:
+ * an outward offset at a *concave* corner is trimmed where the two walls'
+ * offsets collide, and moving each wall by `d` moves that trim vertex along the
+ * valley bisector by `d / sin(theta / 2)`, which is unbounded as the valley
+ * narrows. Measured on `Oldman-splash-final.camj` at 5 um, the emitted ring
+ * moves by up to **129x** the tolerance.
+ *
+ * That excursion is a tool-*centre* artifact, not a surface error. At a trim
+ * vertex the cutter is simultaneously tangent to both valley walls — it has
+ * bottomed out — so what moves is where it stops, not what it removes. The
+ * surface is the boundary the cutter stays tangent to, and that is the shadow
+ * the ring is offset from. Measured there, on the same two models, per boundary
+ * vertex against the undecimated boundary:
+ *
+ *                          p50     p99     p99.9   worst
+ *     #673's relief       0.0d    1.0d    1.3d     1.5d  (7.4 um)
+ *     Oldman-splash       0.0d    1.0d    1.3d     5.0d  (25.0 um)
+ *
+ * 5 um is chosen against that measurement rather than against the nominal
+ * bound. Oldman's own scallop between adjacent passes — a 1.5875 mm ball at its
+ * 0.02 in micro-stepover — is 21.7 um, so even that model's worst single vertex
+ * sits at the finish the pass already leaves, and 99.9% of its surface is
+ * inside 6.5 um.
+ *
+ * Tightening does not buy what it looks like it should: at 2.5 um the worst case
+ * only improves to 5.1 um and 17.8 um, the operation costs 31% more, and the
+ * densest slice grows to 10,531 vertices, which spends most of the headroom
+ * under `DEFAULT_WATERLINE_SLICE_VERTEX_BUDGET`. Loosening falls off a cliff: at
+ * 10 um Oldman's worst case jumps to 294 um, because features start collapsing
+ * rather than merely shifting.
+ *
+ * It is expressed in mm and converted, because waterline runs in project units
+ * and `sliceDecimationTolerance`'s `clamp(r * 0.01, 0.002, 0.02)` — fine where
+ * it lives, since roughing re-expands the keep-out by the measured error — would
+ * mean 51-508 um on an inch project.
+ */
+export const WATERLINE_SLICE_DECIMATION_TOLERANCE_MM = 0.005
+
+/**
+ * Contour vertices one mesh slice may hand to Clipper before the operation is
+ * refused (issue #685).
+ *
+ * Decimation buys a large constant factor but not a complexity class, so this
+ * is the backstop for a mesh dense enough to blow through it. Measured through
+ * `generateFinishSurfaceWaterline` with decimation in place and this budget
+ * disabled, node v26.0.0 on an i7-8850H, two fixture families that agree:
+ *
+ *     densest slice   wall          CPU        source
+ *              649    3.2 s         4.1 s      Oldman-splash-final.camj (real)
+ *            4 001    3.2 s         4.6 s      tapered relief tube, sawtooth
+ *            8 001    9.8-16.0 s   11.4-12.2 s tapered relief tube, sawtooth
+ *            8 334    9.6 s        11.7 s      the mesh behind #673 (real)
+ *           16 001   40.4-151.3 s  43.6-68.1 s tapered relief tube, sawtooth
+ *           32 001  197.9-208.6 s 204.2-216.2 s tapered relief tube, sawtooth
+ *
+ * The synthetic tube and the real relief landing within 15% of each other at
+ * ~8 000 is the cross-validation #677 could not get, and it is why this number
+ * is trusted where that issue's island harness was not.
+ *
+ * **Deliberately per-slice, and the first draft of this was per-operation.** A
+ * cumulative count was tried first and does not work: the same real mesh spends
+ * 210 428 vertices in 6.8 s at a 0.005 in stepdown and 77 918 in 9.6 s at
+ * 0.02 in, because a finer stepdown gives the adaptive refinement less to
+ * insert. Meanwhile the tube spends 224 007 in 198 s. Any threshold that
+ * refuses the tube refuses the real file too. The vertex count of a *single*
+ * slice is what the superlinear `ClipperOffset.Execute` is charged for, and it
+ * is the quantity that orders the table above correctly.
+ *
+ * 12 000 is about the geometric mid-point of the densest usable row (8 334 real
+ * at 11.7 s) and the lowest unusable one (16 001 at 43.6-68.1 s), and
+ * interpolates to roughly 20 s. It is only 1.4x over the densest real mesh
+ * measured, which is tighter headroom than #677 has, and that is a property of
+ * this resolver rather than a choice: real relief work already sits at ten
+ * seconds here, so a ten-second refusal point is not available. A mesh twice
+ * that dense takes the better part of a minute, which is past where a browser's
+ * slow-script watchdog starts complaining — refusing it with an actionable
+ * message beats freezing the tab, which is #673's failure mode.
+ *
+ * The freeze itself is #675's to remove; this only bounds it.
+ */
+export const DEFAULT_WATERLINE_SLICE_VERTEX_BUDGET = 12_000
+
+/**
+ * Densest slice the operation has produced, checked as slices are built.
+ *
+ * Once `exceeded` is set every further mesh slice returns empty, which winds the
+ * level builds and the adaptive refinement down within one iteration instead of
+ * letting them run to completion on a mesh already known to be unbounded. The
+ * caller then refuses the whole operation rather than emitting a partial
+ * program built from the slices that happened to fit.
+ *
+ * `spent` is a diagnostic only — it is reported by `debugToolpath` and nothing
+ * is refused on it; see the budget constant for why it cannot be the instrument.
+ */
+interface WaterlineSliceBudget {
+  limit: number
+  spent: number
+  maxSlice: number
+  exceeded: boolean
+  /** Z of the slice that crossed the limit. */
+  exceededAtZ: number
+}
 
 interface XYPoint {
   x: number
@@ -237,13 +443,47 @@ function clipContourBoundariesAgainstRegion(
   return clipContourBoundariesByRegion(subjectPaths, clipPaths, subjectClosed, false)
 }
 
-function slicePolygonsToClipperPaths(slicePolygons: Array<Array<[number, number]>>): ClipperPath[] {
+/**
+ * Mesh cross-section at one Z, thinned to `decimationTolerance` and charged
+ * against the operation's vertex budget.
+ *
+ * Unlike `surfaceStepdown3d.ts`'s function of the same name there is no margin
+ * to re-expand by and no deviation to report: these contours are the cut path,
+ * not a keep-out, so the tolerance itself is the bound on the surface error and
+ * expanding the ring would gouge on one side while leaving a ridge on the other
+ * (issue #685).
+ *
+ * A tolerance of 0 disables thinning outright, which is what keeps a coarse or
+ * box-like cross-section byte-identical: RDP has no vertex to drop there, but
+ * skipping it also skips the ring rebuild.
+ */
+function slicePolygonsToClipperPaths(
+  slicePolygons: Array<Array<[number, number]>>,
+  decimationTolerance: number,
+  budget: WaterlineSliceBudget,
+  z: number,
+): ClipperPath[] {
   const paths = slicePolygons
     .filter((poly) => poly.length >= 3)
-    .map((poly) => toClipperPath(
-      normalizeWinding(poly.map(([x, y]) => ({ x, y })), false),
-      DEFAULT_CLIPPER_SCALE,
-    ))
+    .map((poly) => {
+      const ring = poly.map(([x, y]) => ({ x, y }))
+      const thinned = decimationTolerance > 0
+        ? simplifyClosedRing(ring, decimationTolerance).points
+        : ring
+      return toClipperPath(normalizeWinding(thinned, false), DEFAULT_CLIPPER_SCALE)
+    })
+  // Counted before the even-odd union rather than after it: the union is itself
+  // a Clipper boolean over these vertices, so a slice that unions down to
+  // nothing has still been paid for.
+  let sliceVerts = 0
+  for (const path of paths) sliceVerts += path.length
+  budget.spent += sliceVerts
+  if (sliceVerts > budget.maxSlice) budget.maxSlice = sliceVerts
+  if (!budget.exceeded && sliceVerts > budget.limit) {
+    budget.exceeded = true
+    budget.exceededAtZ = z
+    return []
+  }
   return unionClipperPathsEvenOdd(paths)
 }
 
@@ -307,6 +547,49 @@ interface WaterlineRefinementMetrics {
   hitPassLimit: boolean
 }
 
+/**
+ * State shared by the refinement's two passes (issue #698).
+ *
+ * The same walk runs twice: once with `dryRun` set, which prices every band and
+ * cap the refinement would fill and emits nothing, and once for real at the
+ * spacing that pricing chose. Pricing before emitting is the whole point — a
+ * band's share must not depend on how far down the model it sits.
+ *
+ * Repeating the walk is safe because it is deterministic: `processTipStack`
+ * branches only on sliced contours and `pathsAreRelatedForProjectedBand`, never
+ * on what was emitted, `upperPathHasHigherParent` reads the caller's coarse
+ * levels rather than the mutated copy, and every other piece of walk state is
+ * local to one call.
+ *
+ * The caches make the repeat close to free, and keep the slice budget honest:
+ * the projected slices are the only expensive thing the dry pass does, and
+ * memoizing them means each Z is sliced exactly once across both passes, which
+ * is what a single pass did.
+ */
+interface WaterlineRefinementPass {
+  dryRun: boolean
+  /** Total band/cap area the refinement would cover, in project units squared. */
+  demandArea: number
+  contourCache: Map<string, ClipperPath[]>
+  materialCache: Map<string, ClipperPath[]>
+}
+
+/** Net area of a Clipper path set in project units, holes subtracted. */
+function clipperPathsArea(paths: ClipperPath[]): number {
+  let area = 0
+  for (const path of paths) area += ClipperLib.Clipper.Area(path)
+  return Math.abs(area) / (DEFAULT_CLIPPER_SCALE * DEFAULT_CLIPPER_SCALE)
+}
+
+/** Machinable footprint of the model, in project units squared. */
+function heightMapFootprintArea(heightMap: HeightMap): number {
+  let cells = 0
+  for (let at = 0; at < heightMap.data.length; at += 1) {
+    if (Number.isFinite(heightMap.data[at])) cells += 1
+  }
+  return cells * heightMap.cellSize * heightMap.cellSize
+}
+
 interface WaterlineSuppressedPath {
   z: number
   path: ClipperPath
@@ -328,12 +611,17 @@ function buildWaterlineLevels(
   zLevels: number[],
   sliceAtZ: (z: number) => ClipperPath[],
   toolOffset: number,
+  budget: WaterlineSliceBudget,
 ): WaterlineLevelBuild {
   const levels: WaterlineLevel[] = []
   const sliceMaterialByZ = new Map<number, ClipperPath[]>()
   let shadow: ClipperPath[] = []
 
   for (const z of uniqueDescendingZLevels(zLevels)) {
+    // The shadow only grows, so every level past the budget costs more than the
+    // one that blew it. The caller refuses the operation outright; stopping here
+    // is what keeps the refusal cheap rather than arriving after the freeze.
+    if (budget.exceeded) break
     const slice = sliceAtZ(z)
     if (slice.length > 0) {
       shadow = shadow.length === 0
@@ -508,6 +796,10 @@ function generateProjectedWaterlineLevels(
   toolOffset: number,
   tipStepdownDistance: number,
   sliceProjectedAtZ: (z: number) => ClipperPath[],
+  isCriticalFloorZ: (z: number) => boolean,
+  projectTerminalCapsToTargetContact: boolean,
+  budget: WaterlineSliceBudget,
+  pass: WaterlineRefinementPass,
 ): WaterlineLevelBuild & { metrics: WaterlineRefinementMetrics; suppressedCoarsePaths: WaterlineSuppressedPath[] } {
   // Active intersecting-add footprints expanded by toolOffset, so projected
   // band/cap rings can be subtracted away from areas occupied by add features
@@ -543,6 +835,7 @@ function generateProjectedWaterlineLevels(
   let hitCap = false
   let hitPassLimit = false
   const emitLevel = (level: WaterlineLevel): boolean => {
+    if (budget.exceeded) return false
     if (insertedLevels >= WATERLINE_PROJECTED_MAX_TOTAL_RINGS) {
       hitCap = true
       return false
@@ -564,10 +857,102 @@ function generateProjectedWaterlineLevels(
   // emerged island found as an unmatched lower in the previous pair).
   const processedTipPaths = new Set<ClipperPath>()
 
+  // Memoized across both refinement passes so the dry pass costs no extra
+  // slicing and the slice vertex budget is charged exactly once per Z, as it
+  // was when the refinement ran only once (issue #698).
+  const zCacheKey = (z: number): string => z.toFixed(WATERLINE_ADAPTIVE_Z_KEY_DECIMALS)
   const projectedContourPathsAtZ = (z: number): ClipperPath[] => {
+    const key = zCacheKey(z)
+    const cached = pass.contourCache.get(key)
+    if (cached) return cached
     const slice = sliceProjectedAtZ(z)
-    if (slice.length === 0) return []
-    return clipRingsAgainstAdds(offsetClipperPaths(slice, toolOffset), z)
+    const contours = slice.length === 0
+      ? []
+      : clipRingsAgainstAdds(offsetClipperPaths(slice, toolOffset), z)
+    pass.contourCache.set(key, contours)
+    return contours
+  }
+  const projectedMaterialAtZ = (z: number): ClipperPath[] => {
+    const key = zCacheKey(z)
+    const cached = pass.materialCache.get(key)
+    if (cached) return cached
+    const material = sliceProjectedAtZ(z)
+    pass.materialCache.set(key, material)
+    return material
+  }
+
+  const emitProjectedCapTerminal = (path: ClipperPath, z: number): boolean => {
+    const center = clipperPathCentroid(path)
+    const terminalCapPaths = clipRingsAgainstAdds([path], z)
+    if (!pointInClipperPaths(terminalCapPaths, center)) return true
+    const terminalMaterial = projectedMaterialAtZ(z - waterlineLengthEpsilon)
+    if (!pointInClipperPaths(terminalMaterial, center)) return true
+
+    // The inward fill below sweeps the whole cap disc, so its cost is that
+    // disc's area at whatever spacing the allocator picks (issue #698).
+    if (pass.dryRun) {
+      if (projectTerminalCapsToTargetContact) pass.demandArea += clipperPathsArea(terminalCapPaths)
+      return true
+    }
+
+    // Tool-offset contours around a peak stop shrinking when their radius
+    // approaches the cutter radius. Fill that remaining disk at the requested
+    // micro-step before placing the cutter over the local maximum; otherwise
+    // the last offset ring and the center pass are separated by roughly one
+    // tool radius, leaving a flat crown on cone and nose tips.
+    if (projectTerminalCapsToTargetContact) {
+      if (!emitLevel({
+        z,
+        contourPaths: terminalCapPaths,
+        projectZAtPoint: () => z,
+        source: 'projectedCap',
+      })) return false
+
+      let stoppedByCollapse = false
+      for (let step = 1; step <= maxRingsPerBand; step += 1) {
+        const inward = clipRingsAgainstAdds(
+          offsetClipperPaths([path], -(step * stepoverDistance)),
+          z,
+        )
+        if (inward.length === 0) {
+          stoppedByCollapse = true
+          break
+        }
+        if (!emitLevel({
+          z,
+          contourPaths: inward,
+          projectZAtPoint: () => z,
+          source: 'projectedCap',
+        })) return false
+      }
+      if (!stoppedByCollapse) hitPassLimit = true
+    }
+
+    // Keep the terminal move as a tiny closed pass rather than adding a
+    // special single-point move to the shared toolpath model.
+    const centerX = Math.round(center.x * DEFAULT_CLIPPER_SCALE)
+    const centerY = Math.round(center.y * DEFAULT_CLIPPER_SCALE)
+    const terminalRadius = Math.max(
+      2,
+      Math.round(waterlineLengthEpsilon * DEFAULT_CLIPPER_SCALE),
+    )
+    const terminalPath: ClipperPath = [
+      { X: centerX, Y: centerY - terminalRadius },
+      { X: centerX + terminalRadius, Y: centerY + terminalRadius },
+      { X: centerX - terminalRadius, Y: centerY + terminalRadius },
+    ]
+    const clippedTerminalPaths = clipRingsAgainstAdds(
+      intersectClipperPaths([terminalPath], [path]),
+      z,
+    ).filter((candidate) => candidate.length >= 3)
+    if (clippedTerminalPaths.length === 0) return true
+
+    return emitLevel({
+      z,
+      contourPaths: clippedTerminalPaths,
+      projectZAtPoint: () => z,
+      source: 'projectedCap',
+    })
   }
 
   const emitProjectedBandFill = (
@@ -584,6 +969,15 @@ function generateProjectedWaterlineLevels(
 
     const bandPaths = differenceClipperPaths([lowerPath], matchedUpperPaths)
     if (bandPaths.length === 0) return true
+
+    // Pricing pass: a band is charged its own area, because filling it costs
+    // `area / spacing` of path whatever the spacing turns out to be. Nothing is
+    // emitted and the per-ring offsets below — the expensive part — are skipped
+    // entirely (issue #698).
+    if (pass.dryRun) {
+      pass.demandArea += clipperPathsArea(bandPaths)
+      return true
+    }
 
     let stoppedByCollapse = false
     for (let step = 1; step <= maxRingsPerBand; step += 1) {
@@ -649,6 +1043,7 @@ function generateProjectedWaterlineLevels(
             'projectedCap',
             waterlineLengthEpsilon,
           )) return false
+          if (!emitProjectedCapTerminal(activePath.path, nextZ)) return false
         }
         break
       }
@@ -669,6 +1064,7 @@ function generateProjectedWaterlineLevels(
             'projectedCap',
             waterlineLengthEpsilon,
           )) return false
+          if (!emitProjectedCapTerminal(activePath.path, nextZ)) return false
           continue
         }
         if (!emitProjectedBandFill(
@@ -688,6 +1084,12 @@ function generateProjectedWaterlineLevels(
       if (nextActive.length === 0) break
       active = nextActive
       currentZ = nextZ
+    }
+
+    if (currentZ >= peakZ - waterlineLengthEpsilon) {
+      for (const activePath of active) {
+        if (!emitProjectedCapTerminal(activePath.path, peakZ)) return false
+      }
     }
 
     return true
@@ -738,11 +1140,29 @@ function generateProjectedWaterlineLevels(
       const matchedLowerArea = matchedLowerPath
         ? Math.abs(ClipperLib.Clipper.Area(matchedLowerPath))
         : 0
+      // Nothing above covers a ring at a top, and the region inside a topmost
+      // contour is filled by the tip stack or by nothing at all —
+      // `emitProjectedBandFill` only ever covers the annulus *between* two
+      // contours. So what a top looks like has to be recognised here, and there
+      // are two shapes of it that no single test sees.
+      //
+      // A peak — a cone, a nose, a dome apex — shrinks fast as Z rises, and
+      // carries no horizontal triangle at all, so only the area ratio finds it.
       const isShrinkingFromLower = matchedLowerPath
         ? matchedLowerArea > upperSignedArea * 1.3
         : false
+      // A plateau is the opposite: it does not shrink, which is why the ratio
+      // alone left every flat top in the model unmachined (issue #699). The
+      // hills fixture's largest clamped dome is 6.82 mm across at its top
+      // against 7.16 mm one stepdown down, a ratio of 1.10 against the 1.3 the
+      // gate wanted, and its whole face went uncut. `criticalWaterlineFloorZs`
+      // already answers this half: it keeps a Z only when its flat area clears
+      // `PI * r^2`, the bound below which the cutter cannot stand on the plateau
+      // at all, so a top too small to reach still gets nothing and #682/#685's
+      // reachability rule is inherited rather than worked around.
       const isLocalTop = forcedLocalTopPaths.has(upperPath)
-        || (!upperPathHasHigherParent(upperPath, higher) && isShrinkingFromLower)
+        || (!upperPathHasHigherParent(upperPath, higher)
+          && (isShrinkingFromLower || isCriticalFloorZ(upper.z)))
       if (!isLocalTop) continue
 
       processedTipPaths.add(upperPath)
@@ -922,13 +1342,23 @@ function movesAreCollinear3D(a: ToolpathMove, b: ToolpathMove, epsilon: number):
   return dot >= -epsilon
 }
 
-function simplifyContiguousCutMoves(moves: ToolpathMove[]): ToolpathMove[] {
+/**
+ * Merge adjacent collinear cut moves, dropping zero-length ones.
+ *
+ * Exported for its own tests (issue #393): its generator emits no angles today,
+ * so the angle rules below cannot be reached through `generateFinishSurfaceWaterline`
+ * — but a rotary toolpath fed through here must not lose a turn.
+ */
+export function simplifyContiguousCutMoves(moves: ToolpathMove[]): ToolpathMove[] {
   if (moves.length < 2) return moves
   const epsilon = 1e-6
   const simplified: ToolpathMove[] = []
 
   for (const move of moves) {
-    if (move.kind === 'cut' && pointDistance3D(move.from, move.to) <= epsilon) {
+    // A zero-XYZ-length cut is dropped as nothing happening — but a move whose
+    // ends differ in angle is the stock turning, which is real motion even at a
+    // single point (issue #393). Absent is a value, so absent vs 0 counts.
+    if (move.kind === 'cut' && move.from.a === move.to.a && pointDistance3D(move.from, move.to) <= epsilon) {
       continue
     }
 
@@ -937,6 +1367,12 @@ function simplifyContiguousCutMoves(moves: ToolpathMove[]): ToolpathMove[] {
       last
       && last.kind === 'cut'
       && move.kind === 'cut'
+      // Merging rewrites `last.to` with `move.to`, which would erase the angle
+      // the merged span turns through. Only angle-free cuts merge (issue #393).
+      && last.from.a === undefined
+      && last.to.a === undefined
+      && move.from.a === undefined
+      && move.to.a === undefined
       && movesAreContiguous(last, move, epsilon)
       && movesAreCollinear3D(last, move, epsilon)
       && last.source === move.source
@@ -1026,24 +1462,30 @@ export function snapClosedContourEntryToAnchor(
   return [{ x: anchor.x, y: anchor.y }, ...contour.slice(1)]
 }
 
+/**
+ * A projected ring's cut moves, Z per vertex from `zAtPoint`. Where two
+ * vertices straddle a cliff the straight move between them would cut across
+ * it, so the ring is refined there first (issue #938): on a guitar top one
+ * such move dropped 0.6" into a cavity over 0.165" and cut 0.45" into its edge.
+ */
 function toProjectedCutMoves(
   contour: Array<{ x: number; y: number }>,
   closed: boolean,
   zAtPoint: (point: { x: number; y: number }) => number,
+  cellSize: number,
   source?: string,
 ): ToolpathMove[] {
   if (contour.length < 2) return []
-  const sequence = closed ? [...contour, contour[0]] : contour
+  const lifted = refineSurfacePathAtCliffs(
+    contour.map((point) => ({ x: point.x, y: point.y, z: zAtPoint(point) })),
+    (x, y) => zAtPoint({ x, y }),
+    cellSize,
+    closed,
+  )
+  const sequence = closed ? [...lifted, lifted[0]] : lifted
   const moves: ToolpathMove[] = []
   for (let i = 0; i + 1 < sequence.length; i += 1) {
-    const fromPoint = sequence[i]
-    const toPoint = sequence[i + 1]
-    moves.push({
-      kind: 'cut',
-      from: { x: fromPoint.x, y: fromPoint.y, z: zAtPoint(fromPoint) },
-      to: { x: toPoint.x, y: toPoint.y, z: zAtPoint(toPoint) },
-      source,
-    })
+    moves.push({ kind: 'cut', from: sequence[i], to: sequence[i + 1], source })
   }
   return moves
 }
@@ -1120,20 +1562,42 @@ export interface RelatedSubtractFeature {
   topZ: number
 }
 
+/**
+ * Refuse the operation rather than emit a program built from whichever slices
+ * happened to fit inside the budget (issue #685).
+ */
+function refuseMeshTooDense(
+  budget: WaterlineSliceBudget,
+  warnings: ToolpathWarning[],
+): { moves: ToolpathMove[]; stepLevels: Set<number> } {
+  warnings.push({
+    code: 'surface3dMeshTooDense',
+    params: {
+      z: budget.exceededAtZ.toFixed(4),
+      vertices: budget.maxSlice.toLocaleString(),
+      budget: budget.limit.toLocaleString(),
+    },
+  })
+  return { moves: [], stepLevels: new Set<number>() }
+}
+
 export function generateFinishSurfaceWaterline(
   project: Project,
   operation: Operation,
   regionFeatures: SketchFeature[],
   tool: NormalizedTool,
   stepLevels: number[],
-  stlData: { positions: Float32Array; index: Uint32Array; sliceIndex?: unknown },
+  surface: FinishModelSurface,
   safeZ: number,
   effectiveBottom: number,
   modelTopZ: number,
-  warnings: string[],
+  warnings: ToolpathWarning[],
   intersectingAdds: IntersectingAddFeature[] = [],
   modelSilhouettePaths: ClipperPath[] = [],
   relatedSubtracts: RelatedSubtractFeature[] = [],
+  criticalFloorZs: Set<number> = new Set(),
+  retainedCheck: RetainedMaterialCheck | null = null,
+  stockFloor = -Infinity,
 ): { moves: ToolpathMove[]; stepLevels: Set<number> } {
   const radialLeave = Math.max(0, operation.stockToLeaveRadial)
   const toolOffset = tool.radius + radialLeave
@@ -1141,10 +1605,12 @@ export function generateFinishSurfaceWaterline(
   const stepoverRatio = operation.stepover ?? 0.5
   const waterlineLengthEpsilon = convertLength(WATERLINE_LENGTH_EPSILON_MM, 'mm', project.meta.units)
   const autoStepoverDistance = stepoverRatio * tool.diameter
+  const scallopSpacing = finishScallopSpacing(operation, tool)
   const stepoverDistance = Math.max(
-    operation.waterlineMicroStepover && operation.waterlineMicroStepover > 0
+    scallopSpacing
+      ?? (operation.waterlineMicroStepover && operation.waterlineMicroStepover > 0
       ? operation.waterlineMicroStepover
-      : autoStepoverDistance,
+      : autoStepoverDistance),
     waterlineLengthEpsilon,
   )
   const refinementGapThreshold = Math.max(
@@ -1153,28 +1619,53 @@ export function generateFinishSurfaceWaterline(
       : stepoverDistance,
     waterlineLengthEpsilon,
   )
-  const maxRingsPerBand = Math.max(
-    1,
-    Math.min(
-      WATERLINE_PROJECTED_MAX_TOTAL_RINGS,
-      Math.floor(
-        operation.waterlineMaxRingsPerBand && operation.waterlineMaxRingsPerBand > 0
-          ? operation.waterlineMaxRingsPerBand
-          : WATERLINE_PROJECTED_MAX_RINGS_PER_BAND,
-      ),
-    ),
-  )
+  // Rings per band is a loop guard, not an allocator: the coverage budget below
+  // bounds what the refinement costs, so this only has to stop an offset loop
+  // that never collapses. It was a fixed 96, which reproduced #698's own bug one
+  // level down — a fixed *count* at half the spacing reaches half as far, so the
+  // widest bands lost coverage as Adaptive spacing got finer (14.3 % of the
+  // hills fixture's flat area never cut at 0.30 mm, 14.6 % at 0.15 mm, with the
+  // global budget already fixed). Expressed as a reach it cannot: a band may be
+  // refined across the whole model whatever the spacing.
+  const userMaxRingsPerBand = operation.waterlineMaxRingsPerBand && operation.waterlineMaxRingsPerBand > 0
+    ? Math.floor(operation.waterlineMaxRingsPerBand)
+    : 0
   const tipStepdownDistance = Math.max(
     operation.waterlineTipStepdown && operation.waterlineTipStepdown > 0
       ? operation.waterlineTipStepdown
-      : operation.stepdown / 2,
+      : (finishScallopWaterlineStepdown(operation, tool) ?? operation.stepdown) / 2,
     waterlineLengthEpsilon,
   )
   const adaptiveRefinementEnabled = operation.waterlineAdaptiveRefinement ?? true
 
   const regionMask = buildRegionMask(regionFeatures)
+  // Build the composite allowed area for pre-generation contour clipping.
+  // The waterline rings are tool-centre paths (already offset by toolOffset
+  // from the mesh surface), so both polarities dilate the region mask entries
+  // by toolOffset = tool.radius + stockToLeaveRadial — exactly the
+  // `resolveRegionDomainCentre` contract: the resolver supplies the clearance
+  // itself and constrains the result to the model silhouette, so coverage
+  // over-reach can never introduce a cut the unmasked operation would not
+  // have made (see planning/REGION_FEATURE_SEMANTICS.md).
+  const compositeAllowedForRegion: ClipperPath[] | null = regionMask
+    ? resolveRegionDomainCentre(modelSilhouettePaths, regionMask, toolOffset)
+    : null
+  // Every target model, as one surface (issue #934).
+  const stlData = surface.mesh
   const sliceIndex = getMeshSliceIndex(stlData as Parameters<typeof getMeshSliceIndex>[0])
   const sliceSampleEpsilon = Math.max(Math.abs(modelTopZ - effectiveBottom) * 1e-6, 1e-6)
+  const sliceDecimationTolerance = convertLength(
+    WATERLINE_SLICE_DECIMATION_TOLERANCE_MM,
+    'mm',
+    project.meta.units,
+  )
+  const sliceBudget: WaterlineSliceBudget = {
+    limit: DEFAULT_WATERLINE_SLICE_VERTEX_BUDGET,
+    spent: 0,
+    maxSlice: 0,
+    exceeded: false,
+    exceededAtZ: 0,
+  }
 
   const targetFeatureIds = new Set(
     operation.target.source === 'features' ? operation.target.featureIds : [],
@@ -1186,19 +1677,16 @@ export function generateFinishSurfaceWaterline(
   for (const add of intersectingAdds) targetFeatureIds.add(add.feature.id)
 
   if (operation.debugToolpath) {
-    warnings.push(
-      `Debug: waterline mode, adaptive=${adaptiveRefinementEnabled ? 'on' : 'off'}, ` +
+    warnings.push({ code: 'debug', params: { text: `Debug: waterline mode, adaptive=${adaptiveRefinementEnabled ? 'on' : 'off'}, ` +
       `spacing=${stepoverDistance.toFixed(4)}, triggerGap=${refinementGapThreshold.toFixed(4)}, ` +
       `tipStepdown=${tipStepdownDistance.toFixed(4)}, ` +
-      `maxRingsPerBand=${maxRingsPerBand}, epsilon=${waterlineLengthEpsilon.toFixed(6)}, ` +
-      `toolOffset=${toolOffset.toFixed(4)}`,
-    )
-    warnings.push(
-      `Debug: intersectingAdds=${intersectingAdds.length} ` +
+      `maxRingsPerBand=${userMaxRingsPerBand > 0 ? userMaxRingsPerBand : 'auto'}, ` +
+      `epsilon=${waterlineLengthEpsilon.toFixed(6)}, ` +
+      `toolOffset=${toolOffset.toFixed(4)}` } })
+    warnings.push({ code: 'debug', params: { text: `Debug: intersectingAdds=${intersectingAdds.length} ` +
       `[${intersectingAdds.map((a) => `${a.feature.name}:z=${a.bottomZ.toFixed(2)}..${a.topZ.toFixed(2)}`).join(', ')}], ` +
       `relatedSubtracts=${relatedSubtracts.length} ` +
-      `[${relatedSubtracts.map((s) => `z=${s.bottomZ.toFixed(2)}..${s.topZ.toFixed(2)}`).join(', ')}]`,
-    )
+      `[${relatedSubtracts.map((s) => `z=${s.bottomZ.toFixed(2)}..${s.topZ.toFixed(2)}`).join(', ')}]` } })
   }
 
   // Mesh top extracted from the slice index domain — separate from the
@@ -1207,6 +1695,10 @@ export function generateFinishSurfaceWaterline(
   const meshTopZ = modelTopZ
 
   const sliceMeshOnlyAtZ = (z: number): ClipperPath[] => {
+    // Past the budget every slice is empty, so the level builds and the adaptive
+    // refinement wind down instead of running to completion on a mesh the
+    // operation is already going to refuse.
+    if (sliceBudget.exceeded) return []
     // Skip the mesh slice entirely above the mesh top; the slicer would return
     // empty anyway but the clamp below would force it to the top silhouette.
     if (z > meshTopZ + sliceSampleEpsilon) return []
@@ -1219,7 +1711,9 @@ export function generateFinishSurfaceWaterline(
       ? Math.max(effectiveBottom + sliceSampleEpsilon, meshTopZ - sliceSampleEpsilon)
       : Math.min(meshTopZ - sliceSampleEpsilon, Math.max(effectiveBottom + sliceSampleEpsilon, z + sliceSampleEpsilon))
     const polygons = sliceMeshAtZ(sliceIndex, clampedZ)
-    return polygons.length === 0 ? [] : slicePolygonsToClipperPaths(polygons)
+    return polygons.length === 0
+      ? []
+      : slicePolygonsToClipperPaths(polygons, sliceDecimationTolerance, sliceBudget, clampedZ)
   }
 
   const sliceAtZ = (z: number): ClipperPath[] => {
@@ -1230,7 +1724,7 @@ export function generateFinishSurfaceWaterline(
     const addPaths: ClipperPath[] = []
     for (const add of intersectingAdds) {
       if (z > add.topZ + 1e-9 || z < add.bottomZ - 1e-9) continue
-      addPaths.push(...add.paths)
+      appendAll(addPaths, add.paths)
     }
     if (addPaths.length === 0) return meshPaths
     if (meshPaths.length === 0) return unionClipperPaths(addPaths)
@@ -1290,11 +1784,14 @@ export function generateFinishSurfaceWaterline(
       : subtractMask
   }
 
-  const coarseLevelBuild = buildWaterlineLevels(stepLevels, sliceAtZ, toolOffset)
+  const coarseLevelBuild = buildWaterlineLevels(stepLevels, sliceAtZ, toolOffset, sliceBudget)
   const projectedSliceAtZ = intersectingAdds.length > 0 ? sliceMeshOnlyAtZ : sliceAtZ
   const projectedInputBuild = intersectingAdds.length > 0
-    ? buildWaterlineLevels(stepLevels, projectedSliceAtZ, toolOffset)
+    ? buildWaterlineLevels(stepLevels, projectedSliceAtZ, toolOffset, sliceBudget)
     : coarseLevelBuild
+  // Refuse before the height map, the adaptive refinement and the move
+  // emission, all of which scale with what the level build just produced.
+  if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
 
   // Build (or reuse) the mesh heightmap for intersecting-add plunge/split
   // safety later in this function. Cell size mirrors the parallel-finish
@@ -1309,19 +1806,109 @@ export function generateFinishSurfaceWaterline(
     heightMapBbox,
     heightMapCellSize,
   )
+  const slopeMask = buildSurfaceSlopeDomain(operation, baseHeightMap,
+    (x, y) => safeToolTipZAt(x, y, baseHeightMap, tool), warnings)
+  const slopeDomain = slopeMask === null ? null
+    : intersectSurfaceSlopeDomain(compositeAllowedForRegion ?? modelSilhouettePaths, slopeMask)
+  if (slopeDomain !== null && slopeDomain.length === 0) {
+    if (!warnings.some((warning) => warning.code === 'finishSlopeEmpty')) warnings.push({ code: 'finishSlopeEmpty' })
+    return { moves: [], stepLevels: new Set() }
+  }
   const safetyHeightMap = heightMapWithIntersectingAddTops(baseHeightMap, intersectingAdds)
-  const projectedLevelBuild = adaptiveRefinementEnabled && regionFeatures.length === 0
-    ? generateProjectedWaterlineLevels(
-        projectedInputBuild,
-        stepoverDistance,
-        refinementGapThreshold,
-        maxRingsPerBand,
-        waterlineLengthEpsilon,
-        intersectingAdds,
-        toolOffset,
-        tipStepdownDistance,
-        projectedSliceAtZ,
-      )
+  const linkInSlopeDomain = slopeDomain === null ? null : createSurfaceDomainLinkCheck(slopeDomain)
+  const slopeSafeLink = linkInSlopeDomain === null ? undefined : (from: ToolpathPoint, to: ToolpathPoint): boolean => {
+    if (!linkInSlopeDomain(from, to)) return false
+    const steps = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y) / (heightMapCellSize / 2)))
+    for (let sample = 0; sample <= steps; sample += 1) {
+      const t = sample / steps
+      const required = safeToolTipZAt(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, safetyHeightMap, tool)
+      if (from.z + (to.z - from.z) * t + waterlineLengthEpsilon < required) return false
+    }
+    return true
+  }
+  const shouldProjectToTargetContact = radialLeave <= 1e-9
+    && operation.stockToLeaveAxial <= 1e-9
+  const targetToolTipZCache = new Map<string, number>()
+  const targetToolTipZAtPoint = (point: XYPoint): number => {
+    const key = `${point.x.toFixed(6)},${point.y.toFixed(6)}`
+    const cached = targetToolTipZCache.get(key)
+    if (cached !== undefined) return cached
+    const z = safeToolTipZAt(point.x, point.y, baseHeightMap, tool)
+    targetToolTipZCache.set(key, z)
+    return z
+  }
+  const surfaceZAtPoint = (point: XYPoint): number => {
+    const col = Math.floor((point.x - safetyHeightMap.originX) / safetyHeightMap.cellSize)
+    const row = Math.floor((point.y - safetyHeightMap.originY) / safetyHeightMap.cellSize)
+    if (
+      col < 0
+      || col >= safetyHeightMap.width
+      || row < 0
+      || row >= safetyHeightMap.height
+    ) return Number.NEGATIVE_INFINITY
+    return safetyHeightMap.data[row * safetyHeightMap.width + col]
+  }
+  // Adaptive refinement, priced then filled (issue #698). The first pass walks
+  // the whole level list and charges every band and cap the area it would have
+  // to cover, emitting nothing; the second runs at the spacing that pricing
+  // chose. Allocating from a total known in advance is what stops a band's
+  // share depending on where it sits in the model — the previous bound was a
+  // global ring counter spent from the top down, so the flats at the bottom got
+  // whatever the hills above them had left, which was nothing.
+  const refinementEnabled = adaptiveRefinementEnabled && regionFeatures.length === 0
+  const refinementPass: WaterlineRefinementPass = {
+    dryRun: true,
+    demandArea: 0,
+    contourCache: new Map<string, ClipperPath[]>(),
+    materialCache: new Map<string, ClipperPath[]>(),
+  }
+  // A band can be no wider than the model, so the reach that can never truncate
+  // a real band is the footprint's diagonal (issue #698).
+  const refinementReach = Math.hypot(
+    heightMapBbox.maxX - heightMapBbox.minX,
+    heightMapBbox.maxY - heightMapBbox.minY,
+  )
+  const bandRingLimit = (spacing: number): number => Math.max(1, Math.min(
+    WATERLINE_PROJECTED_MAX_TOTAL_RINGS,
+    userMaxRingsPerBand > 0 ? userMaxRingsPerBand : Math.ceil(refinementReach / spacing),
+  ))
+  // Zs carrying horizontal model surface the cutter can actually reach, which
+  // is what tells a tip apart from a continuing wall (issue #699). Keyed the
+  // same way `uniqueDescendingZLevels` dedupes the ladder, so a critical floor
+  // that merged with a stepdown one bit away is still recognised at the level
+  // that survived.
+  const criticalFloorZKeys = new Set([...criticalFloorZs].map(waterlineZKey))
+  const isCriticalFloorZ = (z: number): boolean => criticalFloorZKeys.has(waterlineZKey(z))
+  const buildRefinement = (
+    spacing: number,
+    activePass: WaterlineRefinementPass,
+  ): ReturnType<typeof generateProjectedWaterlineLevels> => generateProjectedWaterlineLevels(
+    projectedInputBuild,
+    spacing,
+    refinementGapThreshold,
+    bandRingLimit(spacing),
+    waterlineLengthEpsilon,
+    intersectingAdds,
+    toolOffset,
+    tipStepdownDistance,
+    projectedSliceAtZ,
+    isCriticalFloorZ,
+    shouldProjectToTargetContact,
+    sliceBudget,
+    activePass,
+  )
+  const refinementFootprintArea = heightMapFootprintArea(baseHeightMap)
+  const refinementBudgetArea = WATERLINE_REFINEMENT_COVERAGE * refinementFootprintArea
+  let effectiveStepover = stepoverDistance
+  if (refinementEnabled && refinementBudgetArea > 0) {
+    buildRefinement(stepoverDistance, refinementPass)
+    if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
+    if (refinementPass.demandArea > refinementBudgetArea) {
+      effectiveStepover = stepoverDistance * (refinementPass.demandArea / refinementBudgetArea)
+    }
+  }
+  const projectedLevelBuild = refinementEnabled
+    ? buildRefinement(effectiveStepover, { ...refinementPass, dryRun: false, demandArea: 0 })
     : null
   const coarseLevelsWithSuppressedCaps = projectedLevelBuild
     ? suppressProjectedCoarsePaths(
@@ -1351,7 +1938,8 @@ export function generateFinishSurfaceWaterline(
           hitPassLimit: false,
         },
       }
-  const waterlineLevels = refinedLevelBuild.levels
+  if (sliceBudget.exceeded) return refuseMeshTooDense(sliceBudget, warnings)
+  const waterlineLevels = refinedLevelBuild.levels.filter((level) => level.z >= stockFloor)
   // Slice material at each level — kept around so we can geometrically classify
   // each ring as tool-inside (pocket cavity, centroid in empty space) vs
   // tool-outside (around a bump or outer wall, centroid in solid material).
@@ -1359,25 +1947,47 @@ export function generateFinishSurfaceWaterline(
   // winding, which can flip during open-path difference.
   const sliceMaterialByZ = refinedLevelBuild.sliceMaterialByZ
 
+  // The refinement budget is a real bound on the surface produced, so it says so
+  // out loud rather than in a `debug` line nobody has switched on (issue #698).
+  if (effectiveStepover > stepoverDistance * (1 + 1e-9)) {
+    warnings.push({
+      code: 'waterlineRefinementCoarsened',
+      params: {
+        requested: stepoverDistance.toFixed(4),
+        effective: effectiveStepover.toFixed(4),
+      },
+    })
+  }
+  if (refinedLevelBuild.metrics.hitCap) {
+    warnings.push({
+      code: 'waterlineRefinementTruncated',
+      params: { rings: WATERLINE_PROJECTED_MAX_TOTAL_RINGS.toLocaleString() },
+    })
+  }
+
   if (operation.debugToolpath) {
+    warnings.push({ code: 'debug', params: { text: `Debug: waterline refinement demand ` +
+      `${refinementPass.demandArea.toFixed(2)} (${(refinementPass.demandArea / Math.max(refinementFootprintArea, 1e-9)).toFixed(2)}x footprint) ` +
+      `against a budget of ${refinementBudgetArea.toFixed(2)} ` +
+      `(${WATERLINE_REFINEMENT_COVERAGE}x a ${refinementFootprintArea.toFixed(2)} footprint), ` +
+      `spacing ${stepoverDistance.toFixed(4)} -> ${effectiveStepover.toFixed(4)}` } })
+    warnings.push({ code: 'debug', params: { text: `Debug: waterline densest slice ${sliceBudget.maxSlice} of a ` +
+      `${sliceBudget.limit} vertex budget (${sliceBudget.spent} contour vertices over the whole operation) ` +
+      `at a ${sliceDecimationTolerance.toFixed(6)} decimation tolerance` } })
     const metrics = refinedLevelBuild.metrics
-    warnings.push(
-      `Debug: adaptive waterline inserted ${metrics.insertedLevels} projected rings (${coarseLevelBuild.levels.length} coarse levels → ${waterlineLevels.length} projected levels), ` +
-      `maxGap=${metrics.maxObservedGap.toFixed(4)}, threshold=${metrics.gapThreshold.toFixed(4)}, spacing=${metrics.microStepover.toFixed(4)}`,
-    )
+    warnings.push({ code: 'debug', params: { text: `Debug: adaptive waterline inserted ${metrics.insertedLevels} projected rings (${coarseLevelBuild.levels.length} coarse levels → ${waterlineLevels.length} projected levels), ` +
+      `maxGap=${metrics.maxObservedGap.toFixed(4)}, threshold=${metrics.gapThreshold.toFixed(4)}, spacing=${metrics.microStepover.toFixed(4)}` } })
     if (!adaptiveRefinementEnabled) {
-      warnings.push('Debug: adaptive waterline skipped because adaptive refinement is disabled')
+      warnings.push({ code: 'debug', params: { text: 'Debug: adaptive waterline skipped because adaptive refinement is disabled' } })
     }
     if (regionFeatures.length > 0) {
-      warnings.push('Debug: adaptive waterline skipped because region-filtered waterline clipping must not emit boundary contours')
+      warnings.push({ code: 'debug', params: { text: 'Debug: adaptive waterline skipped because region-filtered waterline clipping must not emit boundary contours' } })
     }
     if (intersectingAdds.length > 0 && metrics.insertedLevels > 0) {
-      warnings.push('Debug: adaptive waterline projected bands were generated from mesh slices only; add-wall contours remain coarse')
+      warnings.push({ code: 'debug', params: { text: 'Debug: adaptive waterline projected bands were generated from mesh slices only; add-wall contours remain coarse' } })
     }
     if (metrics.hitCap || metrics.hitPassLimit) {
-      warnings.push(
-        `Debug: adaptive waterline stopped before all gaps were accepted (${metrics.hitCap ? 'insert cap' : 'pass limit'})`,
-      )
+      warnings.push({ code: 'debug', params: { text: `Debug: adaptive waterline stopped before all gaps were accepted (${metrics.hitCap ? 'insert cap' : 'pass limit'})` } })
     }
   }
 
@@ -1475,15 +2085,38 @@ export function generateFinishSurfaceWaterline(
       .sort((a, b) => a.z - b.z)
     cluster.splice(0, cluster.length, ...realWaterlines, ...projectedFills)
   }
+  // A terminal cap can be much smaller than the surrounding rings and thus
+  // form its own XY cluster. Keep every cluster with a real waterline ahead
+  // of projected-only clusters so adaptive fill remains a finishing step.
+  clusters.sort((a, b) => {
+    const aProjectedOnly = a.every((entry) => Boolean(entry.source))
+    const bProjectedOnly = b.every((entry) => Boolean(entry.source))
+    return Number(aProjectedOnly) - Number(bProjectedOnly)
+  })
 
-  const machiningEnvelopePaths = unionClipperPaths(
-    contourClipEnvelope
-      ? intersectClipperPaths(
-          waterlineLevels.flatMap((level) => level.contourPaths),
-          contourClipEnvelope,
-        )
-      : waterlineLevels.flatMap((level) => level.contourPaths),
+  // Every ring of every level in one union: about a third of the operation on
+  // LP-carved-top, and read only when a non-target add or model feature is
+  // active. Built on first use, at most once (issue #926).
+  let machiningEnvelopePaths: ClipperPath[] | null = null
+  const machiningEnvelope = (): ClipperPath[] => {
+    machiningEnvelopePaths ??= unionClipperPaths(
+      contourClipEnvelope
+        ? intersectClipperPaths(
+            waterlineLevels.flatMap((level) => level.contourPaths),
+            contourClipEnvelope,
+          )
+        : waterlineLevels.flatMap((level) => level.contourPaths),
+    )
+    return machiningEnvelopePaths
+  }
+  // Name the clamps that actually ate into this operation, the same way the 2D
+  // generators do. Judged at the deepest level the rings reach, against the
+  // silhouette they are cut from: a clamp above every ring blocks nothing.
+  appendClampBlockedWarnings(
+    warnings,
+    clampsBlockingArea(project, modelSilhouettePaths, { z: effectiveBottom, expansion: toolOffset }),
   )
+
   const protectedPathsByZ = new Map<string, ClipperPath[]>()
   const protectedPathsAtZ = (z: number): ClipperPath[] => {
     const key = z.toFixed(6)
@@ -1497,16 +2130,18 @@ export function generateFinishSurfaceWaterline(
       tabExpansion: tool.radius,
       clampExpansion: tool.radius,
       includeTabs: false,
-      machiningEnvelopePaths: machiningEnvelopePaths.length > 0 ? machiningEnvelopePaths : undefined,
+      machiningEnvelopePaths: machiningEnvelope,
+      // A neighbour stands in the way from its top down: only inside its own
+      // span, a level below its bottom cut under it and the flutes cut up
+      // into it (issue #934).
+      protectBelowBottom: true,
     })
     protectedPathsByZ.set(key, paths)
     return paths
   }
 
   if (operation.debugToolpath) {
-    warnings.push(
-      `Debug: ${waterlineLevels.length} waterline levels → ${allRingEntries.length} rings → ${clusters.length} columns`,
-    )
+    warnings.push({ code: 'debug', params: { text: `Debug: ${waterlineLevels.length} waterline levels → ${allRingEntries.length} rings → ${clusters.length} columns` } })
   }
 
   const allMoves: ToolpathMove[] = []
@@ -1585,9 +2220,18 @@ export function generateFinishSurfaceWaterline(
       let emittedRingCut = false
       const protectionQueryZ = ringEntry.z
       const protectedAtLevel = protectedPathsAtZ(protectionQueryZ)
-      const envelopeClippedRaw = contourClipEnvelope
-        ? clipContourBoundariesToRegion([ringEntry.path], contourClipEnvelope)
+      // Pre-generation region mask: clip the closed contour ring to keep
+      // only the parts inside the composite allowed area.
+      const regionClipped = compositeAllowedForRegion
+        ? clipContourBoundariesToRegion([ringEntry.path], compositeAllowedForRegion)
         : { paths: [ringEntry.path], closed: [true] }
+      if (regionClipped.paths.length === 0) {
+        previousRingHadCut = false
+        continue
+      }
+      const envelopeClippedRaw = contourClipEnvelope
+        ? clipContourBoundariesToRegion(regionClipped.paths, contourClipEnvelope)
+        : regionClipped
       const envelopeClipped = contourClipEnvelope
         ? trimOpenContourCaps(
             envelopeClippedRaw.paths,
@@ -1629,7 +2273,7 @@ export function generateFinishSurfaceWaterline(
       // the resulting OPEN polyline segments break around the protected region
       // — the tool then traces each segment with a retract between them, never
       // dipping into protected material and never chord-cutting across it.
-      const { paths: clippedPaths, closed: pathClosed } = protectedAtLevel.length > 0
+      const protectedClipped = protectedAtLevel.length > 0
         ? clipContourBoundariesAgainstRegion(
             machiningClippedTrimmed.paths,
             protectedAtLevel,
@@ -1637,6 +2281,9 @@ export function generateFinishSurfaceWaterline(
           )
         : machiningClippedTrimmed
 
+      // Clip last, preserving open flags through all existing protection.
+      const { paths: clippedPaths, closed: pathClosed } = slopeDomain === null ? protectedClipped
+        : clipContourBoundariesByRegion(protectedClipped.paths, slopeDomain, protectedClipped.closed, true)
       if (clippedPaths.length === 0) {
         previousRingHadCut = false
         continue
@@ -1722,7 +2369,7 @@ export function generateFinishSurfaceWaterline(
 
         if (isClosed && currentPosition) {
           contour = rotateContourToNearestEntry(contour, { x: currentPosition.x, y: currentPosition.y })
-          contour = snapClosedContourEntryToAnchor(contour, currentPosition, entrySnapTolerance)
+          if (slopeDomain === null) contour = snapClosedContourEntryToAnchor(contour, currentPosition, entrySnapTolerance)
         }
 
         const meshBoundaryPaths = intersectingAdds.length > 0 ? sliceMeshOnlyAtZ(ringEntry.z) : []
@@ -1732,19 +2379,56 @@ export function generateFinishSurfaceWaterline(
           const distance = distanceToClipperPathsBoundary(meshBoundaryPaths, point)
           return Math.abs(distance - toolOffset) <= meshBoundaryTolerance
         }
-        const zAtPoint = ringEntry.projectZAtPoint ?? (() => ringEntry.z)
-        const liftedZAtPoint = intersectingAdds.length > 0
+        const projectedZAtPoint = (point: XYPoint): number =>
+          Math.max(stockFloor, ringEntry.projectZAtPoint?.(point) ?? ringEntry.z)
+        // A ball endmill offset horizontally by its full radius must run below
+        // the original mesh-slice Z on a slope. Project zero-stock Waterline
+        // rings onto the same swept-cutter contact surface used by Parallel;
+        // otherwise the remaining material equals the slope-induced height
+        // change across one tool radius.
+        const shouldProjectRingToTargetContact = shouldProjectToTargetContact
+          && (intersectingAdds.length === 0 || ringEntry.source === 'projectedCap')
+        const zAtPoint = shouldProjectRingToTargetContact
+          ? (point: XYPoint): number => {
+              const contactZ = targetToolTipZAtPoint(point)
+              const projectedZ = Number.isFinite(contactZ) ? contactZ : projectedZAtPoint(point)
+              const pocketFloorZ = safeSubtractBottomZAtPoint(relatedSubtracts, point)
+                ?? effectiveBottom
+              // Height-map cells can miss a surface that is exactly tangent
+              // to the cutter footprint at a vertical wall. A ball cannot
+              // side-contact the nominal slice below sliceZ - radius, so keep
+              // that geometric lower bound as the boundary fallback.
+              const sideContactFloorZ = tool.type === 'ball_endmill'
+                ? ringEntry.z - tool.radius
+                : Number.NEGATIVE_INFINITY
+              const minimumZ = Math.max(stockFloor, pocketFloorZ, sideContactFloorZ)
+              return Math.max(projectedZ, minimumZ)
+            }
+          : projectedZAtPoint
+        const shouldLiftForMeshSafety = !shouldProjectRingToTargetContact
+          && (intersectingAdds.length > 0 || Boolean(ringEntry.projectZAtPoint))
+        const liftedZAtPoint = shouldLiftForMeshSafety
           ? (point: XYPoint): number => {
               const baseZ = zAtPoint(point)
-              if (isNearMeshBoundary(point)) return baseZ
-              const safeMeshZ = safeToolTipZAt(point.x, point.y, safetyHeightMap, tool)
-              return Number.isFinite(safeMeshZ)
-                ? Math.max(baseZ, safeMeshZ + stepoverDistance * 0.5)
-                : baseZ
+              if (
+                intersectingAdds.length > 0
+                && !ringEntry.projectZAtPoint
+                && isNearMeshBoundary(point)
+              ) return baseZ
+              const safeMeshZ = intersectingAdds.length > 0
+                ? safeToolTipZAt(point.x, point.y, safetyHeightMap, tool)
+                : surfaceZAtPoint(point)
+              if (!Number.isFinite(safeMeshZ)) return baseZ
+              const intersectingAddClearance = intersectingAdds.length > 0 && !isNearMeshBoundary(point)
+                ? stepoverDistance * 0.5
+                : 0
+              return Math.max(baseZ, safeMeshZ + intersectingAddClearance)
             }
           : zAtPoint
         if (ringEntry.projectZAtPoint) {
-          contour = densifyContour(contour, stepoverDistance / 2, waterlineLengthEpsilon, isClosed)
+          if (!shouldProjectToTargetContact) {
+            contour = densifyContour(contour, stepoverDistance / 2, waterlineLengthEpsilon, isClosed)
+          }
           if (!isClosed && contourPolylineLength(contour, false) <= Math.max(toolOffset * 2, stepoverDistance * 2)) {
             continue
           }
@@ -1763,11 +2447,36 @@ export function generateFinishSurfaceWaterline(
               meshBoundaryTolerance,
             )
           : [{ contour, closed: isClosed }]
+        // Nothing upstream of here knows about retained 2.5D material: a
+        // containing add is excluded from `intersectingAdds` and skipped by the
+        // protected-footprint builder, so a ring runs straight through a plate
+        // or into a pocket wall. Break each run wherever the cutter body, at the
+        // Z actually emitted, would enter retained material (issue #773) — the
+        // projected Z, since a projected ring runs up to a tool radius below its
+        // slice. A clear run is passed through as is.
+        const emitsProjectedZ = shouldProjectToTargetContact
+          || intersectingAdds.length > 0
+          || Boolean(ringEntry.projectZAtPoint)
+        const emittedZAtPoint = emitsProjectedZ ? liftedZAtPoint : (): number => ringEntry.z
+        const check = retainedCheck
+        const clearRuns = check === null
+          ? safeRuns
+          : safeRuns.flatMap((run) => check
+            .splitPolyline(run.contour, run.closed, emittedZAtPoint, (x, y) => ({ x, y }), emittedZAtPoint)
+            .map((piece) => ({ contour: piece.points, closed: piece.closed })))
 
         let canLinkFromPreviousRing = previousRingHadCut && protectedAtLevel.length === 0
-        for (const safeRun of safeRuns) {
+        for (const safeRun of clearRuns) {
           if (safeRun.contour.length < 2) continue
           if (!safeRun.closed && contourPolylineLength(safeRun.contour, false) <= Math.max(toolOffset * 0.5, stepoverDistance)) {
+            continue
+          }
+          if (
+            ringEntry.projectZAtPoint
+            && safeRun.contour.every((point) => (
+              liftedZAtPoint(point) > zAtPoint(point) + waterlineLengthEpsilon
+            ))
+          ) {
             continue
           }
           const entry = safeRun.closed
@@ -1787,6 +2496,20 @@ export function generateFinishSurfaceWaterline(
           ) {
             currentPosition = retractToSafe(allMoves, currentPosition, safeZ)
           }
+          if (currentPosition && slopeSafeLink && currentPosition.z < safeZ && !slopeSafeLink(currentPosition, entry)) {
+            currentPosition = retractToSafe(allMoves, currentPosition, safeZ)
+          }
+          // A column link stays down and is otherwise only checked on a slope
+          // mask, so a link between two runs broken around a pocket wall would
+          // cut straight back through it (issue #773).
+          if (
+            check !== null
+            && currentPosition
+            && currentPosition.z < safeZ - 1e-9
+            && !check.segmentIsClear(currentPosition, entry)
+          ) {
+            currentPosition = retractToSafe(allMoves, currentPosition, safeZ)
+          }
           const moveCountBeforeTransition = allMoves.length
           currentPosition = transitionToCutEntry(
             allMoves,
@@ -1794,19 +2517,23 @@ export function generateFinishSurfaceWaterline(
             entry,
             safeZ,
             canLinkFromPreviousRing ? columnLinkDistance : 0,
+            slopeSafeLink,
           )
           const transitionMove = allMoves[moveCountBeforeTransition]
           if (transitionMove?.kind === 'cut' && ringEntry.source) {
             transitionMove.source = ringEntry.source
           }
           canLinkFromPreviousRing = false
-          const cutMovesForContour = intersectingAdds.length > 0 || ringEntry.projectZAtPoint
-            ? toProjectedCutMoves(safeRun.contour, safeRun.closed, liftedZAtPoint, ringEntry.source)
+          const cutMovesForContour = shouldProjectToTargetContact
+            || intersectingAdds.length > 0
+            || ringEntry.projectZAtPoint
+            ? toProjectedCutMoves(safeRun.contour, safeRun.closed, liftedZAtPoint, heightMapCellSize, ringEntry.source)
             : safeRun.closed
               ? toClosedCutMoves(safeRun.contour, ringEntry.z)
               : toOpenCutMoves(safeRun.contour, ringEntry.z)
-          const simplified = simplifyContiguousCutMoves(cutMovesForContour)
-          allMoves.push(...simplified)
+          // Approximate simplification could shortcut across a slope-mask corner.
+          const simplified = slopeDomain === null ? simplifyContiguousCutMoves(cutMovesForContour) : cutMovesForContour
+          appendAll(allMoves, simplified)
           for (const move of simplified) {
             allStepLevels.add(move.from.z)
             allStepLevels.add(move.to.z)
@@ -1819,25 +2546,19 @@ export function generateFinishSurfaceWaterline(
     }
   }
 
-  const regionClipped = clipToolpathResultToRegionMask(project, {
-    operationId: operation.id,
-    moves: allMoves,
-    warnings: [],
-    bounds: null,
-  }, regionMask)
-  if (regionClipped.warnings.length > 0) {
-    warnings.push(...regionClipped.warnings)
+  if (operation.debugToolpath) {
+    warnings.push({ code: 'debug', params: { text: `Debug: waterline machining envelope ${machiningEnvelopePaths === null ? 'not built' : 'built'}` } })
   }
 
   const finalStepLevels = new Set<number>()
-  for (const move of regionClipped.moves) {
+  for (const move of allMoves) {
     if (move.kind !== 'cut') continue
     finalStepLevels.add(move.from.z)
     finalStepLevels.add(move.to.z)
   }
 
   return {
-    moves: regionClipped.moves,
+    moves: allMoves,
     stepLevels: finalStepLevels.size > 0 ? finalStepLevels : allStepLevels,
   }
 }

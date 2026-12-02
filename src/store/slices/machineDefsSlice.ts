@@ -14,237 +14,127 @@
  * limitations under the License.
  */
 
+/**
+ * The project's machine snapshot. A project embeds **at most one** complete
+ * definition — the one selected for it — and the machine *library* lives in
+ * `src/machine/` as an application preference. So this slice owns exactly one
+ * action: atomically set or clear that snapshot.
+ *
+ * Library CRUD deliberately does not live here: editing or removing a machine
+ * in My Machines must never touch a project, dirty it, or enter its undo
+ * history.
+ */
+
 import type { StateCreator } from 'zustand'
-import type { MachineDefinition } from '../../engine/gcode/types'
 import type { ProjectStore } from '../types'
-import { copyBundledDefinitions } from '../../engine/gcode/definitions'
-import { validateMachineDefinition } from '../../engine/gcode/types'
-import { cloneProject, projectsEqual } from '../helpers/normalize'
+import { readMachineDefinitionStructure } from '../../engine/gcode/types'
+import type { MachineDefinition } from '../../engine/gcode/types'
+import type { Project } from '../../types/project'
+import { rescueMachinesToLibrary } from '../../machine/store'
+import { cloneProject } from '../helpers/normalize'
+import { projectWithMachineDefinitions } from '../helpers/machineDefinitions'
 
-/** Turn a machine name into a URL-safe id slug (lowercase, hyphens). */
-export function slugFromName(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/-+/g, '-')
+export type MachineDefsSlice = Pick<ProjectStore, 'setProjectMachine'>
+
+/**
+ * The snapshot a definition becomes in a project: read structurally and
+ * copied by value, so a later library edit cannot reach back into the project
+ * and the embedded copy stays authoritative for export.
+ *
+ * Structural rather than strict (#1119): selecting a machine whose templates
+ * still break a rule must not throw or silently clear the selection. The
+ * machine is embedded unchanged; the export guard reads its diagnostics.
+ */
+export function machineSnapshot(definition: MachineDefinition | null): MachineDefinition | null {
+  return definition ? readMachineDefinitionStructure(structuredClone(definition)) : null
 }
 
-/** Allocate a unique machine-definition id from a name, deduping against existing ids. */
-export function allocateMachineId(name: string, existingIds: Set<string>): string {
-  const base = slugFromName(name) || 'custom-machine'
-  let candidate = base
-  let n = 2
-  while (existingIds.has(candidate)) {
-    candidate = `${base}-${n}`
-    n += 1
+/**
+ * The project with `snapshot` embedded as its machine (or cleared), without
+ * touching undo history. Used by the New Project dialog through
+ * `projectWithProjectType`, which selects a machine while the project is
+ * created (issue #1028).
+ *
+ * Selection is not deletion: every definition the project already carries is
+ * rescued into My Machines before it can leave, and stays in the project when
+ * the library cannot make the rescue durable (#1119).
+ */
+export function projectWithMachine(project: Project, snapshot: MachineDefinition | null): Project {
+  const result = projectWithMachineDefinitions(
+    project,
+    {
+      machineDefinitions: snapshot ? [snapshot] : [],
+      selectedMachineId: snapshot?.id ?? null,
+    },
+    {
+      rescue: rescueMachinesToLibrary,
+      // Replacing the currently selected copy with a newer version of the same
+      // machine is the explicit "update project copy" action. A same-ID write
+      // that does not update the selected machine (e.g. selecting a changed
+      // copy of a retained one) must preserve the retained content (#1119).
+      authorizedUpdates: snapshot && snapshot.id === project.meta.selectedMachineId
+        ? new Set([snapshot.id])
+        : undefined,
+      // Clearing through this helper is an explicit user delete of the selected
+      // machine, exactly like clearing it through the store action.
+      explicitlyRemoved: snapshot || !project.meta.selectedMachineId
+        ? undefined
+        : new Set([project.meta.selectedMachineId]),
+    },
+  ).project
+  return {
+    ...result,
+    meta: { ...result.meta, modified: new Date().toISOString() },
   }
-  return candidate
 }
-
-export type MachineDefsSlice = Pick<
-  ProjectStore,
-  | 'setSelectedMachineId'
-  | 'addMachineDefinition'
-  | 'removeMachineDefinition'
-  | 'updateMachineDefinition'
-  | 'duplicateMachineDefinition'
-  | 'refreshMachineDefinitions'
->
 
 export function createMachineDefsSlice(
   set: Parameters<StateCreator<ProjectStore>>[0],
 ): MachineDefsSlice {
 
   return {
-    setSelectedMachineId: (id) =>
+    setProjectMachine: (definition) =>
       set((s) => {
-        const nextId = id && s.project.meta.machineDefinitions.some((definition) => definition.id === id)
-          ? id
-          : null
-        const nextProject = {
-          ...s.project,
-          meta: { ...s.project.meta, selectedMachineId: nextId, modified: new Date().toISOString() },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
-        return {
-          project: nextProject,
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
-          },
-        }
-      }),
-
-    addMachineDefinition: (definition) =>
-      set((s) => {
-        const normalizedDefinition = validateMachineDefinition({
-          ...definition,
-          builtin: false,
-        })
-        const machineDefinitions = [
-          ...s.project.meta.machineDefinitions.filter((entry) => entry.id !== normalizedDefinition.id),
-          normalizedDefinition,
-        ]
-        const nextProject = {
-          ...s.project,
-          meta: {
-            ...s.project.meta,
-            machineDefinitions,
-            selectedMachineId: normalizedDefinition.id,
-            modified: new Date().toISOString(),
-          },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
-        return {
-          project: nextProject,
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
-          },
-        }
-      }),
-
-    removeMachineDefinition: (id) =>
-      set((s) => {
-        const definition = s.project.meta.machineDefinitions.find((entry) => entry.id === id)
-        if (!definition || definition.builtin) {
+        // Snapshot by value: later library edits cannot reach back into the
+        // project, and the embedded copy stays authoritative for export.
+        const snapshot = machineSnapshot(definition)
+        const current = s.project.meta.machineDefinitions[0] ?? null
+        const unchanged = (snapshot?.id ?? null) === (s.project.meta.selectedMachineId ?? null)
+          && JSON.stringify(current) === JSON.stringify(snapshot)
+        if (unchanged) {
           return {}
         }
 
-        const machineDefinitions = s.project.meta.machineDefinitions.filter((entry) => entry.id !== id)
-        const nextProject = {
-          ...s.project,
-          meta: {
-            ...s.project.meta,
-            machineDefinitions,
-            selectedMachineId: s.project.meta.selectedMachineId === id ? null : s.project.meta.selectedMachineId,
-            modified: new Date().toISOString(),
+        // Clearing the selection is the one explicit user delete here: the
+        // chosen machine may leave without a rescue. Retained definitions that
+        // are not selected still get the rescue-or-keep treatment.
+        const result = projectWithMachineDefinitions(
+          s.project,
+          {
+            machineDefinitions: snapshot ? [snapshot] : [],
+            selectedMachineId: snapshot?.id ?? null,
           },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
-
-        return {
-          project: nextProject,
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
+          {
+            rescue: rescueMachinesToLibrary,
+            // Only updating the selected copy is an authorized in-place
+            // replacement; a changed copy of a retained machine keeps the
+            // original content instead of overwriting it (#1119).
+            authorizedUpdates: snapshot && snapshot.id === s.project.meta.selectedMachineId
+              ? new Set([snapshot.id])
+              : undefined,
+            explicitlyRemoved: snapshot || !s.project.meta.selectedMachineId
+              ? undefined
+              : new Set([s.project.meta.selectedMachineId]),
           },
-        }
-      }),
-
-    updateMachineDefinition: (id, patch) =>
-      set((s) => {
-        const index = s.project.meta.machineDefinitions.findIndex((entry) => entry.id === id)
-        const existing = s.project.meta.machineDefinitions[index]
-        // Guard: must exist and be custom (not builtin).
-        if (!existing || existing.builtin) {
-          return {}
-        }
-        // Ignore id changes in the patch — the entry keeps its original id.
-        const validated = validateMachineDefinition({ ...patch, id: existing.id, builtin: false })
-        const machineDefinitions = [...s.project.meta.machineDefinitions]
-        // Replace in place to preserve array order.
-        machineDefinitions[index] = validated
-        const nextProject = {
-          ...s.project,
-          meta: {
-            ...s.project.meta,
-            machineDefinitions,
-            modified: new Date().toISOString(),
-          },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
-        return {
-          project: nextProject,
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
-          },
-        }
-      }),
-
-    duplicateMachineDefinition: (id) =>
-      set((s) => {
-        const source = s.project.meta.machineDefinitions.find((entry) => entry.id === id)
-        if (!source) {
-          return {}
-        }
-
-        const existingIds = new Set(s.project.meta.machineDefinitions.map((entry) => entry.id))
-        const suffix = ' (copy)'
-        const newId = allocateMachineId(`${source.name}${suffix}`, existingIds)
-
-        const clone: MachineDefinition = validateMachineDefinition({
-          ...JSON.parse(JSON.stringify(source)),
-          id: newId,
-          name: `${source.name}${suffix}`,
-          builtin: false,
-        })
-        existingIds.add(newId)
-
-        const machineDefinitions = [...s.project.meta.machineDefinitions, clone]
-        const nextProject = {
-          ...s.project,
-          meta: {
-            ...s.project.meta,
-            machineDefinitions,
-            selectedMachineId: newId,
-            modified: new Date().toISOString(),
-          },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
-        return {
-          project: nextProject,
-          history: {
-            past: [...s.history.past, cloneProject(s.project)].slice(-100),
-            future: [],
-            transactionStart: null,
-          },
-        }
-      }),
-
-    refreshMachineDefinitions: () =>
-      set((s) => {
-        const bundledDefinitions = copyBundledDefinitions()
-        const bundledIds = new Set(bundledDefinitions.map((definition) => definition.id))
-        const customDefinitions = s.project.meta.machineDefinitions.filter(
-          (definition) => !definition.builtin && !bundledIds.has(definition.id)
         )
-        const machineDefinitions = [...bundledDefinitions, ...customDefinitions]
-        const selectedMachineId = machineDefinitions.some(
-          (definition) => definition.id === s.project.meta.selectedMachineId
-        )
-          ? s.project.meta.selectedMachineId
-          : null
-        const nextProject = {
-          ...s.project,
-          meta: {
-            ...s.project.meta,
-            machineDefinitions,
-            selectedMachineId,
-            modified: new Date().toISOString(),
-          },
-        }
-        if (projectsEqual(nextProject, s.project)) {
-          return {}
-        }
         return {
-          project: nextProject,
+          project: {
+            ...result.project,
+            meta: { ...result.project.meta, modified: new Date().toISOString() },
+          },
+          ...(result.diagnostics.length > 0
+            ? { machineLoadDiagnostics: [...s.machineLoadDiagnostics, ...result.diagnostics] }
+            : {}),
           history: {
             past: [...s.history.past, cloneProject(s.project)].slice(-100),
             future: [],

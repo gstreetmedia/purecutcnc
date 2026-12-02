@@ -22,6 +22,7 @@
 import type { Project, SketchFeature } from '../types/project'
 import { newProject } from '../types/project'
 import type { SelectionState } from '../store/types'
+import { projectWithFeatures } from '../test/projectFixtures'
 import { deriveSketchCommandState } from './sketchCommands'
 
 function assert(condition: boolean, message: string) {
@@ -64,10 +65,7 @@ function makeFeature(id: string, overrides: Partial<SketchFeature> = {}): Sketch
 }
 
 function makeProject(features: SketchFeature[]): Project {
-  return {
-    ...newProject('sketch-command-test', 'mm'),
-    features,
-  }
+  return projectWithFeatures(newProject('sketch-command-test', 'mm'), features)
 }
 
 function makeSelection(ids: string[], overrides: Partial<SelectionState> = {}): SelectionState {
@@ -75,6 +73,8 @@ function makeSelection(ids: string[], overrides: Partial<SelectionState> = {}): 
     mode: 'feature',
     selectedFeatureId: ids[0] ?? null,
     selectedFeatureIds: ids,
+    selectedTabIds: [],
+    selectedClampIds: [],
     selectedNode: ids[0] ? { type: 'feature', featureId: ids[0] } : null,
     hoveredFeatureId: null,
     sketchEditTool: null,
@@ -115,10 +115,18 @@ function testLockedSelectionGating() {
   assert(!result.transform.resize.enabled, 'resize is disabled for locked selection')
   assert(!result.transform.rotate.enabled, 'rotate is disabled for locked selection')
   assert(!result.transform.mirror.enabled, 'mirror is disabled for locked selection')
+  assert(!result.predicates.canCreateFeatureDistribution, 'pattern distribution is disabled for locked selection')
   assert(!result.boolean.offset.enabled, 'offset is disabled for locked selection')
   assert(!result.constraint.enabled, 'constraint is disabled for locked selection')
 
   console.log('locked-selection command gating: PASSED')
+}
+
+function testFeatureDistributionRejectsModelSelection() {
+  const project = makeProject([makeFeature('model', { kind: 'stl' })])
+  const result = makeCommandState(project, makeSelection(['model']))
+  assert(!result.predicates.canCreateFeatureDistribution, 'pattern distribution is limited to 2D sketch instances')
+  console.log('feature distribution 2D gate: PASSED')
 }
 
 function testClosedProfileOffsetGating() {
@@ -169,15 +177,19 @@ function testArrangeThresholds() {
 
   const one = makeCommandState(project, makeSelection(['feature-1']))
   assert(!one.arrange.align.enabled, 'align disabled below two unlocked features')
-  assert(!one.arrange.distribute.enabled, 'distribute disabled below three unlocked features')
+  assert(one.arrange.distribute.enabled, 'distribute drawer is visible with one selected feature')
+  assert(!one.predicates.canDistributeSelectedFeatures, 'even distribution is unavailable below three unlocked features')
+  assert(one.predicates.canCreateFeatureDistribution, 'pattern distribution is available with one selected feature')
 
   const two = makeCommandState(project, makeSelection(['feature-1', 'feature-2']))
   assert(two.arrange.align.enabled, 'align enabled at two unlocked features')
-  assert(!two.arrange.distribute.enabled, 'distribute disabled at two unlocked features')
+  assert(two.arrange.distribute.enabled, 'distribute drawer remains visible at two unlocked features')
+  assert(!two.predicates.canDistributeSelectedFeatures, 'even distribution remains unavailable at two unlocked features')
 
   const three = makeCommandState(project, makeSelection(['feature-1', 'feature-2', 'feature-3']))
   assert(three.arrange.align.enabled, 'align enabled at three unlocked features')
   assert(three.arrange.distribute.enabled, 'distribute enabled at three unlocked features')
+  assert(three.predicates.canDistributeSelectedFeatures, 'even distribution is available at three unlocked features')
 
   console.log('align/distribute thresholds: PASSED')
 }
@@ -236,10 +248,64 @@ function testToggleActiveStates() {
   console.log('pending toggle active states: PASSED')
 }
 
+/**
+ * A rotary canned shape (Turn, Polygon, Thread, Flutes) refuses the three
+ * transforms, and its Move stays available: that is the tool rail's and the
+ * toolbar's copy of the context menu's rule, so no button can start what the
+ * menu would not offer (issue #1112 rt7-f).
+ */
+function testRotaryCannedTransformGating() {
+  console.log('Testing rotary canned transform gating...')
+
+  const turn = makeFeature('turn-1', { canned: { kind: 'turn', params: {} }, operation: 'model' })
+  const ellipse = makeFeature('ellipse-1', { canned: { kind: 'ellipse', params: {} } })
+  const plain = makeFeature('plain-1')
+
+  const turnState = makeCommandState(makeProject([turn]), makeSelection(['turn-1']))
+  assert(turnState.predicates.hasRotaryCannedSelectedFeatures, 'the Turn is a rotary canned selection')
+  assert(turnState.predicates.rotaryCannedShapeLabelKey === 'canned.turn.name',
+    `the refusal names the Turn's own editor, got ${String(turnState.predicates.rotaryCannedShapeLabelKey)}`)
+  assert(turnState.transform.move.enabled, 'Move stays available for a rotary canned shape')
+  assert(turnState.transform.copy.enabled, 'Copy stays available for a rotary canned shape')
+  assert(!turnState.transform.resize.enabled, 'Resize is refused for a rotary canned shape')
+  assert(!turnState.transform.rotate.enabled, 'Rotate is refused for a rotary canned shape')
+  assert(!turnState.transform.mirror.enabled, 'Mirror is refused for a rotary canned shape')
+
+  const plainState = makeCommandState(makeProject([plain]), makeSelection(['plain-1']))
+  assert(!plainState.predicates.hasRotaryCannedSelectedFeatures, 'a plain feature is not a rotary selection')
+  assert(plainState.predicates.rotaryCannedShapeLabelKey === null, 'a plain feature names no rotary editor')
+  assert(plainState.transform.resize.enabled, 'Resize is untouched for a plain feature')
+  assert(plainState.transform.rotate.enabled, 'Rotate is untouched for a plain feature')
+  assert(plainState.transform.mirror.enabled, 'Mirror is untouched for a plain feature')
+
+  // Another canned kind keeps today's behaviour: an ellipse's outline is a
+  // plain profile, so the transforms still apply.
+  const ellipseState = makeCommandState(makeProject([ellipse]), makeSelection(['ellipse-1']))
+  assert(!ellipseState.predicates.hasRotaryCannedSelectedFeatures, 'an ellipse is not a rotary canned shape')
+  assert(ellipseState.transform.resize.enabled, 'Resize is untouched for an ellipse')
+  assert(ellipseState.transform.rotate.enabled, 'Rotate is untouched for an ellipse')
+
+  // The refusal follows the selection, not the primary row: a plain primary
+  // with a Turn beside it still refuses the transforms, and names the Turn.
+  const mixedState = makeCommandState(
+    makeProject([plain, turn]),
+    makeSelection(['plain-1', 'turn-1']),
+  )
+  assert(mixedState.predicates.hasRotaryCannedSelectedFeatures, 'the mixed selection holds a rotary shape')
+  assert(mixedState.predicates.rotaryCannedShapeLabelKey === 'canned.turn.name',
+    'the mixed selection names the rotary shape it refuses for')
+  assert(!mixedState.transform.resize.enabled, 'Resize is refused for a mixed selection holding a Turn')
+  assert(!mixedState.transform.rotate.enabled, 'Rotate is refused for a mixed selection holding a Turn')
+
+  console.log('rotary canned transform gating: PASSED')
+}
+
 testLockedSelectionGating()
+testFeatureDistributionRejectsModelSelection()
 testClosedProfileOffsetGating()
 testArrangeThresholds()
 testSketchEditActive()
 testToggleActiveStates()
+testRotaryCannedTransformGating()
 
 console.log('All sketch command tests passed')

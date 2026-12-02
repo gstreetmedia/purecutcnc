@@ -14,8 +14,14 @@
  * limitations under the License.
  */
 
+import { ModelAlignmentPanel, ModelPositionPanel } from './ModelPlacementPanels'
+import { modelMoveOverhang } from '../../store/helpers/modelPlacement'
+import { drawAroundChuck } from './aroundChuck'
+import { PlasmaStartPointPicker } from './PlasmaStartPointPicker'
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { ToolpathVisibilityPanel } from '../ToolpathVisibilityPanel'
+import { SketchToolpathControls } from './SketchToolpathControls'
+import { useSketchToolpathRenderer } from './useSketchToolpathRenderer'
+import { renderSketchToolpaths } from './renderSketchToolpaths'
 import type { OpenProfileEndpoint, SketchControlRef } from '../../store/types'
 import { useProjectStore } from '../../store/projectStore'
 import { previewOffsetFeatures } from '../../store/helpers/derivedFeatures'
@@ -42,25 +48,40 @@ import {
 } from './manualEntry'
 import type { OperationDimEdit } from './manualEntry'
 import { useDimensionEditWorkflow } from './useDimensionEditWorkflow'
+import { useCannedRadiusDrag } from './useCannedRadiusDrag'
+import { subscribeCannedEditDraft } from './cannedEditDraft'
+import { ELLIPSE_CANNED_KIND } from '../../cannedShapes/generators/kinds'
+import { ellipseRadiusCentre, ellipseRadiusHandles } from '../../cannedShapes/ellipseHandles'
 import { ConstraintEditPanel } from './ConstraintEditPanel'
 import { DrivingDimensionPanel } from './DrivingDimensionPanel'
-import { NgonParameterPanel, RectCornerParameterPanel } from './CreationParameterReferences'
-import { GearParameterPanel } from './GearParameterPanel'
+import { CanvasCreationPanel } from './CanvasCreationPanel'
+import { CannedShapeEditPanel } from './CannedShapeEditPanel'
 import { useDrivingDimensionWorkflow } from './useDrivingDimensionWorkflow'
 import { useConstraintWorkflow } from './useConstraintWorkflow'
 import { useFilletWorkflow } from './useFilletWorkflow'
 import { useMoveWorkflow } from './useMoveWorkflow'
 import { useOffsetWorkflow } from './useOffsetWorkflow'
 import { useTransformExactWorkflow } from './useTransformExactWorkflow'
+import { useFeatureDistributionWorkflow } from './useFeatureDistributionWorkflow'
+import { FeatureDistributionPanel } from './FeatureDistributionPanel'
+import { drawTextLayoutPreview, textLayoutConfigFor } from './textLayoutPreview'
+import { TextLayoutPanel } from './TextLayoutPanel'
+import { NestPanelHost } from '../nesting/NestPanel'
+import { useTextLayoutWorkflow } from './useTextLayoutWorkflow'
 import { useCreationWorkflow } from './useCreationWorkflow'
 import { useCanvasKeyboard } from './useCanvasKeyboard'
 import { useClickPlacement } from './useClickPlacement'
 import { usePointerGestures } from './usePointerGestures'
+import { useNavigationViewState } from './useNavigationViewState'
 import { useSnapPreview } from './useSnapPreview'
+import { createReferencePickContext } from './referencePickIntent'
+import { referenceProjectFeatures } from '../../store/helpers/referenceFeatures'
 import { useCanvasContextMenu } from './useCanvasContextMenu'
 import { drawDimensionAnchorDots, drawDimensions, drawPendingDimensionPreview, drawTapeMeasure } from './dimensionRendering'
 import {
   drawFeature,
+  drawFeatureInfo,
+  drawLineFeatureBatch,
   drawMoveGuide,
   drawPendingPathLoop,
   drawPendingPoint,
@@ -72,22 +93,19 @@ import {
   drawPendingRoundRect,
   drawPendingChamferRect,
   drawPreviewProfile,
-  drawToolpath,
   translateProfile,
 } from './previewPrimitives'
+import { featureDisplayProfiles } from './aroundFeatureDisplay'
 import {
   canvasToWorld,
-  computeBaseViewTransform,
   computeFitViewState,
-  computeViewTransform,
+  computeSketchFrame,
+  computeSketchViewTransform,
   worldToCanvas,
 } from './viewTransform'
-import type { CanvasPoint, SketchViewState, ViewTransform } from './viewTransform'
+import type { CanvasPoint, ViewTransform } from './viewTransform'
 import { findSketchInsertTarget, isLoopCloseCandidate, nearestPointOnSegmentWithT, projectPointOntoLine, resolveOffsetPreview } from './draftGeometry'
-import {
-  distance2,
-  segmentHitTest,
-} from './hitTest'
+import { distance2, segmentHitTest } from './hitTest'
 import { drawStlTopViewImage } from './stlTopViewRenderer'
 import { triggerDimensionEdit as triggerDimensionEditFn } from './triggerDimensionEdit'
 import { CreationTargetBadge } from './CreationTargetBadge'
@@ -110,17 +128,23 @@ import {
 import { segmentIntersections, type ResolvedSeg } from '../../store/helpers/segmentIntersection'
 import { arcControlPoint, anchorPointForIndex, traceProfilePath } from './profilePrimitives'
 import {
-  drawBackdropImage,
+  drawBackdropImage, drawAroundModelBands,
+  drawClampClearanceOutlines,
   drawClampFootprint,
+  drawEllipseRadiusHandles,
   drawGrid,
   drawOriginMarker,
   drawSketchControls,
   drawSketchEditPreviewPoint,
-  drawStockOutline,
   drawTabFootprint,
+  drawViewStockOutline,
+  getFeaturesWorldBounds,
   type StockLabelRect,
 } from './scenePrimitives'
-import { generateTextShapes } from '../../text'
+import { setCanvasPalette, canvasRgba, canvasColors } from './canvasPalette'
+import { generateTextShapes, measureTextLayout, straightTextRunWidth } from '../../text'
+import { transformProfile } from '../../geometry/profile'
+import { applyFeatureDistributionTransform, featureDistributionPivot, planFeatureDistribution } from '../../sketch/featureDistribution'
 import {
   getProfileBounds,
   polygonProfile,
@@ -137,19 +161,43 @@ import { useCanvasGestures } from '../../sketch/useCanvasGestures'
 import { useStableEvent } from '../../hooks/useStableEvent'
 import { useRafScheduler } from '../../hooks/useRafScheduler'
 import { useShellMode, isTabletMode } from '../layout/useShellMode'
+import { CanvasWorkflowAction, CanvasWorkflowCancel, CanvasWorkflowConfirm } from './CanvasWorkflowAction'
 import { CanvasWorkflowPanel } from './CanvasWorkflowPanel'
+import { EditSketchPanel } from './EditSketchPanel'
+import { CANVAS_SHORTCUT, withShortcut } from './canvasShortcuts'
+import { OverlapFeaturePicker } from './OverlapFeaturePicker'
 import { useCanvasWorkflowPanel } from './useCanvasWorkflowPanel'
+import { useOverlapFeaturePicker } from './useOverlapFeaturePicker'
 import {
   buildPlacedClipboardFeatures,
   FEATURE_CLIPBOARD_PLACEMENT_EVENT,
   pasteClipboardFeatures,
   type FeatureClipboardPayload,
 } from '../../platform/featureClipboard'
+import { activeOriginInStock, editableProjectFeatures, faceAngles, faceArtworkMirror } from '../../store/helpers/activeFace'
+import { useFaceViewStore } from '../../store/faceViewStore'
+import { drawOtherFace, drawRotarySolidSideViews } from './faceOverlay'
+import { resolveFeatureInstance, resolveFeatureInstances, resolveFeatureRow, resolvedProjectFeatures } from '../../store/helpers/resolveFeatures'
+import { projectMovePreviewPoint, rotaryCopyStepDelta } from '../../store/helpers/rotaryMove'
+import { useTheme } from '../../theme/themeContext'
+import { useI18n } from '../../i18n/i18nContext'
+import type { MessageKey } from '../../i18n/locales/en'
 
 export type { SketchCanvasHandle }
 
+/**
+ * Whether this build publishes the canvas' own test seams — the live view
+ * state, the move preview point and what the feature pass drew of the Edit-
+ * ellipse handles — for the browser specs. Dev-only, tree-shaken from
+ * production builds; a module constant so the draw pass does not repeat the
+ * check on every frame.
+ */
+const CANVAS_TEST_SEAMS = import.meta.env.DEV
+
 export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(function SketchCanvas(
   {
+    isActive,
+    modelPlacementBack,
     onFeatureContextMenu,
     onTabContextMenu,
     onClampContextMenu,
@@ -164,10 +212,15 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     onToggleDepthLegend,
     toolpathVisibility,
     onToolpathVisibilityChange,
+    toolpathPanelExpanded, onToolpathPanelExpandedChange,
+    toolpathLevel = null, toolpathLevelValues = [], onToolpathLevelChange,
     operationHighlightKind = null,
   },
   ref
 ) {
+  const { palette } = useTheme()
+  const { t, tPlural } = useI18n()
+  const canvasPalette = palette.canvas
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const isDraggingNodeRef = useRef(false)
@@ -201,6 +254,15 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   }
 
   function stopNodeDrag() {
+    // A radius-handle release ends only the gesture: the dragged radius is
+    // already the Edit panel's field text, and that panel owns the history
+    // transaction Save commits or Cancel discards (issue #1112 rt7-g).
+    if (cannedRadius.dragRef.current) {
+      cannedRadius.finish()
+      isDraggingNodeRef.current = false
+      dragStartWorldRef.current = null
+      return
+    }
     if (!isDraggingNodeRef.current && selection.activeControl === null) return
     isDraggingNodeRef.current = false
     dragStartWorldRef.current = null
@@ -212,9 +274,10 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   // Stable, frame-coalescing redraw. Replaces the former ad-hoc `scheduleDraw`
   // closure + `scheduleDrawRef`; safe to list in / omit from effect deps.
   const scheduleDraw = useRafScheduler(() => drawRef.current())
+  const toolpathRenderer = useSketchToolpathRenderer(canvasRef, scheduleDraw, toolpaths)
   const [copyCountDraft, setCopyCountDraft] = useState('1')
 
-  const [viewState, setViewState] = useState<SketchViewState>({ zoom: 1, panX: 0, panY: 0 })
+  const { viewState, setViewState, navigation } = useNavigationViewState(canvasRef, scheduleDraw)
   const [backdropImage, setBackdropImage] = useState<HTMLImageElement | null>(null)
   const [stlImageRevision, setStlImageRevision] = useState(0)
   const copyCountInputRef = useRef<HTMLInputElement>(null)
@@ -238,6 +301,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     pendingMove,
     pendingTransform,
     pendingOffset,
+    pendingFeatureDistribution,
+    pendingTextLayout,
     pendingShapeAction,
     pendingConstraint,
     tapeMeasure,
@@ -273,8 +338,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     moveFeatureControl,
     insertFeaturePoint,
     joinOpenFeatureEndpoints,
-    deleteFeaturePoint,
-    deleteFeatureSegment,
+    deleteFeaturePoint, deleteFeatureSegment,
     disconnectFeaturePoint,
     filletFeaturePoint,
     chamferFeaturePoint,
@@ -283,6 +347,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     pendingSketchEdit,
     cancelPendingSketchEdit,
     setPendingSketchSubject,
+    setSketchEditTool,
     moveTabControl,
     moveClampControl,
     setPendingAddAnchor,
@@ -297,8 +362,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     undoPendingPolygonPoint,
     completePendingPolygon,
     completePendingOpenPath,
-    cancelPendingAdd,
-    setPendingCompositeMode,
+    cancelPendingAdd, setPendingCompositeMode,
     addPendingCompositePoint,
     undoPendingCompositeStep,
     completePendingComposite,
@@ -314,9 +378,20 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     setPendingTransformKeepOriginals,
     completePendingOffset,
     cancelPendingOffset,
+    updateFeatureDistribution,
+    setFeatureDistributionPickTarget,
+    setFeatureDistributionGuide,
+    setFeatureDistributionRadialCenter,
+    cancelFeatureDistribution,
+    completeFeatureDistribution,
+    updateTextLayout,
+    setTextLayoutPickTarget,
+    setTextLayoutCenter,
+    setTextLayoutGuide,
+    completeTextLayout,
+    cancelTextLayout,
     completePendingShapeAction,
-    cancelPendingShapeAction,
-    confirmCutCutters,
+    cancelPendingShapeAction, confirmCutCutters,
     setPendingShapeActionKeepOriginals,
     setBackdropImageLoading,
     beginConstraint,
@@ -338,6 +413,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   const pendingMoveRef = useRef(pendingMove)
   const pendingTransformRef = useRef(pendingTransform)
   const pendingOffsetRef = useRef(pendingOffset)
+  const pendingFeatureDistributionRef = useRef(pendingFeatureDistribution)
+  const pendingTextLayoutRef = useRef(pendingTextLayout)
   const pendingShapeActionRef = useRef(pendingShapeAction)
   const pendingConstraintRef = useRef(pendingConstraint)
   const viewStateRef = useRef(viewState)
@@ -345,6 +422,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   const stlImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map())
   const toolpathsRef = useRef(toolpaths)
   const selectedOperationIdRef = useRef(selectedOperationId)
+  const showOtherSide = useFaceViewStore((state) => state.showOtherSide)
   const collidingClampIdsRef = useRef(collidingClampIds)
   const snapSettingsRef = useRef(snapSettings)
   const copyCountDraftRef = useRef(copyCountDraft)
@@ -363,6 +441,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   pendingMoveRef.current = pendingMove
   pendingTransformRef.current = pendingTransform
   pendingOffsetRef.current = pendingOffset
+  pendingFeatureDistributionRef.current = pendingFeatureDistribution
+  pendingTextLayoutRef.current = pendingTextLayout
   pendingShapeActionRef.current = pendingShapeAction
   pendingConstraintRef.current = pendingConstraint
   const pendingSketchEditRef = useRef(pendingSketchEdit)
@@ -381,6 +461,16 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   operationHighlightKindRef.current = operationHighlightKind
   pendingClipboardPlacementRef.current = pendingClipboardPlacement
   if (!dimensionDeleteArmed) deleteHoverDimIdRef.current = null
+
+  // A canned ellipse's radius handles belong to its open Edit panel — the only
+  // place they are drawn — and the drag writes that panel's fields (issue #1112
+  // rt7-g).
+  const cannedRadius = useCannedRadiusDrag({
+    projectRef,
+    canvasRef,
+    viewStateRef,
+    scheduleDraw,
+  })
 
   const dimEdit = useDimensionEditWorkflow({
     projectRef,
@@ -418,13 +508,14 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
   const showCutFlowPanel = pendingShapeAction?.kind === 'cut'
   const cutFlowPanelPhase = pendingShapeAction?.kind === 'cut' ? pendingShapeAction.phase : null
-  const { lockModeRef, lockMode, applyLock, cycleLock, reset: resetLock } = useAxisLock(scheduleDraw)
+  const { lockModeRef, lockMode, applyLock, cycleLock, reset: resetLock } = useAxisLock(isActive, scheduleDraw)
   const cutWorkflowPanel = useCanvasWorkflowPanel({
     open: showCutFlowPanel,
     phaseKey: cutFlowPanelPhase,
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
   const showJoinFlowPanel = pendingShapeAction?.kind === 'join'
   const joinWorkflowPanel = useCanvasWorkflowPanel({
@@ -433,6 +524,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
 
   const editModeActive = selection.mode === 'sketch_edit' && !pendingAdd
@@ -445,6 +537,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     canvasRef,
     clearTransientCanvasState,
     focusCanvasOnOpen: !editFilletActive && !editDimEditActive,
+    pageLevel: true,
   })
 
   // ── Measure & dimension workflow panels (instruction popups) ──
@@ -457,6 +550,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
   const dimensionWorkflowPanel = useCanvasWorkflowPanel({
     open: !!pendingDimension,
@@ -464,6 +558,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
   const dimensionDeleteWorkflowPanel = useCanvasWorkflowPanel({
     open: dimensionDeleteArmed,
@@ -471,6 +566,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
   const clipboardPlacementWorkflowPanel = useCanvasWorkflowPanel({
     open: pendingClipboardPlacement !== null,
@@ -478,27 +574,29 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     containerRef,
     canvasRef,
     clearTransientCanvasState,
+    pageLevel: true,
   })
-  const dimensionTitle = pendingDimension
-    ? `${pendingDimension.type.charAt(0).toUpperCase()}${pendingDimension.type.slice(1)} dimension`
-    : ''
+  const dimensionTitleKey: MessageKey | null = pendingDimension
+    ? `canvas.dimension.title.${pendingDimension.type}` as MessageKey
+    : null
+  const dimensionTitle = dimensionTitleKey ? t(dimensionTitleKey) : ''
   const dimensionStep = (() => {
     if (!pendingDimension) return ''
-    const t = pendingDimension.type
+    const dimType = pendingDimension.type
     const n = dimensionPickedCount
-    if (t === 'radius' || t === 'diameter') {
-      return n === 0 ? 'Click the circle / arc center' : 'Click a point on the edge'
+    if (dimType === 'radius' || dimType === 'diameter') {
+      return n === 0 ? t('canvas.dimension.step.radiusCenter') : t('canvas.dimension.step.radiusEdge')
     }
-    if (t === 'angle') {
-      return n === 0 ? 'Click the vertex'
-        : n === 1 ? 'Click the first ray point'
-        : n === 2 ? 'Click the second ray point'
-        : 'Click to place'
+    if (dimType === 'angle') {
+      return n === 0 ? t('canvas.dimension.step.angleVertex')
+        : n === 1 ? t('canvas.dimension.step.angleFirstRay')
+        : n === 2 ? t('canvas.dimension.step.angleSecondRay')
+        : t('canvas.dimension.step.clickToPlace')
     }
-    return n === 0 ? 'Click the first point' : n === 1 ? 'Click the second point' : 'Click to set the offset'
+    return n === 0 ? t('canvas.dimension.step.firstPoint') : n === 1 ? t('canvas.dimension.step.secondPoint') : t('canvas.dimension.step.setOffset')
   })()
 
-  const snap = useSnapPreview({
+  const snap = useSnapPreview({ ...createReferencePickContext(() => pendingClipboardPlacementRef.current !== null),
     snapSettingsRef,
     projectRef,
     selectionRef,
@@ -562,8 +660,46 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     canvasRef,
     clearTransientCanvasState,
   })
+  const [modelMoveWarning, setModelMoveWarning] = useState<{ session: number; overhang: boolean } | null>(null)
   const setPendingMovePreviewPointRef = useStableEvent((nextPoint: PendingPreviewPoint | null) => {
-    pendingMovePreviewPointRef.current = nextPoint
+    // Every way a move preview point arrives — the pointer drag, a typed
+    // distance, a resnap after typing — publishes through here, so the canned
+    // rotary projection is applied once, at the one place that cannot be
+    // skipped. The preview the canvas draws is then the target the commit
+    // stores (issue #1112 rt6-d review).
+    const pendingMove = pendingMoveRef.current
+    const projected = nextPoint && pendingMove && pendingMove.session === nextPoint.session
+      ? {
+          point: projectMovePreviewPoint(
+            projectRef.current,
+            pendingMove,
+            pendingMove.fromPoint ?? null,
+            nextPoint.point,
+          ),
+          session: nextPoint.session,
+        }
+      : nextPoint
+    pendingMovePreviewPointRef.current = projected
+    if (pendingMove?.modelPlacementBounds && projected && projected.session === pendingMove.session) {
+      const overhang = modelMoveOverhang(projectRef.current, pendingMove, projected.point)
+      const session = pendingMove.session
+      setModelMoveWarning((previous) => previous?.session === session && previous.overhang === overhang
+        ? previous : { session, overhang })
+    }
+    // Publish the point the move preview is drawn at, for the browser specs
+    // (issue #1112 rt6-d): a spec asserts what the drag and a typed distance
+    // show instead of the store it has not written yet. Dev-only, like the
+    // canvas' own view-state seam.
+    const element = canvasRef.current
+    if (import.meta.env.DEV && element) {
+      if (projected) {
+        element.dataset.movePreviewX = String(projected.point.x)
+        element.dataset.movePreviewY = String(projected.point.y)
+      } else {
+        delete element.dataset.movePreviewX
+        delete element.dataset.movePreviewY
+      }
+    }
     scheduleDraw()
   })
 
@@ -708,6 +844,31 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     clearTransientCanvasState,
   })
 
+  const featureDistribution = useFeatureDistributionWorkflow({
+    pendingFeatureDistribution,
+    setFeatureDistributionPickTarget,
+    cancelFeatureDistribution,
+    completeFeatureDistribution,
+    containerRef,
+    canvasRef,
+    clearTransientCanvasState,
+  })
+
+  // The baseline edit targets a placed run, so everything it needs comes from
+  // the feature rather than from a pending creation.
+  const textLayoutConfig = textLayoutConfigFor(project, pendingTextLayout)
+  const textLayout = useTextLayoutWorkflow({
+    pending: pendingTextLayout,
+    runWidth: textLayoutConfig ? straightTextRunWidth({ ...textLayoutConfig, layout: null }) : 0,
+    updateTextLayout,
+    setTextLayoutPickTarget,
+    completeTextLayout,
+    cancelTextLayout,
+    containerRef,
+    canvasRef,
+    clearTransientCanvasState,
+  })
+
   function confirmCutCuttersFromTabletPanel() { confirmCutCutters(); cutWorkflowPanel.focusCanvasAfterAction() }
   function completeCutFromTabletPanel() { completePendingShapeAction(); cutWorkflowPanel.focusCanvasAfterAction() }
   function cancelCutFromTabletPanel() { cancelPendingShapeAction(); cutWorkflowPanel.focusCanvasAfterAction() }
@@ -715,10 +876,6 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   function cancelJoinFromPanel() { cancelPendingShapeAction(); joinWorkflowPanel.focusCanvasAfterAction() }
   function applyEditFromPanel() { gestures.stopNodeDrag(); resetLock(); applySketchEdit(); editWorkflowPanel.focusCanvasAfterAction() }
   function cancelEditFromPanel() { gestures.stopNodeDrag(); resetLock(); cancelSketchEdit(); editWorkflowPanel.focusCanvasAfterAction() }
-  function commitEditDimensionFromPanel() { dimEdit.commitEditDimension(); editWorkflowPanel.focusCanvasAfterAction() }
-  function cancelEditDimensionFromPanel() { dimEdit.cancelEditDimension(); editWorkflowPanel.focusCanvasAfterAction() }
-  function commitFilletFromPanel() { fillet.commitFilletDimension(); editWorkflowPanel.focusCanvasAfterAction() }
-  function cancelFilletFromPanel() { fillet.cancelFilletDimension(); editWorkflowPanel.focusCanvasAfterAction() }
   useEffect(() => {
     function handleClipboardPlacement(event: Event) { if (event instanceof CustomEvent) beginClipboardPlacement(event.detail as FeatureClipboardPayload) }
     window.addEventListener(FEATURE_CLIPBOARD_PLACEMENT_EVENT, handleClipboardPlacement)
@@ -751,7 +908,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
   useEffect(() => {
     const activeUrls = new Set(
-      project.features
+      resolvedProjectFeatures(project)
         .map((feature) => feature.kind === 'stl' ? feature.stl?.topViewDataUrl : null)
         .filter((url): url is string => !!url),
     )
@@ -777,7 +934,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       cache.set(url, image)
       image.src = url
     }
-  }, [project.features])
+  }, [project])
 
   useEffect(() => {
     return () => {
@@ -792,7 +949,12 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
   useEffect(() => {
     scheduleDraw()
-  }, [scheduleDraw, project, selection, pendingAdd, pendingMove, pendingTransform, pendingOffset, pendingClipboardPlacement, viewState, backdropImage, stlImageRevision, toolpaths, selectedOperationId, collidingClampIds, snapSettings, copyCountDraft, dimEdit.dimensionEdit, toolpathVisibility, operationHighlightKind])
+  }, [scheduleDraw, project, selection, pendingAdd, pendingMove, pendingTransform, pendingOffset, pendingClipboardPlacement, pendingTextLayout, pendingFeatureDistribution, viewState, backdropImage, stlImageRevision, toolpaths, selectedOperationId, collidingClampIds, snapSettings, copyCountDraft, dimEdit.dimensionEdit, toolpathVisibility, toolpathLevel, operationHighlightKind, canvasPalette, showOtherSide])
+
+  // The Edit-ellipse panel's fields place the radius handles, so opening or
+  // closing that panel and every field change (typed or dragged) redraws the
+  // canvas without a project write (issue #1112 rt7-g).
+  useEffect(() => subscribeCannedEditDraft(scheduleDraw), [scheduleDraw])
 
   useEffect(() => {
     sketchEditPreviewRef.current = null
@@ -854,39 +1016,63 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
   drawRef.current = () => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas || canvas.clientWidth === 0 || canvas.clientHeight === 0
+      || canvas.closest('[role="tabpanel"][aria-hidden="true"]')) return
 
-    const ctx = canvas.getContext('2d')
+    let ctx = canvas.getContext('2d')
     if (!ctx) return
 
     const project = projectRef.current
+    const features = resolvedProjectFeatures(project)
     const selection = selectionRef.current
     const pendingAdd = pendingAddRef.current
     const pendingMove = pendingMoveRef.current
     const pendingTransform = pendingTransformRef.current
     const pendingOffset = pendingOffsetRef.current
+    const pendingFeatureDistribution = pendingFeatureDistributionRef.current
     const viewState = viewStateRef.current
     const backdropImage = backdropImageRef.current
     const toolpaths = toolpathsRef.current
     const selectedOperationId = selectedOperationIdRef.current
-    const collidingClampIds = collidingClampIdsRef.current
     const copyCountDraft = copyCountDraftRef.current
     const operationHighlightKind = operationHighlightKindRef.current
     // A1.3: features the armed operation could act on (null = nothing armed).
     const operationHighlightIds = operationHighlightKind
       ? new Set(compatibleFeatureIdsForOperation(project, operationHighlightKind))
       : null
+    const distributionSources = pendingFeatureDistribution
+      ? resolveFeatureInstances(project, pendingFeatureDistribution.sourceIds)
+      : []
+    const distributionGuide = pendingFeatureDistribution?.guideId
+      ? resolveFeatureInstance(project, pendingFeatureDistribution.guideId)
+      : null
+    const distributionPlan = pendingFeatureDistribution
+      && distributionSources.length === pendingFeatureDistribution.sourceIds.length
+      && (pendingFeatureDistribution.spec.mode !== 'radial' || pendingFeatureDistribution.radialCenterPicked)
+      ? planFeatureDistribution({
+          spec: pendingFeatureDistribution.spec,
+          sourcePivot: featureDistributionPivot(distributionSources.map((source) => source.sketch.profile)),
+          sourceOrientationRadians: Math.atan2(distributionSources[0]!.transform.b, distributionSources[0]!.transform.a),
+          guideProfile: distributionGuide?.sketch.profile,
+        })
+      : null
+    const hiddenDistributionSourceIds = distributionPlan?.ok && distributionPlan.sourcePlacement
+      ? new Set(pendingFeatureDistribution?.sourceIds)
+      : null
 
-    const width = canvas.width
-    const height = canvas.height
-    const vt = computeViewTransform(project.stock, width, height, viewState)
-    const collidingClampIdSet = new Set(collidingClampIds)
+    const { width, height } = canvas
+    // Around frames the bar's surface unrolled flat, not the bar's rectangle.
+    const { vt, sheet, stock: frameStock } = computeSketchFrame(project, width, height, viewState)
+    const collidingClampIdSet = new Set(collidingClampIdsRef.current)
 
     ctx.clearRect(0, 0, width, height)
-    ctx.fillStyle = '#0f151d'
+    ctx.fillStyle = canvasPalette.background
     ctx.fillRect(0, 0, width, height)
+    // Canvas 2D can't read CSS vars, so publish this theme's full palette
+    // for the primitive helpers before anything is drawn this frame.
+    setCanvasPalette(canvasPalette)
 
-    drawGrid(ctx, vt, width, height, project.stock, project.grid)
+    drawGrid(ctx, vt, width, height, frameStock, project.grid, canvasPalette, getFeaturesWorldBounds(features))
 
     if (project.backdrop?.visible && backdropImage) {
       drawBackdropImage(
@@ -895,56 +1081,125 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         backdropImage,
         vt,
         selection.selectedNode?.type === 'backdrop',
+        canvasPalette,
         project.backdrop.name,
       )
     }
 
     stockLabelRectsRef.current = []
     if (project.stock.visible) {
-      const anyFeatureExceedsStock = project.features.some(
+      const anyFeatureExceedsStock = features.some(
         (feature) => feature.visible
           && feature.kind !== 'text'
-          && profileExceedsStock(feature.sketch.profile, project.stock),
+          && profileExceedsStock(feature.sketch.profile, frameStock),
       )
-      drawStockOutline(ctx, project.stock, vt, project.meta.units, anyFeatureExceedsStock, stockLabelRectsRef.current)
+      drawViewStockOutline(ctx, frameStock, sheet, vt, project.meta.units, anyFeatureExceedsStock, canvasPalette, stockLabelRectsRef.current)
     }
 
-    if (project.origin.visible) {
-      drawOriginMarker(ctx, project.origin, vt)
-    }
+    // The imported models inside the bar, as reference under everything else
+    // on the sheet (issue #1015 slice K). Only the sheet has them.
+    if (sheet) drawAroundModelBands(ctx, sheet, vt, (name) => t('canvas.around.modelBand', { name }), selection)
 
-    for (const feature of project.features) {
-      if (!feature.visible) continue
+    // The other face's features, as reference under everything editable (#945).
+    const ghostIds = drawOtherFace(ctx, project, features, vt, useFaceViewStore.getState().showOtherSide, t('canvas.face.through'), t('canvas.face.topOriginLanding'))
+    // A Turn or Polygon is a solid about the bar, so a flat face draws its
+    // side view — dashed and read-only, but still selectable (#1112 rt2-d).
+    const sideViewIds = drawRotarySolidSideViews(ctx, project, features, vt, selection, operationHighlightIds)
+    if (project.origin.visible) drawOriginMarker(ctx, sheet ? sheet.origin : activeOriginInStock(project), vt, canvasPalette)
+
+    const batchedLineFeatures: SketchFeature[] = []
+    // What this pass drew of the Edit-ellipse handles, published for the
+    // browser specs below: a selection-with-no-editor must draw none of them,
+    // and a handle must be seen rather than inferred from the drag.
+    let radiusHandlesDrawn = 0
+    let draftedEllipseParams: { rx: number; ry: number } | null = null
+    for (const feature of features) {
+      if (!feature.visible || (sheet && feature.kind === 'stl') || ghostIds.has(feature.id) || sideViewIds.has(feature.id) || hiddenDistributionSourceIds?.has(feature.id)) continue
 
       const selected = selection.selectedFeatureIds.includes(feature.id)
       const hovered = feature.id === selection.hoveredFeatureId
       const editing = selection.mode === 'sketch_edit' && feature.id === selection.selectedFeatureId
       const groupSelected = selection.groupFolderId !== null && selected
 
-      drawFeature(ctx, feature, vt, project.meta.units, project.meta.showFeatureInfo, selected, hovered, editing, groupSelected)
+      // While the Edit-ellipse panel is open its fields place the outline and
+      // the two handles: a dragged radius is held out of the project until Save
+      // (issue #1112 rt7-g review), so the canvas — not a store write — is what
+      // shows it. The handles read the same parameters.
+      const radiusDrag = cannedRadius.dragRef.current
+      const handleParams = cannedRadius.handleParams(feature)
+      const drawableFeature = handleParams
+        ? { ...feature, canned: { kind: ELLIPSE_CANNED_KIND, params: handleParams } }
+        : feature
+
+      const batchLine = feature.operation === 'line'
+        && !operationHighlightIds
+        && !selected
+        && !hovered
+        && !editing
+        && !groupSelected
+      if (batchLine) {
+        batchedLineFeatures.push(feature)
+      } else {
+        drawFeature(ctx, drawableFeature, vt, project.meta.units, project.meta.showFeatureInfo, selected, hovered, editing, groupSelected, project.stock.thickness, sheet)
+      }
+
+      // The two radius handles, drawn only while the Edit-ellipse panel for this
+      // row is open, the way a circle's radius handle is (issue #1112 rt7-g).
+      if (handleParams) {
+        const handles = ellipseRadiusHandles(handleParams, feature.transform)
+        const centre = ellipseRadiusCentre(feature.transform)
+        const activeAxis = radiusDrag?.featureId === feature.id
+          ? radiusDrag.axis
+          : cannedRadius.hoveredAxisRef.current
+        drawEllipseRadiusHandles(ctx, centre, handles, vt, activeAxis, canvasPalette)
+        const activeHandle = handles.find((handle) => handle.axis === activeAxis)
+        if (activeHandle) {
+          drawRadiusMeasurement(ctx, centre, activeHandle.world, vt, project.meta.units)
+        }
+        radiusHandlesDrawn += handles.length
+        draftedEllipseParams = handleParams
+      }
 
       // A1.3: when an operation is armed in the CAM menu, ring the features it
       // could act on and veil the rest, so "what would this operate on?" is visible.
+      // The ring follows the same display outlines as the feature itself: on the
+      // Around sheet a canned thread is drawn as folded stripes, so the armed
+      // highlight must ring those rather than its stored placement frame, which
+      // would run off the sheet (issue #1112 L2).
       if (operationHighlightIds) {
-        traceProfilePath(ctx, feature.sketch.profile, vt)
-        ctx.save()
-        if (operationHighlightIds.has(feature.id)) {
-          ctx.lineWidth = 3
-          ctx.strokeStyle = 'rgba(123, 199, 246, 0.95)'
-          ctx.shadowColor = 'rgba(123, 199, 246, 0.85)'
-          ctx.shadowBlur = 8
-          ctx.stroke()
-        } else if (feature.sketch.profile.closed) {
-          ctx.fillStyle = 'rgba(8, 12, 18, 0.5)'
-          ctx.fill()
+        for (const profile of featureDisplayProfiles(feature, sheet)) {
+          traceProfilePath(ctx, profile, vt)
+          ctx.save()
+          if (operationHighlightIds.has(feature.id)) {
+            ctx.lineWidth = 3
+            ctx.strokeStyle = canvasRgba('constraintHighlight', 0.95)
+            ctx.shadowColor = canvasRgba('constraintHighlight', 0.85)
+            ctx.shadowBlur = 8
+            ctx.stroke()
+          } else if (profile.closed) {
+            ctx.fillStyle = canvasPalette.veil
+            ctx.fill()
+          }
+          ctx.restore()
         }
-        ctx.restore()
       }
 
       const stlTopViewUrl = feature.kind === 'stl' ? feature.stl?.topViewDataUrl : null
       const stlTopViewImage = stlTopViewUrl ? stlImageCacheRef.current.get(stlTopViewUrl) : null
-      if (feature.kind === 'stl' && stlTopViewImage) {
-        drawStlTopViewImage(ctx, feature, stlTopViewImage, vt, selected, hovered, editing)
+      const stlDefinition = feature.kind === 'stl'
+        ? project.featureDefinitions[feature.definitionId]
+        : null
+      if (!sheet && feature.kind === 'stl' && stlTopViewImage && stlDefinition) {
+        drawStlTopViewImage(
+          ctx,
+          feature,
+          stlDefinition.profile,
+          stlTopViewImage,
+          vt,
+          selected,
+          hovered,
+          editing,
+        )
       }
 
       if (editing) {
@@ -956,7 +1211,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           isDraggingNodeRef.current
             ? selection.activeControl
             : (dimEdit.dimensionEditControlRef.current ?? selection.activeControl ?? hoveredEditControl)
-        drawSketchControls(ctx, feature.sketch.profile, vt, editControl)
+        drawSketchControls(ctx, feature.sketch.profile, vt, editControl, canvasPalette)
         if (editControl && (isDraggingNodeRef.current || dimEdit.dimensionEditControlRef.current || hoveredEditControl)) {
           drawActiveEditMeasurements(ctx, feature.sketch.profile, vt, project.meta.units, editControl)
         }
@@ -967,19 +1222,37 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         const badgeWorld = { x: b.minX, y: b.maxY }
         const badgeC = worldToCanvas(badgeWorld, vt)
         ctx.save()
-        ctx.fillStyle = 'rgba(91, 165, 216, 0.85)'
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+        ctx.fillStyle = canvasRgba('constraint', 0.85)
+        ctx.strokeStyle = canvasColors().markerHalo
         ctx.lineWidth = 1
         ctx.beginPath()
         ctx.arc(badgeC.cx - 8, badgeC.cy - 8, 7, 0, Math.PI * 2)
         ctx.fill()
         ctx.stroke()
-        ctx.fillStyle = '#fff'
+        ctx.fillStyle = canvasColors().markerHalo
         ctx.font = 'bold 10px sans-serif'
         ctx.textAlign = 'center'
         ctx.textBaseline = 'middle'
         ctx.fillText(String(feature.sketch.constraints.length), badgeC.cx - 8, badgeC.cy - 8)
         ctx.restore()
+      }
+    }
+    // Publish what this pass drew for the browser specs (issue #1112 rt7-g
+    // review): the radius handles are an in-canvas drawing, so a spec asserts
+    // the dots and the previewed outline instead of inferring them from a drag
+    // that may still have written nothing. Dev-only, like the view-state seam.
+    if (CANVAS_TEST_SEAMS) {
+      canvas.dataset.radiusHandles = String(radiusHandlesDrawn)
+      if (draftedEllipseParams) {
+        canvas.dataset.ellipseDraft = `${draftedEllipseParams.rx},${draftedEllipseParams.ry}`
+      } else {
+        delete canvas.dataset.ellipseDraft
+      }
+    }
+    drawLineFeatureBatch(ctx, batchedLineFeatures, vt, sheet)
+    if (project.meta.showFeatureInfo) {
+      for (const feature of batchedLineFeatures) {
+        drawFeatureInfo(ctx, feature, vt, project.meta.units, project.stock.thickness)
       }
     }
 
@@ -998,8 +1271,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       const anchorC = worldToCanvas(pendingConstraintDraw.anchor.point, vt)
       const constraintLineColor = lockModeGuideColor(lockModeRef.current)
       ctx.save()
-      ctx.fillStyle = 'rgba(247, 211, 148, 0.95)'
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)'
+      ctx.fillStyle = canvasRgba('activeStrong', 0.95)
+      ctx.strokeStyle = canvasColors().markerOutline
       ctx.beginPath()
       ctx.arc(anchorC.cx, anchorC.cy, 4, 0, Math.PI * 2)
       ctx.fill()
@@ -1014,7 +1287,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         ctx.lineTo(anchorC.cx, anchorC.cy)
         ctx.stroke()
         ctx.setLineDash([])
-        ctx.fillStyle = 'rgba(247, 211, 148, 0.95)'
+        ctx.fillStyle = canvasRgba('activeStrong', 0.95)
         ctx.beginPath()
         ctx.arc(refC.cx, refC.cy, 4, 0, Math.PI * 2)
         ctx.fill()
@@ -1037,14 +1310,14 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
     // Reset label rects before rebuilding
     constraintLabelRectsRef.current = []
-    for (const feature of project.features) {
-      if (!feature.visible) continue
+    for (const feature of features) {
+      if (!feature.visible || ghostIds.has(feature.id) || sideViewIds.has(feature.id)) continue
       for (const c of feature.sketch.constraints) {
         if (c.type !== 'fixed_distance' || !c.anchor_point || !c.reference_point) continue
         const isInvalid = !!c.is_invalid
-        const lineColor = isInvalid ? 'rgba(220, 60, 60, 0.85)' : 'rgba(91, 165, 216, 0.8)'
-        const dotColor = isInvalid ? 'rgba(220, 60, 60, 0.9)' : 'rgba(91, 165, 216, 0.9)'
-        const labelColor = isInvalid ? 'rgba(255, 180, 180, 0.95)' : 'rgba(200, 220, 240, 0.95)'
+        const lineColor = isInvalid ? canvasRgba('constraintInvalid', 0.85) : canvasRgba('constraint', 0.8)
+        const dotColor = isInvalid ? canvasRgba('constraintInvalid', 0.9) : canvasRgba('constraint', 0.9)
+        const labelColor = isInvalid ? canvasPalette.invalidText : canvasPalette.labelText
         const aC = worldToCanvas(c.anchor_point, vt)
         const rC = worldToCanvas(c.reference_point, vt)
         ctx.save()
@@ -1075,7 +1348,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           const padY = 2
           const halfW = metrics.width / 2 + padX
           const halfH = 7 + padY
-          ctx.fillStyle = isInvalid ? 'rgba(80, 20, 20, 0.9)' : 'rgba(18, 26, 36, 0.85)'
+          ctx.fillStyle = isInvalid ? canvasPalette.invalidBackdrop : canvasPalette.labelBackground
           ctx.fillRect(midX - halfW, midY - halfH, halfW * 2, halfH * 2)
           ctx.fillStyle = labelColor
           ctx.textAlign = 'center'
@@ -1095,29 +1368,30 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       }
     }
 
-    for (const clamp of project.clamps) {
+    // Underneath the clamps, so each box reads as the object and not the keep-out.
+    if (!sheet) drawClampClearanceOutlines(ctx, project, vt)
+
+    // On the sheet only the clamps that hold a bar are drawn, as reference bands.
+    for (const clamp of sheet ? sheet.clampBands : project.clamps) {
       if (!clamp.visible) continue
-      const selected = selection.selectedNode?.type === 'clamp' && selection.selectedNode.clampId === clamp.id
+      const selected = selection.selectedClampIds.includes(clamp.id)
+      if (sheet && drawAroundChuck(ctx, clamp, sheet, vt, selected, collidingClampIdSet.has(clamp.id))) continue
       drawClampFootprint(ctx, clamp, vt, selected, collidingClampIdSet.has(clamp.id))
-      if (selection.mode === 'sketch_edit' && selection.selectedNode?.type === 'clamp' && selection.selectedNode.clampId === clamp.id) {
-        drawSketchControls(ctx, rectProfile(clamp.x, clamp.y, clamp.w, clamp.h), vt, selection.activeControl)
+      if (!sheet && selection.mode === 'sketch_edit' && selection.selectedNode?.type === 'clamp' && selection.selectedNode.clampId === clamp.id) {
+        drawSketchControls(ctx, rectProfile(clamp.x, clamp.y, clamp.w, clamp.h), vt, selection.activeControl, canvasPalette)
       }
     }
 
-    for (const tab of project.tabs) {
+    for (const tab of sheet ? [] : project.tabs) {
       if (!tab.visible) continue
-      const selected = selection.selectedNode?.type === 'tab' && selection.selectedNode.tabId === tab.id
+      const selected = selection.selectedTabIds.includes(tab.id)
       drawTabFootprint(ctx, tab, vt, selected)
       if (selection.mode === 'sketch_edit' && selection.selectedNode?.type === 'tab' && selection.selectedNode.tabId === tab.id) {
-        drawSketchControls(ctx, rectProfile(tab.x, tab.y, tab.w, tab.h), vt, selection.activeControl)
+        drawSketchControls(ctx, rectProfile(tab.x, tab.y, tab.w, tab.h), vt, selection.activeControl, canvasPalette)
       }
     }
 
-    for (const toolpath of toolpaths) {
-      if (toolpath.moves.length > 0) {
-        drawToolpath(ctx, toolpath, vt, toolpath.operationId === selectedOperationId, toolpathVisibility ?? { cuts: true, rapids: true, plunges: true, retractions: true, directions: true })
-      }
-    }
+    ctx = renderSketchToolpaths(toolpathRenderer.surface.current, ctx, project, toolpaths, selectedOperationId, toolpathLevel, vt, toolpathVisibility, navigation.active, toolpathRenderer.observeCanvasDraw)
 
     if (marqueeStartRef.current && marqueeCurrentRef.current) {
       const x = Math.min(marqueeStartRef.current.cx, marqueeCurrentRef.current.cx)
@@ -1125,8 +1399,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       const w = Math.abs(marqueeCurrentRef.current.cx - marqueeStartRef.current.cx)
       const h = Math.abs(marqueeCurrentRef.current.cy - marqueeStartRef.current.cy)
       ctx.save()
-      ctx.fillStyle = 'rgba(91, 165, 216, 0.16)'
-      ctx.strokeStyle = 'rgba(123, 199, 246, 0.9)'
+      ctx.fillStyle = canvasRgba('constraint', 0.16)
+      ctx.strokeStyle = canvasRgba('constraintHighlight', 0.9)
       ctx.lineWidth = 1.5
       ctx.setLineDash([6, 4])
       ctx.fillRect(x, y, w, h)
@@ -1140,8 +1414,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       const w = Math.abs(zoomWindowCurrentRef.current.cx - zoomWindowStartRef.current.cx)
       const h = Math.abs(zoomWindowCurrentRef.current.cy - zoomWindowStartRef.current.cy)
       ctx.save()
-      ctx.fillStyle = 'rgba(242, 185, 92, 0.16)'
-      ctx.strokeStyle = 'rgba(247, 211, 148, 0.92)'
+      ctx.fillStyle = canvasRgba('active', 0.16)
+      ctx.strokeStyle = canvasRgba('activeStrong', 0.92)
       ctx.lineWidth = 1.5
       ctx.setLineDash([7, 4])
       ctx.fillRect(x, y, w, h)
@@ -1152,7 +1426,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     const dimensionEdit = dimEdit.dimensionEditRef.current
     const currentPreviewPoint =
       dimensionEdit
-        ? computeDimensionEditPreviewPoint(dimensionEdit, project.meta.units)
+        ? computeDimensionEditPreviewPoint(dimensionEdit, project.meta.units, faceAngles(project))
         : pendingAdd?.shape === 'origin'
           ? (
               originPreviewPointRef.current && originPreviewPointRef.current.session === pendingAdd.session
@@ -1270,12 +1544,18 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       }
     } else if (pendingAdd?.shape === 'text' && currentPreviewPoint) {
       const previewShapes = generateTextShapes(pendingAdd.config, currentPreviewPoint)
+      const faceMirror = faceArtworkMirror(project, currentPreviewPoint)
       for (const shape of previewShapes) {
-        drawPreviewProfile(ctx, shape.profile, vt, '')
+        drawPreviewProfile(ctx, faceMirror ? transformProfile(shape.profile, faceMirror) : shape.profile, vt, '')
       }
       drawPendingPoint(ctx, currentPreviewPoint, vt, snap.isActiveSnapPoint(currentPreviewPoint))
     } else if (pendingAdd && currentPreviewPoint) {
       drawPendingPoint(ctx, currentPreviewPoint, vt, snap.isActiveSnapPoint(currentPreviewPoint))
+    }
+
+    const pendingLayout = pendingTextLayoutRef.current
+    if (pendingLayout) {
+      drawTextLayoutPreview(ctx, pendingLayout, project, currentPreviewPoint, vt)
     }
 
     const currentMovePreviewPoint =
@@ -1296,7 +1576,17 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         : null
 
     if (pendingMove) {
-      const targetPoint = pendingMove.toPoint ?? currentMovePreviewPoint
+      // A typed distance stores its own preview while `toPoint` still holds the
+      // point the click ended on, so the live preview is the target while a
+      // distance edit is open — and it is already the committed target for a
+      // canned rotary move. Without an open edit the confirmed `toPoint` stays
+      // the place to draw, so a stray pointer move (the copy-count prompt)
+      // cannot drag the outline with it (issue #1112 rt6-d review).
+      const moveEdit = operationDimEditRef.current
+      const distanceEditActive = !!moveEdit && (moveEdit.kind === 'move' || moveEdit.kind === 'copy')
+      const targetPoint = distanceEditActive
+        ? currentMovePreviewPoint ?? pendingMove.toPoint
+        : pendingMove.toPoint ?? currentMovePreviewPoint
       const guideColor = lockModeGuideColor(lockModeRef.current)
 
       if (pendingMove.entityType === 'backdrop') {
@@ -1320,15 +1610,14 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             backdropImage,
             vt,
             true,
+            canvasPalette,
             'Move preview',
           )
         } else if (currentMovePreviewPoint) {
           drawPendingPoint(ctx, currentMovePreviewPoint, vt, snap.isActiveSnapPoint(currentMovePreviewPoint))
         }
       } else if (pendingMove.entityType === 'feature') {
-        const features = pendingMove.entityIds
-          .map((featureId) => project.features.find((entry) => entry.id === featureId) ?? null)
-          .filter((feature): feature is SketchFeature => feature !== null)
+        const features = resolveFeatureInstances(project, pendingMove.entityIds)
         if (features.length === 0) {
           return
         }
@@ -1348,11 +1637,23 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           if (pendingMove.mode === 'copy' && pendingMove.toPoint) {
             const parsedCount = Math.max(1, Math.floor(Number(copyCountDraft) || 1))
             for (let index = 2; index <= parsedCount; index += 1) {
+              // Copy `index` is placed by the same clamp every copy uses, from
+              // where the one before it landed: a canned rotary band cannot
+              // travel past the bar's end just because the drag was repeated
+              // (issue #1112 rt7-f review). A non-rotary copy gets the plain
+              // multiple back, exactly as before.
+              const placement = rotaryCopyStepDelta(
+                project,
+                pendingMove.entityIds,
+                targetPoint.x - pendingMove.fromPoint.x,
+                targetPoint.y - pendingMove.fromPoint.y,
+                index,
+              )
               for (const feature of features) {
                 const repeatedPreview = translateProfile(
                   feature.sketch.profile,
-                  (targetPoint.x - pendingMove.fromPoint.x) * index,
-                  (targetPoint.y - pendingMove.fromPoint.y) * index,
+                  placement.dx,
+                  placement.dy,
                 )
                 drawPreviewProfile(ctx, repeatedPreview, vt, `Copy ${index}`)
               }
@@ -1368,8 +1669,6 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         if (clamps.length === 0) {
           return
         }
-
-        const targetPoint = pendingMove.toPoint ?? currentMovePreviewPoint
 
         if (pendingMove.fromPoint && targetPoint) {
           drawMoveGuide(ctx, pendingMove.fromPoint, targetPoint, vt, guideColor)
@@ -1416,8 +1715,6 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         if (tabs.length === 0) {
           return
         }
-
-        const targetPoint = pendingMove.toPoint ?? currentMovePreviewPoint
 
         if (pendingMove.fromPoint && targetPoint) {
           drawMoveGuide(ctx, pendingMove.fromPoint, targetPoint, vt, guideColor)
@@ -1515,6 +1812,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
               backdropImage,
               vt,
               true,
+              canvasPalette,
               pendingTransform.mode === 'resize' ? 'Resize preview' : 'Rotate preview',
             )
           }
@@ -1525,9 +1823,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         return
       }
 
-      const features = pendingTransform.entityIds
-        .map((featureId) => project.features.find((entry) => entry.id === featureId) ?? null)
-        .filter((feature): feature is SketchFeature => feature !== null)
+      const features = resolveFeatureInstances(project, pendingTransform.entityIds)
 
       if (features.length === 0) {
         return
@@ -1605,9 +1901,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     }
 
     if (pendingOffset) {
-      const features = pendingOffset.entityIds
-        .map((featureId) => project.features.find((entry) => entry.id === featureId) ?? null)
-        .filter((feature): feature is SketchFeature => feature !== null)
+      const features = resolveFeatureInstances(project, pendingOffset.entityIds)
         .filter((feature) => feature.sketch.profile.closed)
       const rawOffsetPoint = currentOffsetRawPreviewPoint ?? livePointerWorldRef.current ?? snap.activeSnapRef.current?.rawPoint ?? null
       const snappedOffsetPoint = currentOffsetPreviewPoint ?? snap.activeSnapRef.current?.point ?? rawOffsetPoint
@@ -1648,14 +1942,56 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       }
     }
 
+    if (pendingFeatureDistribution) {
+      if (distributionGuide) {
+        ctx.save()
+        ctx.strokeStyle = canvasRgba('constraintHighlight', 0.95)
+        ctx.lineWidth = 3
+        traceProfilePath(ctx, distributionGuide.sketch.profile, vt)
+        ctx.stroke()
+        ctx.restore()
+      }
+      if (pendingFeatureDistribution.spec.mode === 'radial' && pendingFeatureDistribution.radialCenterPicked) {
+        drawPendingPoint(
+          ctx,
+          pendingFeatureDistribution.spec.center,
+          vt,
+          pendingFeatureDistribution.pickTarget === 'radial-center',
+        )
+      }
+      if (distributionPlan?.ok) {
+        if (distributionPlan.sourcePlacement) {
+          for (const source of distributionSources) {
+            drawPreviewProfile(
+              ctx,
+              transformProfile(source.sketch.profile, (point) => applyFeatureDistributionTransform(distributionPlan.sourcePlacement!.transform, point)),
+              vt,
+              'Feature distribution source preview',
+            )
+          }
+        }
+        for (const placement of distributionPlan.placements) {
+          for (const source of distributionSources) {
+              drawPreviewProfile(
+                ctx,
+                transformProfile(source.sketch.profile, (point) => applyFeatureDistributionTransform(placement.transform, point)),
+                vt,
+                'Feature distribution preview',
+              )
+          }
+        }
+      }
+    }
+
     if (selection.mode === 'sketch_edit' && sketchEditPreviewRef.current) {
       if (pendingSketchExtensionRef.current) {
         drawMoveGuide(ctx, pendingSketchExtensionRef.current.anchor, sketchEditPreviewRef.current.point, vt, lockModeGuideColor(lockModeRef.current))
         drawPendingPoint(ctx, pendingSketchExtensionRef.current.anchor, vt)
       }
       if (pendingExtendHitRef.current && pendingSketchEditRef.current?.subject) {
-        const subjFeature = project.features.find(
-          (f) => f.id === pendingSketchEditRef.current!.subject!.featureId,
+        const subjFeature = resolveFeatureInstance(
+          project,
+          pendingSketchEditRef.current.subject.featureId,
         )
         if (subjFeature && !subjFeature.sketch.profile.closed) {
           const subjProfile = subjFeature.sketch.profile
@@ -1676,7 +2012,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             const growingPoint = growFromStart
               ? subjProfile.start
               : subjProfile.segments[segCount - 1].to
-            drawMoveGuide(ctx, growingPoint, pendingExtendHitRef.current, vt, 'rgba(239, 188, 122, 0.75)')
+            drawMoveGuide(ctx, growingPoint, pendingExtendHitRef.current, vt)
           }
         }
       }
@@ -1688,7 +2024,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         ctx.beginPath()
         ctx.moveTo(from.cx, from.cy)
         ctx.lineTo(to.cx, to.cy)
-        ctx.strokeStyle = 'rgba(220, 80, 60, 0.85)'
+        ctx.strokeStyle = canvasRgba('constraintInvalid', 0.85)
         ctx.lineWidth = 2.5
         ctx.setLineDash([6, 4])
         ctx.stroke()
@@ -1832,7 +2168,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     getVisibleWorldBounds: () => {
       const canvas = canvasRef.current
       if (!canvas || canvas.width === 0 || canvas.height === 0) return null
-      const vt = computeViewTransform(projectRef.current.stock, canvas.width, canvas.height, viewStateRef.current)
+      const vt = computeSketchViewTransform(projectRef.current, canvas.width, canvas.height, viewStateRef.current)
       const a = canvasToWorld(0, 0, vt)
       const b = canvasToWorld(canvas.width, canvas.height, vt)
       return {
@@ -1842,7 +2178,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         maxY: Math.max(a.y, b.y),
       }
     },
-  }), [])
+  }), [setViewState])
 
   useEffect(() => {
     if (projectKey === 0) return
@@ -1866,7 +2202,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
   //      gains nothing, so it stays — and ESLint reports it as an "unused directive"
   //      warning, which is the (intentional) cost of the bail.
   // Full analysis + reproducible reorder script: planning/archive/LINT_HOOK_TYPING_DEBT_Plan.md.
-  }, [projectKey])
+  }, [projectKey, setViewState])
 
   useEffect(() => {
     const container = containerRef.current
@@ -1915,13 +2251,13 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     getBaseTransform: () => {
       const canvas = canvasRef.current
       if (!canvas) return { scale: 1, offsetX: 0, offsetY: 0 }
-      const base = computeBaseViewTransform(projectRef.current.stock, canvas.width, canvas.height)
-      return { scale: base.scale, offsetX: base.offsetX, offsetY: base.offsetY }
+      const { vt } = computeSketchFrame(projectRef.current, canvas.width, canvas.height, { zoom: 1, panX: 0, panY: 0 })
+      return { scale: vt.scale, offsetX: vt.offsetX, offsetY: vt.offsetY }
     },
     canvasToWorld: (cx, cy) => {
       const canvas = canvasRef.current
       if (!canvas) return { x: 0, y: 0 }
-      const vt = computeViewTransform(projectRef.current.stock, canvas.width, canvas.height, viewStateRef.current)
+      const { vt } = computeSketchFrame(projectRef.current, canvas.width, canvas.height, viewStateRef.current)
       return canvasToWorld(cx, cy, vt)
     },
     minZoom: MIN_SKETCH_ZOOM,
@@ -1933,8 +2269,10 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     if (selection.mode !== 'sketch_edit') return null
     if (selection.selectedFeatureIds.length !== 1) return null
     if (!selection.selectedFeatureId) return null
-    return project.features.find((feature) => feature.id === selection.selectedFeatureId)
-      ?? (project.stock.sourceFeatureId === selection.selectedFeatureId && project.stock.sourceFeature ? project.stock.sourceFeature : null)
+    return resolveFeatureInstance(project, selection.selectedFeatureId)
+      ?? (project.stock.sourceFeatureId === selection.selectedFeatureId && project.stock.sourceFeature
+        ? resolveFeatureRow(project, project.stock.sourceFeature)
+        : null)
   }
 
   function openEndpointAnchor(feature: SketchFeature, endpoint: OpenProfileEndpoint): Point { return endpoint === 'start' ? feature.sketch.profile.start : anchorPointForIndex(feature.sketch.profile, feature.sketch.profile.segments.length) }
@@ -1953,8 +2291,9 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     let best: OpenEndpointHit | null = null
     let bestDistance = OPEN_ENDPOINT_JOIN_HIT_RADIUS * OPEN_ENDPOINT_JOIN_HIT_RADIUS
 
-    for (let index = project.features.length - 1; index >= 0; index -= 1) {
-      const feature = project.features[index]
+    const features = editableProjectFeatures(project)
+    for (let index = features.length - 1; index >= 0; index -= 1) {
+      const feature = features[index]
       if (
         !feature
         || !feature.visible
@@ -2042,7 +2381,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           : null
     if (!profile || (feature && feature.locked)) return null
 
-    const vt = computeViewTransform(projectRef.current.stock, canvas.width, canvas.height, viewStateRef.current)
+    const vt = computeSketchViewTransform(projectRef.current, canvas.width, canvas.height, viewStateRef.current)
     const worldPoint = canvasToWorld(point.cx, point.cy, vt)
     const vertices = profileVertices(profile)
     let bestControl: SketchControlRef | null = null
@@ -2139,7 +2478,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     const pendingMove = pendingMoveRef.current
     const pendingTransform = pendingTransformRef.current
     const pendingOffset = pendingOffsetRef.current
-    const vt = computeViewTransform(project.stock, canvas.width, canvas.height, viewStateRef.current)
+    const vt = computeSketchViewTransform(project, canvas.width, canvas.height, viewStateRef.current)
     const pendingConstraintLive = pendingConstraintRef.current
     const constraintAnchorPicking = !!pendingConstraintLive && !pendingConstraintLive.anchor
     const constraintRefPicking = !!pendingConstraintLive && !!pendingConstraintLive.anchor && !pendingConstraintLive.reference
@@ -2167,11 +2506,21 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         scheduleDraw()
         return
       }
+      // A canned-shape edit and a rotary create session borrow `pendingAdd` only
+      // to open their side panel; the canvas is not placing anything, so there
+      // is no preview point (issue #1112 rt2-b).
+      if (pendingAdd.shape === 'canned-edit'
+        || pendingAdd.shape === 'rotary-solid'
+        || pendingAdd.shape === 'rotary-pattern') {
+        setPendingPreviewPointRef(null)
+        return
+      }
       setPendingPreviewPointRef({ point: snapped, session: pendingAdd.session })
       return
     }
 
     if (pendingMove) {
+      if (pendingMove.modelPlacementBounds && pendingMove.toPoint) return
       const moveEdit = operationDimEditRef.current
       if ((moveEdit?.kind === 'move' || moveEdit?.kind === 'copy') && pendingMove.fromPoint) {
         const distance = parseLengthInput(moveEdit.distance, project.meta.units)
@@ -2189,6 +2538,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     }
 
     if (pendingTransform) {
+      if (pendingTransform.modelAlignment && pendingTransform.referenceEnd) return
       const constrainedPoint =
         pendingTransform.mode === 'resize' && pendingTransform.referenceStart && pendingTransform.referenceEnd
           ? projectPointOntoLine(snapped, pendingTransform.referenceStart, pendingTransform.referenceEnd)
@@ -2256,16 +2606,14 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             : null
         } else if (pending && pending.phase === 'pick-reference' && pending.subject) {
           // Keep subject point highlighted + show reference candidate
-          const hit = segmentHitTest(livePoint, project, vt, { openOnly: false })
+          const hit = segmentHitTest(livePoint, project, vt, { openOnly: false, referenceFeatures: referenceProjectFeatures(project, useFaceViewStore.getState().showOtherSide) })
           sketchEditPreviewRef.current = hit
             ? { point: hit.point, mode: sketchEditTool }
             : { point: pending.subject.point, mode: sketchEditTool }
 
           // Extend preview: compute extension-line intersection for dashed preview
           if (sketchEditTool === 'extend' && hit) {
-            const subjFeature = project.features.find(
-              (f) => f.id === pending.subject!.featureId,
-            )
+            const subjFeature = resolveFeatureInstance(project, pending.subject.featureId)
             if (subjFeature && !subjFeature.sketch.profile.closed) {
               const subjProfile = subjFeature.sketch.profile
               const subjSegIndex = pending.subject!.segmentIndex
@@ -2288,9 +2636,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                 const subjResolved = resolveProfileSegments(subjProfile)
                 const subjSeg = subjResolved[subjSegIndex]
                 if (subjSeg) {
-                  const tgtFeature = project.features.find(
-                    (f) => f.id === hit.featureId,
-                  )
+                  const tgtFeature = resolveFeatureInstance(project, hit.featureId)
                   if (tgtFeature) {
                     const tgtResolved = resolveProfileSegments(
                       tgtFeature.sketch.profile,
@@ -2377,9 +2723,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
 
           // Trim preview: compute span that would be removed
           if (sketchEditTool === 'trim' && hit && pending.subject) {
-            const trimSubjFeature = project.features.find(
-              (f) => f.id === pending.subject!.featureId,
-            )
+            const trimSubjFeature = resolveFeatureInstance(project, pending.subject.featureId)
             if (trimSubjFeature && !trimSubjFeature.sketch.profile.closed) {
               const trimProfile = trimSubjFeature.sketch.profile
               const trimSegIndex = pending.subject.segmentIndex
@@ -2389,9 +2733,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
               const trimSubjResolved = resolveProfileSegments(trimProfile)
               const trimSubjSeg = trimSubjResolved[trimSegIndex]
               if (trimSubjSeg) {
-                const trimTgtFeature = project.features.find(
-                  (f) => f.id === hit.featureId,
-                )
+                const trimTgtFeature = resolveFeatureInstance(project, hit.featureId)
                 if (trimTgtFeature) {
                   const trimTgtResolved = resolveProfileSegments(
                     trimTgtFeature.sketch.profile,
@@ -2507,6 +2849,14 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     })
   }
 
+  const overlapFeaturePicker = useOverlapFeaturePicker({
+    containerRef,
+    canvasRef,
+    clearTransientCanvasState,
+    selectFeature,
+    hoverFeature,
+  })
+
   const keyboard = useCanvasKeyboard({
     projectRef,
     selectionRef,
@@ -2514,6 +2864,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     pendingMoveRef,
     pendingTransformRef,
     pendingOffsetRef,
+    pendingFeatureDistributionRef,
+    pendingTextLayoutRef,
     pendingShapeActionRef,
     pendingSketchEditRef,
     viewStateRef,
@@ -2533,6 +2885,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     originPreviewPointRef,
     hoveredEditControlRef,
     canvasRef,
+    overlapFeaturePickerOpen: overlapFeaturePicker.isOpen,
     dimEdit,
     constraint,
     move,
@@ -2552,9 +2905,15 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     cancelPendingMove,
     cancelPendingTransform,
     cancelPendingOffset,
+    cancelFeatureDistribution,
+    setFeatureDistributionPickTarget,
+    setTextLayoutPickTarget,
+    setTextLayoutCenter,
+    cancelTextLayout,
     confirmCutCutters,
     cancelPendingShapeAction,
-    cancelPendingSketchEdit,
+    setSketchEditTool,
+    cancelOverlapFeaturePicker: overlapFeaturePicker.cancel,
     completePendingMove,
     completePendingShapeAction,
     beginHistoryTransaction,
@@ -2566,6 +2925,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     setPendingTransformPreviewPointRef,
     setPendingOffsetPreviewPointRef,
     setPendingOffsetRawPreviewPointRef,
+    setPendingShapeActionKeepOriginals,
+    setPendingTransformKeepOriginals,
     setCopyCountDraft,
     setOperationDimEdit,
     copyCountDraft,
@@ -2574,7 +2935,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     resetLock,
   })
 
-  const gestures = usePointerGestures({
+  const gestures = usePointerGestures({ ...createReferencePickContext(() => pendingClipboardPlacementRef.current !== null),
     isDraggingNodeRef,
     dragStartWorldRef,
     touchDragPendingRef,
@@ -2595,6 +2956,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     pendingMoveRef,
     pendingTransformRef,
     pendingOffsetRef,
+    pendingFeatureDistributionRef,
+    pendingTextLayoutRef,
     pendingShapeActionRef,
     pendingMovePreviewPointRef,
     pendingConstraintRef,
@@ -2613,6 +2976,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     snap,
     contextMenu,
     dimEdit,
+    cannedRadius,
     isGestureActiveRef,
     hitEditableControl,
     editableFeature,
@@ -2651,18 +3015,21 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     onZoomWindowComplete,
   })
 
-  const clickPlacement = useClickPlacement({
+  const clickPlacement = useClickPlacement({ ...createReferencePickContext(() => pendingClipboardPlacementRef.current !== null),
     suppressClickRef,
     didPanRef,
     isDraggingNodeRef,
     zoomWindowActive,
     multiSelectMode,
+    clearOverlapFeaturePicker: overlapFeaturePicker.dismiss,
+    openOverlapFeaturePicker: overlapFeaturePicker.open,
     selectionRef,
     projectRef,
     pendingAddRef,
     pendingMoveRef,
     pendingTransformRef,
     pendingOffsetRef,
+    pendingFeatureDistributionRef,
     pendingShapeActionRef,
     viewStateRef,
     pendingConstraintRef,
@@ -2742,14 +3109,19 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     completePendingTransform,
     completePendingOffset,
     cancelPendingOffset,
+    setFeatureDistributionGuide,
+    setTextLayoutGuide,
+    setTextLayoutCenter,
+    pendingTextLayoutRef,
+    setFeatureDistributionRadialCenter,
     beginHistoryTransaction,
   })
 
   const editingFeature =
     selection.mode === 'sketch_edit' && selection.selectedFeatureId
-      ? project.features.find((feature) => feature.id === selection.selectedFeatureId) ??
+      ? resolveFeatureInstance(project, selection.selectedFeatureId) ??
         (project.stock.sourceFeatureId === selection.selectedFeatureId && project.stock.sourceFeature
-          ? project.stock.sourceFeature
+          ? resolveFeatureRow(project, project.stock.sourceFeature)
           : null)
       : null
   const editingClamp = (() => {
@@ -2786,12 +3158,38 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
     pendingDraftProfile ? profileHasSelfIntersection(pendingDraftProfile) : false
   const pendingDraftExceedsStock =
     pendingDraftProfile ? profileExceedsStock(pendingDraftProfile, project.stock) : false
+  const textGuideName = pendingTextLayout?.guideId
+    ? resolveFeatureInstance(project, pendingTextLayout.guideId)?.name ?? null
+    : null
+  const textLayoutMeasure = textLayoutConfig ? measureTextLayout(textLayoutConfig) : null
+
+  const featureDistributionPanelState = pendingFeatureDistribution
+    ? (() => {
+        const sources = resolveFeatureInstances(project, pendingFeatureDistribution.sourceIds)
+        const guide = pendingFeatureDistribution.guideId
+          ? resolveFeatureInstance(project, pendingFeatureDistribution.guideId)
+          : null
+        const sourcePivot = featureDistributionPivot(sources.map((source) => source.sketch.profile))
+        return {
+          sourcePivot,
+          guideName: guide?.name ?? null,
+          plan: planFeatureDistribution({
+            spec: pendingFeatureDistribution.spec,
+            sourcePivot,
+            sourceOrientationRadians: sources[0]
+              ? Math.atan2(sources[0].transform.b, sources[0].transform.a)
+              : 0,
+            guideProfile: guide?.sketch.profile,
+          }),
+        }
+      })()
+    : null
 
   return (
     <div ref={containerRef} className="sketch-canvas-container">
       <canvas
         ref={canvasRef}
-        className={`sketch-canvas ${pendingAdd || pendingMove || pendingTransform || pendingOffset || pendingShapeAction || pendingClipboardPlacement ? 'sketch-canvas--placing' : ''}`}
+        className={`sketch-canvas ${pendingAdd || pendingMove || pendingTransform || pendingOffset || pendingFeatureDistribution || pendingShapeAction || pendingClipboardPlacement ? 'sketch-canvas--placing' : ''}`}
         onPointerDown={gestures.handlePointerDown}
         onPointerUp={gestures.handlePointerUp}
         onPointerCancel={gestures.handlePointerUp}
@@ -2802,54 +3200,84 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
         onContextMenu={contextMenu.handleContextMenu}
         tabIndex={0}
       />
+      <OverlapFeaturePicker picker={overlapFeaturePicker} />
       <CreationTargetBadge />
       {!depthLegendCollapsed ? <DepthLegend onToggleDepthLegend={onToggleDepthLegend} /> : null}
-      {(toolpaths && toolpaths.some((tp) => tp.moves.length > 0)) && toolpathVisibility && onToolpathVisibilityChange && (
-        <ToolpathVisibilityPanel
-          visibility={toolpathVisibility}
-          onChange={onToolpathVisibilityChange}
-          className="sketch-toolpath-vis"
-        />
-      )}
+      <SketchToolpathControls
+        project={project}
+        toolpaths={toolpaths}
+        selectedOperationId={selectedOperationId}
+        visibility={toolpathVisibility}
+        onVisibilityChange={onToolpathVisibilityChange}
+        expanded={toolpathPanelExpanded}
+        onExpandedChange={onToolpathPanelExpandedChange}
+        renderer={toolpathRenderer.control}
+        level={toolpathLevel}
+        levelValues={toolpathLevelValues}
+        onLevelChange={onToolpathLevelChange}
+      />
       <ConstraintEditPanel constraint={constraint} />
       <DrivingDimensionPanel driving={drivingWf} />
+      {pendingFeatureDistribution && featureDistributionPanelState && (
+        <FeatureDistributionPanel
+          pending={pendingFeatureDistribution}
+          plan={featureDistributionPanelState.plan}
+          guideName={featureDistributionPanelState.guideName}
+          panel={featureDistribution.featureDistributionWorkflowPanel}
+          onUpdate={updateFeatureDistribution}
+          onPickGuide={featureDistribution.pickGuideFromPanel}
+          onPickCenter={featureDistribution.pickRadialCenterFromPanel}
+          onCancelPick={featureDistribution.cancelFeatureDistributionPickFromPanel}
+          onComplete={featureDistribution.completeFeatureDistributionFromPanel}
+          onCancel={featureDistribution.cancelFeatureDistributionFromPanel}
+        />
+      )}
+      <PlasmaStartPointPicker canvasRef={canvasRef} project={project} projectKey={projectKey} viewState={viewState} selectedOperationId={selectedOperationId} available={isActive && !pendingAdd && !pendingMove && !pendingTransform && !pendingOffset && !pendingShapeAction && !pendingClipboardPlacement && !pendingFeatureDistribution && !pendingTextLayout && !pendingConstraint && !pendingDimension && !tapeMeasure && selection.mode === 'feature'} />
+      <NestPanelHost containerRef={containerRef} canvasRef={canvasRef} clearTransientCanvasState={clearTransientCanvasState} />
+      {pendingTextLayout && textLayoutConfig && (
+        <TextLayoutPanel
+          layout={pendingTextLayout.layout}
+          centerPicked={pendingTextLayout.center !== null}
+          guideName={textGuideName}
+          pickTarget={pendingTextLayout.pickTarget}
+          measure={textLayoutMeasure}
+          effectiveSize={textLayoutConfig.size * (textLayoutMeasure?.scale ?? 1)}
+          panel={textLayout.textLayoutWorkflowPanel}
+          onChangeMode={textLayout.changeTextLayoutMode}
+          onUpdate={textLayout.updateTextLayoutFromPanel}
+          onPickGuide={textLayout.pickTextGuideFromPanel}
+          onPickCenter={textLayout.pickTextCenterFromPanel}
+          onCancelPick={textLayout.cancelTextPickFromPanel}
+          onComplete={textLayout.completeTextLayoutFromPanel}
+          onCancel={textLayout.cancelTextLayoutFromPanel}
+        />
+      )}
       {pendingOffset && (
         <CanvasWorkflowPanel
-          title="Offset"
-          step={offset.offsetDistanceEditActive ? 'Set distance' : 'Preview distance'}
+          title={t('canvas.offset.title')}
+          step={offset.offsetDistanceEditActive ? t('canvas.offset.step.setDistance') : t('canvas.offset.step.previewDistance')}
           position={offset.offsetWorkflowPanel.position}
           panelRef={offset.offsetWorkflowPanel.panelRef}
           handleProps={offset.offsetWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={offset.offsetWorkflowPanel.actionRowProps}
           className="canvas-workflow-panel--offset"
-          moveLabel="Move offset controls"
+          moveLabel={t('canvas.offset.moveLabel')}
           actions={(
             <>
               {offset.offsetDistanceEditActive ? (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={offset.commitOffsetDistanceEditFromPanel}
-                >Confirm</button>
+                <CanvasWorkflowConfirm label={t('canvas.offset.confirm')} onClick={offset.commitOffsetDistanceEditFromPanel} />
               ) : (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn"
-                  onClick={offset.triggerDimensionFromOffsetPanel}
-                >Distance</button>
+                <CanvasWorkflowAction shortcut={CANVAS_SHORTCUT.dimensions} label={t('canvas.offset.distanceButton')} onClick={offset.triggerDimensionFromOffsetPanel} />
               )}
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={offset.cancelOffsetFromPanel}
-              >Cancel</button>
+              <CanvasWorkflowCancel label={t('canvas.offset.cancel')} onClick={offset.cancelOffsetFromPanel} />
             </>
           )}
         >
           {offset.offsetDistanceEditActive && operationDimEdit?.kind === 'offset' ? (
             <div className="canvas-workflow-panel__meta">
               <label className="canvas-workflow-panel__field">
-                <span>Distance</span>
+                <span>{t('canvas.field.distance')}</span>
                 <input
                   ref={dimEdit.widthInputRef}
                   className="canvas-workflow-panel__count-input"
@@ -2874,41 +3302,33 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             </div>
           ) : (
             <div className="canvas-workflow-panel__summary">
-              Move inside or outside the feature to preview. Click to commit.
+              {t('canvas.offset.summary')}
             </div>
           )}
         </CanvasWorkflowPanel>
       )}
       {showJoinFlowPanel && pendingShapeAction?.kind === 'join' && (
         <CanvasWorkflowPanel
-          title="Join"
-          step="Select features"
+          title={t('canvas.join.title')}
+          step={t('canvas.join.step.selectFeatures')}
           position={joinWorkflowPanel.position}
           panelRef={joinWorkflowPanel.panelRef}
           handleProps={joinWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={joinWorkflowPanel.actionRowProps}
           className="canvas-workflow-panel--join"
-          moveLabel="Move join controls"
+          moveLabel={t('canvas.join.moveLabel')}
           actions={(
             <>
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                disabled={pendingShapeAction.entityIds.length < 2}
-                onClick={completeJoinFromPanel}
-              >Confirm</button>
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={cancelJoinFromPanel}
-              >Cancel</button>
+              <CanvasWorkflowConfirm label={t('canvas.join.confirm')} disabled={pendingShapeAction.entityIds.length < 2} onClick={completeJoinFromPanel} />
+              <CanvasWorkflowCancel label={t('canvas.join.cancel')} onClick={cancelJoinFromPanel} />
             </>
           )}
         >
           <div className="canvas-workflow-panel__summary">
             {pendingShapeAction.entityIds.length < 2
-              ? 'Select at least two closed features.'
-              : `${pendingShapeAction.entityIds.length} closed features selected.`}
+              ? t('canvas.join.summary.tooFew')
+              : tPlural(pendingShapeAction.entityIds.length, 'canvas.join.summary.count.one', 'canvas.join.summary.count.other')}
           </div>
           <div className="canvas-workflow-panel__meta">
             <label className="canvas-workflow-panel__check">
@@ -2920,54 +3340,41 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                   joinWorkflowPanel.focusCanvasAfterAction()
                 }}
               />
-              <span>Keep originals</span>
+              <span>{withShortcut(t('canvas.join.keepOriginals'), CANVAS_SHORTCUT.keepOriginals)}</span>
             </label>
           </div>
         </CanvasWorkflowPanel>
       )}
       {showCutFlowPanel && pendingShapeAction?.kind === 'cut' && (
         <CanvasWorkflowPanel
-          title="Cut"
-          step={pendingShapeAction.phase === 'cutters' ? 'Select cutters' : 'Select targets'}
+          title={t('canvas.cut.title')}
+          step={pendingShapeAction.phase === 'cutters' ? t('canvas.cut.step.selectCutters') : t('canvas.cut.step.selectTargets')}
           position={cutWorkflowPanel.position}
           panelRef={cutWorkflowPanel.panelRef}
           handleProps={cutWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={cutWorkflowPanel.actionRowProps}
           className="canvas-workflow-panel--cut"
-          moveLabel="Move cut controls"
+          moveLabel={t('canvas.cut.moveLabel')}
           actions={(
             <>
               {pendingShapeAction.phase === 'cutters' ? (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  disabled={pendingShapeAction.cutterIds.length === 0}
-                  onClick={confirmCutCuttersFromTabletPanel}
-                >Next</button>
+                <CanvasWorkflowAction variant="confirm" shortcut={CANVAS_SHORTCUT.dimensions} label={t('canvas.cut.next')} disabled={pendingShapeAction.cutterIds.length === 0} onClick={confirmCutCuttersFromTabletPanel} />
               ) : (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  disabled={pendingShapeAction.targetIds.length === 0}
-                  onClick={completeCutFromTabletPanel}
-                >Confirm</button>
+                <CanvasWorkflowConfirm label={t('canvas.cut.confirm')} disabled={pendingShapeAction.targetIds.length === 0} onClick={completeCutFromTabletPanel} />
               )}
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={cancelCutFromTabletPanel}
-              >Cancel</button>
+              <CanvasWorkflowCancel label={t('canvas.cut.cancel')} onClick={cancelCutFromTabletPanel} />
             </>
           )}
         >
           <div className="canvas-workflow-panel__summary">
             {pendingShapeAction.phase === 'cutters'
               ? pendingShapeAction.cutterIds.length === 0
-                ? 'Select features to mark cutters.'
-                : `${pendingShapeAction.cutterIds.length} cutter${pendingShapeAction.cutterIds.length === 1 ? '' : 's'} selected.`
+                ? t('canvas.cut.summary.noCutters')
+                : tPlural(pendingShapeAction.cutterIds.length, 'canvas.cut.summary.cutters.one', 'canvas.cut.summary.cutters.other')
               : pendingShapeAction.targetIds.length === 0
-                ? `${pendingShapeAction.cutterIds.length} cutter${pendingShapeAction.cutterIds.length === 1 ? '' : 's'} locked. Select target features.`
-                : `${pendingShapeAction.targetIds.length} target${pendingShapeAction.targetIds.length === 1 ? '' : 's'} selected.`}
+                ? tPlural(pendingShapeAction.cutterIds.length, 'canvas.cut.summary.cuttersLocked.one', 'canvas.cut.summary.cuttersLocked.other')
+                : tPlural(pendingShapeAction.targetIds.length, 'canvas.cut.summary.targets.one', 'canvas.cut.summary.targets.other')}
           </div>
           <div className="canvas-workflow-panel__meta">
             <label className="canvas-workflow-panel__check">
@@ -2979,451 +3386,49 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                   cutWorkflowPanel.focusCanvasAfterAction()
                 }}
               />
-              <span>Keep originals</span>
+              <span>{withShortcut(t('canvas.cut.keepOriginals'), CANVAS_SHORTCUT.keepOriginals)}</span>
             </label>
           </div>
         </CanvasWorkflowPanel>
       )}
-      {creation.creationPanelShape && pendingAdd && (
-        <CanvasWorkflowPanel
-          title={
-            creation.creationPanelShape === 'rect' ? 'Rectangle'
-            : creation.creationPanelShape === 'circle' ? 'Circle'
-            : creation.creationPanelShape === 'ellipse' ? 'Ellipse'
-            : creation.creationPanelShape === 'tab' ? 'Tab'
-            : creation.creationPanelShape === 'clamp' ? 'Clamp'
-            : creation.creationPanelShape === 'polygon' ? 'Polygon'
-            : creation.creationPanelShape === 'spline' ? 'Spline'
-            : creation.creationPanelShape === 'slot' ? 'Slot'
-            : creation.creationPanelShape === 'ngon' ? 'Polygon'
-            : creation.creationPanelShape === 'gear' ? 'Gear'
-            : creation.creationPanelShape === 'roundrect' ? 'Rounded Rectangle'
-            : creation.creationPanelShape === 'chamferrect' ? 'Chamfered Rectangle'
-            : 'Composite'
-          }
-          step={
-            creation.creationDimEditActive ? 'Enter dimensions'
-            : creation.creationPanelShape === 'composite'
-              ? (pendingAdd.shape === 'composite' && pendingAdd.start
-                ? (pendingAdd.currentMode === 'arc' && pendingAdd.pendingArcEnd
-                  ? 'Click arc curvature point'
-                  : `Add ${pendingAdd.currentMode} points`)
-                : 'Click first point')
-            : (creation.creationPanelShape === 'polygon' || creation.creationPanelShape === 'spline')
-              ? (creation.creationPanelHasPoints
-                ? ('points' in pendingAdd && pendingAdd.points.length < 2
-                  ? 'Add one more point'
-                  : 'Add points or close')
-                : 'Click first point')
-            : creation.creationPanelShape === 'slot'
-              ? (pendingAdd.shape === 'slot' && pendingAdd.points.length >= 2
-                ? 'Move cursor to set width, click to commit'
-                : pendingAdd.shape === 'slot' && pendingAdd.points.length === 1
-                  ? 'Click second end center or enter dimensions'
-                  : 'Click first end center')
-            : creation.creationPanelShape === 'gear'
-              ? (pendingAdd.shape === 'gear' && pendingAdd.outsideRadius !== null ? 'Set gear parameters' : pendingAdd.shape === 'gear' && pendingAdd.anchor ? 'Click to set outside radius or enter radius' : 'Click center point')
-            : creation.creationPanelHasAnchor
-              ? (creation.creationPanelShape === 'circle'
-                ? 'Click to set radius or enter dimensions'
-                : creation.creationPanelShape === 'ellipse'
-                  ? 'Click to set radii or enter dimensions'
-                  : creation.creationPanelShape === 'ngon'
-                    ? 'Click to set radius'
-                    : 'Click opposite corner or enter dimensions')
-              : (creation.creationPanelShape === 'circle' || creation.creationPanelShape === 'ellipse' || creation.creationPanelShape === 'ngon')
-                ? 'Click center point'
-                : 'Click first corner'
-          }
-          position={creation.creationWorkflowPanel.position}
-          panelRef={creation.creationWorkflowPanel.panelRef}
-          handleProps={creation.creationWorkflowPanel.handleProps}
-          actionRowProps={creation.creationWorkflowPanel.actionRowProps}
-          className="canvas-workflow-panel--creation"
-          moveLabel="Move creation controls"
-          actions={(
-            <>
-              {creation.creationDimEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={creation.commitCreationDimensionEdit}
-                >Confirm</button>
-              )}
-              {(pendingAdd.shape === 'polygon' || pendingAdd.shape === 'spline') && 'points' in pendingAdd && pendingAdd.points.length >= 2 && creationTarget !== 'region' && !creation.creationDimEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={creation.finishOpenPathFromPanel}
-                >Finish</button>
-              )}
-              {pendingAdd.shape === 'composite' && pendingAdd.segments.length >= 1 && !pendingAdd.pendingArcEnd && creationTarget !== 'region' && !creation.creationDimEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={creation.finishOpenCompositeFromPanel}
-                >Finish</button>
-              )}
-              {pendingAdd.shape === 'gear' && pendingAdd.outsideRadius !== null && !creation.creationDimEditActive && (<button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={creation.completeGearFromPanel}>Confirm</button>)}
-              {creation.creationCanDimEdit && !creation.creationDimEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn"
-                  onClick={creation.triggerDimensionFromCreationPanel}
-                >{pendingAdd.shape === 'slot' && 'points' in pendingAdd && pendingAdd.points.length >= 2 ? 'Width' : (pendingAdd.shape === 'ngon' || pendingAdd.shape === 'gear') ? 'Radius' : 'Dimensions'}</button>
-              )}
-              {((creation.creationPanelHasPoints && pendingAdd.shape !== 'slot') || (pendingAdd.shape === 'composite' && pendingAdd.start)) && !creation.creationDimEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn"
-                  onClick={creation.undoFromCreationPanel}
-                >Undo</button>
-              )}
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={creation.cancelCreationFromPanel}
-              >Cancel</button>
-            </>
-          )}
-        >
-          {pendingAdd.shape === 'composite' && pendingAdd.start && !pendingAdd.closed && !creation.creationDimEditActive && (
-            <div className="canvas-workflow-panel__meta canvas-workflow-panel__mode-row">
-              <button
-                type="button"
-                className={`tablet-cmd-btn ${pendingAdd.currentMode === 'line' ? 'tablet-cmd-btn--active' : ''}`}
-                onClick={() => creation.setCompositeModeFromPanel('line')}
-              >Line</button>
-              <button
-                type="button"
-                className={`tablet-cmd-btn ${pendingAdd.currentMode === 'arc' ? 'tablet-cmd-btn--active' : ''}`}
-                onClick={() => creation.setCompositeModeFromPanel('arc')}
-              >Arc</button>
-              <button
-                type="button"
-                className={`tablet-cmd-btn ${pendingAdd.currentMode === 'spline' ? 'tablet-cmd-btn--active' : ''}`}
-                onClick={() => creation.setCompositeModeFromPanel('spline')}
-              >Spline</button>
-            </div>
-          )}
-          {creation.creationDimEditActive && dimEdit.dimensionEdit && (
-            <div className="canvas-workflow-panel__meta">
-              {dimEdit.dimensionEdit.shape === 'circle' ? (
-                <label className="canvas-workflow-panel__field">
-                  <span>Radius</span>
-                  <input
-                    ref={dimEdit.radiusInputRef}
-                    className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={dimEdit.dimensionEdit.radius}
-                    onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, radius: e.target.value } : null)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        creation.commitCreationDimensionEdit()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        creation.cancelCreationDimensionEdit()
-                      }
-                    }}
-                    autoFocus
-                  />
-                </label>
-              ) : (dimEdit.dimensionEdit.shape === 'composite' && dimEdit.dimensionEdit.arcStart && dimEdit.dimensionEdit.arcEnd) ? (
-                <label className="canvas-workflow-panel__field">
-                  <span>Radius</span>
-                  <input
-                    ref={dimEdit.radiusInputRef}
-                    className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={dimEdit.dimensionEdit.radius}
-                    onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, radius: e.target.value } : null)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        creation.commitCreationDimensionEdit()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        creation.cancelCreationDimensionEdit()
-                      }
-                    }}
-                    autoFocus
-                  />
-                </label>
-              ) : (dimEdit.dimensionEdit.shape === 'polygon' || dimEdit.dimensionEdit.shape === 'spline' || dimEdit.dimensionEdit.shape === 'composite') ? (
-                <>
-                  <label className="canvas-workflow-panel__field">
-                    <span>Length</span>
-                    <input
-                      ref={dimEdit.widthInputRef}
-                      className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                      type="text"
-                      inputMode="decimal"
-                      value={dimEdit.dimensionEdit.length}
-                      onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, length: e.target.value } : null)}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onKeyDown={(e) => {
-                        e.stopPropagation()
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          creation.commitCreationDimensionEdit()
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault()
-                          creation.cancelCreationDimensionEdit()
-                        } else if (e.key === 'Tab') {
-                          e.preventDefault()
-                          dimEdit.heightInputRef.current?.focus({ preventScroll: true })
-                        }
-                      }}
-                      autoFocus
-                    />
-                  </label>
-                  <label className="canvas-workflow-panel__field">
-                    <span>Angle</span>
-                    <input
-                      ref={dimEdit.heightInputRef}
-                      className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                      type="text"
-                      inputMode="decimal"
-                      value={dimEdit.dimensionEdit.angle}
-                      onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, angle: e.target.value } : null)}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onKeyDown={(e) => {
-                        e.stopPropagation()
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          creation.commitCreationDimensionEdit()
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault()
-                          creation.cancelCreationDimensionEdit()
-                        } else if (e.key === 'Tab') {
-                          e.preventDefault()
-                          if (pendingAdd?.shape === 'composite' && pendingAdd.currentMode === 'arc' && !pendingAdd.pendingArcEnd) {
-                            dimEdit.radiusInputRef.current?.focus({ preventScroll: true })
-                          } else {
-                            dimEdit.widthInputRef.current?.focus({ preventScroll: true })
-                          }
-                        }
-                      }}
-                    />
-                  </label>
-                  {pendingAdd?.shape === 'composite' && pendingAdd.currentMode === 'arc' && !pendingAdd.pendingArcEnd && (
-                    <label className="canvas-workflow-panel__field">
-                      <span>Radius</span>
-                      <input
-                        ref={dimEdit.radiusInputRef}
-                        className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                        type="text"
-                        inputMode="decimal"
-                        value={dimEdit.dimensionEdit.radius}
-                        onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, radius: e.target.value } : null)}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onKeyDown={(e) => {
-                          e.stopPropagation()
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            creation.commitCreationDimensionEdit()
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault()
-                            creation.cancelCreationDimensionEdit()
-                          } else if (e.key === 'Tab') {
-                            e.preventDefault()
-                            dimEdit.widthInputRef.current?.focus({ preventScroll: true })
-                          }
-                        }}
-                      />
-                    </label>
-                  )}
-                </>
-              ) : dimEdit.dimensionEdit.shape === 'slot' ? (
-                dimEdit.dimensionEdit.arcEnd ? (
-                  <label className="canvas-workflow-panel__field">
-                    <span>Width</span>
-                    <input
-                      ref={dimEdit.widthInputRef}
-                      className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                      type="text"
-                      inputMode="decimal"
-                      value={dimEdit.dimensionEdit.width}
-                      onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, width: e.target.value } : null)}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onKeyDown={(e) => {
-                        e.stopPropagation()
-                        if (e.key === 'Enter') { e.preventDefault(); creation.commitCreationDimensionEdit() }
-                        else if (e.key === 'Escape') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                      }}
-                      autoFocus
-                    />
-                  </label>
-                ) : (
-                  <>
-                    <label className="canvas-workflow-panel__field">
-                      <span>Length</span>
-                      <input
-                        ref={dimEdit.widthInputRef}
-                        className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                        type="text"
-                        inputMode="decimal"
-                        value={dimEdit.dimensionEdit.length}
-                        onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, length: e.target.value } : null)}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onKeyDown={(e) => {
-                          e.stopPropagation()
-                          if (e.key === 'Enter') { e.preventDefault(); creation.commitCreationDimensionEdit() }
-                          else if (e.key === 'Escape') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                          else if (e.key === 'Tab') { e.preventDefault(); dimEdit.heightInputRef.current?.focus({ preventScroll: true }) }
-                        }}
-                        autoFocus
-                      />
-                    </label>
-                    <label className="canvas-workflow-panel__field">
-                      <span>Angle °</span>
-                      <input
-                        ref={dimEdit.heightInputRef}
-                        className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                        type="text"
-                        inputMode="decimal"
-                        value={dimEdit.dimensionEdit.angle}
-                        onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, angle: e.target.value } : null)}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onKeyDown={(e) => {
-                          e.stopPropagation()
-                          if (e.key === 'Enter') { e.preventDefault(); creation.commitCreationDimensionEdit() }
-                          else if (e.key === 'Escape') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                          else if (e.key === 'Tab') { e.preventDefault(); dimEdit.radiusInputRef.current?.focus({ preventScroll: true }) }
-                        }}
-                      />
-                    </label>
-                    <label className="canvas-workflow-panel__field">
-                      <span>Width</span>
-                      <input
-                        ref={dimEdit.radiusInputRef}
-                        className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                        type="text"
-                        inputMode="decimal"
-                        value={dimEdit.dimensionEdit.radius}
-                        onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, radius: e.target.value } : null)}
-                        onFocus={(e) => e.currentTarget.select()}
-                        onKeyDown={(e) => {
-                          e.stopPropagation()
-                          if (e.key === 'Enter') { e.preventDefault(); creation.commitCreationDimensionEdit() }
-                          else if (e.key === 'Escape') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                          else if (e.key === 'Tab') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                        }}
-                      />
-                    </label>
-                  </>
-                )
-              ) : (dimEdit.dimensionEdit.shape === 'ngon' || dimEdit.dimensionEdit.shape === 'gear') ? (
-                <label className="canvas-workflow-panel__field">
-                  <span>Radius</span>
-                  <input
-                    ref={dimEdit.radiusInputRef}
-                    className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={dimEdit.dimensionEdit.radius}
-                    onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, radius: e.target.value } : null)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') { e.preventDefault(); creation.commitCreationDimensionEdit() }
-                      else if (e.key === 'Escape') { e.preventDefault(); creation.cancelCreationDimensionEdit() }
-                    }}
-                    autoFocus
-                  />
-                </label>
-              ) : (
-                <>
-                  <label className="canvas-workflow-panel__field">
-                    <span>Width</span>
-                    <input
-                      ref={dimEdit.widthInputRef}
-                      className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                      type="text"
-                      inputMode="decimal"
-                      value={dimEdit.dimensionEdit.width}
-                      onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, width: e.target.value } : null)}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onKeyDown={(e) => {
-                        e.stopPropagation()
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          creation.commitCreationDimensionEdit()
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault()
-                          creation.cancelCreationDimensionEdit()
-                        } else if (e.key === 'Tab') {
-                          e.preventDefault()
-                          dimEdit.heightInputRef.current?.focus({ preventScroll: true })
-                        }
-                      }}
-                      autoFocus
-                    />
-                  </label>
-                  <label className="canvas-workflow-panel__field">
-                    <span>Height</span>
-                    <input
-                      ref={dimEdit.heightInputRef}
-                      className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                      type="text"
-                      inputMode="decimal"
-                      value={dimEdit.dimensionEdit.height}
-                      onChange={(e) => dimEdit.setDimensionEdit((prev) => prev ? { ...prev, height: e.target.value } : null)}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onKeyDown={(e) => {
-                        e.stopPropagation()
-                        if (e.key === 'Enter') {
-                          e.preventDefault()
-                          creation.commitCreationDimensionEdit()
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault()
-                          creation.cancelCreationDimensionEdit()
-                        } else if (e.key === 'Tab') {
-                          e.preventDefault()
-                          dimEdit.widthInputRef.current?.focus({ preventScroll: true })
-                        }
-                      }}
-                    />
-                  </label>
-                </>
-              )}
-            </div>
-          )}
-          {pendingAdd.shape === 'gear' && !creation.creationDimEditActive && (<GearParameterPanel pendingAdd={pendingAdd} units={project.meta.units} setPendingGearParams={setPendingGearParams} />)}
-          {pendingAdd.shape === 'ngon' && !creation.creationDimEditActive && (
-            <NgonParameterPanel pendingAdd={pendingAdd} setPendingNgonSides={setPendingNgonSides} />
-          )}
-          {(pendingAdd.shape === 'roundrect' || pendingAdd.shape === 'chamferrect') && !creation.creationDimEditActive && (
-            <RectCornerParameterPanel pendingAdd={pendingAdd} setPendingRectCorner={setPendingRectCorner} />
-          )}
-          {pendingDraftHasSelfIntersection ? (
-            <div className="sketch-banner-warning">This profile self-intersects. 3D/CAM results may be invalid.</div>
-          ) : null}
-          {pendingDraftExceedsStock ? (
-            <div className="sketch-banner-warning">This profile extends outside the stock boundary.</div>
-          ) : null}
-        </CanvasWorkflowPanel>
+      <CanvasCreationPanel
+        creation={creation}
+        pendingAdd={pendingAdd}
+        project={project}
+        creationTarget={creationTarget}
+        dimEdit={dimEdit}
+        pendingDraftHasSelfIntersection={pendingDraftHasSelfIntersection}
+        pendingDraftExceedsStock={pendingDraftExceedsStock}
+        setPendingGearParams={setPendingGearParams}
+        setPendingNgonSides={setPendingNgonSides}
+        setPendingRectCorner={setPendingRectCorner}
+        containerRef={containerRef}
+        canvasRef={canvasRef}
+        clearTransientCanvasState={clearTransientCanvasState}
+      />
+      {pendingAdd?.shape === 'canned-edit' && (
+        <CannedShapeEditPanel
+          key={pendingAdd.session}
+          pending={pendingAdd}
+          containerRef={containerRef}
+          canvasRef={canvasRef}
+          clearTransientCanvasState={clearTransientCanvasState}
+        />
       )}
       {creation.placementPanelActive && (
         <CanvasWorkflowPanel
-          title={pendingAdd!.shape === 'origin' ? 'Place Origin' : 'Place Text'}
+          title={pendingAdd!.shape === 'origin' ? t('canvas.placement.originTitle') : t('canvas.placement.textTitle')}
           step={
             pendingAdd!.shape === 'origin'
-              ? 'Click the sketch to place machine X0 Y0. Z remains manual in Properties.'
-              : 'Tap the sketch to place the text.'
+              ? t('canvas.placement.originStep')
+              : t('canvas.placement.textStep')
           }
           position={creation.placementWorkflowPanel.position}
           panelRef={creation.placementWorkflowPanel.panelRef}
           handleProps={creation.placementWorkflowPanel.handleProps}
+          pageLevel
           actions={
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={cancelPendingAdd}>Cancel</button>
+            <CanvasWorkflowCancel label={t('canvas.placement.cancel')} onClick={cancelPendingAdd} />
           }
         >
           {null}
@@ -3431,29 +3436,30 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       )}
       {pendingConstraint && (
         <CanvasWorkflowPanel
-          title="Constraint"
+          title={t('canvas.constraint.title')}
           step={
             !pendingConstraint.anchor
-              ? 'Pick anchor point'
+              ? t('canvas.constraint.step.pickAnchor')
               : !pendingConstraint.reference
-                ? 'Pick reference point'
-                : 'Set distance'
+                ? t('canvas.constraint.step.pickReference')
+                : t('canvas.constraint.step.setDistance')
           }
           position={constraint.constraintWorkflowPanel.position}
           panelRef={constraint.constraintWorkflowPanel.panelRef}
           handleProps={constraint.constraintWorkflowPanel.handleProps}
+          pageLevel
           actions={constraint.constraintDistanceReady ? (
             <>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={constraint.commitConstraintFromPanel}>Confirm</button>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={constraint.cancelConstraintFromPanel}>Cancel</button>
+              <CanvasWorkflowConfirm label={t('canvas.constraint.confirm')} onClick={constraint.commitConstraintFromPanel} />
+              <CanvasWorkflowCancel label={t('canvas.constraint.cancel')} onClick={constraint.cancelConstraintFromPanel} />
             </>
           ) : (
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={constraint.cancelConstraintFromPanel}>Cancel</button>
+            <CanvasWorkflowCancel label={t('canvas.constraint.cancel')} onClick={constraint.cancelConstraintFromPanel} />
           )}
         >
           {constraint.constraintDistanceReady && constraint.constraintDistanceInput != null && (
             <label className="canvas-workflow-panel__field">
-              <span>Distance</span>
+              <span>{t('canvas.field.distance')}</span>
               <input
                 ref={constraint.constraintDistanceInputRef}
                 className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
@@ -3477,44 +3483,62 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             </label>
           )}
           {!pendingConstraint.anchor && (
-            <div className="canvas-workflow-panel__summary">Tap a snap point on this feature.</div>
+            <div className="canvas-workflow-panel__summary">{t('canvas.constraint.summary.anchor')}</div>
           )}
           {pendingConstraint.anchor && !pendingConstraint.reference && (
-            <div className="canvas-workflow-panel__summary">Tap a snap point on another feature.</div>
+            <div className="canvas-workflow-panel__summary">{t('canvas.constraint.summary.reference')}</div>
           )}
         </CanvasWorkflowPanel>
       )}
-      {pendingMove && (
+      {pendingMove?.modelPlacementBounds && pendingMove.fromPoint && (
+        <ModelPositionPanel
+          key={pendingMove.session}
+          project={project}
+          from={pendingMove.fromPoint}
+          panel={move.moveWorkflowPanel}
+          back={modelPlacementBack}
+          overhang={modelMoveWarning?.session === pendingMove.session && modelMoveWarning.overhang}
+          onCancel={move.cancelMoveFromPanel}
+          onPreview={(point) => {
+            setPendingMoveTo(point)
+            setPendingMovePreviewPointRef({ point, session: pendingMove.session })
+          }}
+          onApply={(point) => {
+            const current = pendingMovePreviewPointRef.current
+            const target = point ?? pendingMove.toPoint ?? (current?.session === pendingMove.session ? current.point : pendingMove.fromPoint)
+            if (target) completePendingMove(target)
+            setPendingMovePreviewPointRef(null)
+            move.moveWorkflowPanel.focusCanvasAfterAction()
+          }}
+        />
+      )}
+      {pendingMove && !pendingMove.modelPlacementBounds && (
         <CanvasWorkflowPanel
-          title={pendingMove.mode === 'copy' ? 'Copy' : 'Move'}
+          title={pendingMove.mode === 'copy' ? t('canvas.move.title.copy') : t('canvas.move.title.move')}
           step={move.moveDistanceEditActive
-            ? 'Set distance'
+            ? t('canvas.move.step.setDistance')
             : !pendingMove.fromPoint
-              ? 'Select from point'
+              ? t('canvas.move.step.selectFrom')
               : !pendingMove.toPoint
-                ? 'Select target point'
+                ? t('canvas.move.step.selectTarget')
                 : pendingMove.mode === 'copy'
-                  ? 'Set copy count'
+                  ? t('canvas.move.step.setCopyCount')
                   : undefined}
           position={move.moveWorkflowPanel.position}
           panelRef={move.moveWorkflowPanel.panelRef}
           handleProps={move.moveWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={move.moveWorkflowPanel.actionRowProps}
           className="canvas-workflow-panel--move"
-          moveLabel={`Move ${pendingMove.mode} controls`}
+          moveLabel={t('canvas.move.moveLabel', { mode: pendingMove.mode })}
           actions={(
             <>
               {move.moveDistanceEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={move.commitMoveDistanceEditFromPanel}
-                >Confirm</button>
+                <CanvasWorkflowConfirm label={t('canvas.move.confirm')} onClick={move.commitMoveDistanceEditFromPanel} />
               )}
               {!move.moveDistanceEditActive && pendingMove.mode === 'copy' && pendingMove.fromPoint && pendingMove.toPoint && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
+                <CanvasWorkflowConfirm
+                  label={t('canvas.move.confirm')}
                   onClick={() => {
                     const n = Math.max(1, Math.floor(Number(copyCountDraft) || 1))
                     completePendingMove(pendingMove.toPoint!, n)
@@ -3522,25 +3546,21 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                     setCopyCountDraft('1')
                     move.moveWorkflowPanel.focusCanvasAfterAction()
                   }}
-                >Confirm</button>
+                />
               )}
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={move.cancelMoveFromPanel}
-              >Cancel</button>
+              <CanvasWorkflowCancel label={t('canvas.move.cancel')} onClick={move.cancelMoveFromPanel} />
             </>
           )}
         >
           {pendingMove.fromPoint && !pendingMove.toPoint && (
             <div className="canvas-workflow-panel__summary">
-              Select a target point to set the direction and default distance.
+              {t('canvas.move.summary.selectTarget')}
             </div>
           )}
           {move.moveDistanceEditActive && (operationDimEdit?.kind === 'move' || operationDimEdit?.kind === 'copy') && (
             <div className="canvas-workflow-panel__meta">
               <label className="canvas-workflow-panel__field">
-                <span>Distance</span>
+                <span>{t('canvas.field.distance')}</span>
                 <input
                   ref={dimEdit.widthInputRef}
                   className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
@@ -3567,7 +3587,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           {!move.moveDistanceEditActive && pendingMove.mode === 'copy' && pendingMove.fromPoint && pendingMove.toPoint && (
             <div className="canvas-workflow-panel__meta">
               <label className="canvas-workflow-panel__field">
-                <span>Copies</span>
+                <span>{t('canvas.field.copies')}</span>
                 <input
                   ref={copyCountInputRef}
                   className="canvas-workflow-panel__count-input"
@@ -3596,71 +3616,72 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           )}
         </CanvasWorkflowPanel>
       )}
-      {pendingTransform && (
+      {pendingTransform?.modelAlignment && (
+        <ModelAlignmentPanel
+          key={pendingTransform.session}
+          project={project}
+          pending={pendingTransform}
+          panel={transformExact.transformWorkflowPanel}
+          back={modelPlacementBack}
+          onCancel={transformExact.cancelTransformFromPanel}
+          onPreview={(point) => setPendingTransformPreviewPointRef({ point, session: pendingTransform.session })}
+          onApply={(point) => {
+            if (point) completePendingTransform(point)
+            setPendingTransformPreviewPointRef(null)
+            transformExact.transformWorkflowPanel.focusCanvasAfterAction()
+          }}
+        />
+      )}
+      {pendingTransform && !pendingTransform.modelAlignment && (
         <CanvasWorkflowPanel
-          title={pendingTransform.mode === 'resize' ? 'Resize' : pendingTransform.mode === 'mirror' ? 'Mirror' : 'Rotate'}
+          title={pendingTransform.mode === 'resize' ? t('canvas.transform.title.resize') : pendingTransform.mode === 'mirror' ? t('canvas.transform.title.mirror') : t('canvas.transform.title.rotate')}
           step={transformExact.transformExactEditActive
-            ? transformExact.transformScaleEditActive ? 'Set scale' : 'Set angle'
+            ? transformExact.transformScaleEditActive ? t('canvas.transform.step.setScale') : t('canvas.transform.step.setAngle')
             : transformExact.rotateCopyCountPromptActive
-            ? 'Set copy count'
+            ? t('canvas.transform.step.setCopyCount')
             : pendingTransform.mode === 'resize'
               ? !pendingTransform.referenceStart
-                ? 'Select first reference'
+                ? t('canvas.transform.step.selectFirstReference')
                 : !pendingTransform.referenceEnd
-                  ? 'Select second reference'
-                  : 'Scale to commit'
+                  ? t('canvas.transform.step.selectSecondReference')
+                  : t('canvas.transform.step.scaleToCommit')
               : pendingTransform.mode === 'mirror'
                 ? !pendingTransform.referenceStart
-                  ? 'Select first line point'
-                  : 'Select second line point'
+                  ? t('canvas.transform.step.selectFirstLinePoint')
+                  : t('canvas.transform.step.selectSecondLinePoint')
                 : !pendingTransform.referenceStart
-                  ? 'Select origin'
+                  ? t('canvas.transform.step.selectOrigin')
                   : !pendingTransform.referenceEnd
-                    ? 'Select reference direction'
-                    : 'Rotate to commit'}
+                    ? t('canvas.transform.step.selectReferenceDirection')
+                    : t('canvas.transform.step.rotateToCommit')}
           position={transformExact.transformWorkflowPanel.position}
           panelRef={transformExact.transformWorkflowPanel.panelRef}
           handleProps={transformExact.transformWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={transformExact.transformWorkflowPanel.actionRowProps}
           className="canvas-workflow-panel--transform"
-          moveLabel={`Move ${pendingTransform.mode} controls`}
+          moveLabel={t('canvas.transform.moveLabel', { mode: pendingTransform.mode })}
           actions={(
             <>
               {transformExact.transformExactEditActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={transformExact.commitTransformExactEditFromPanel}
-                >Confirm</button>
+                <CanvasWorkflowConfirm label={t('canvas.transform.confirm')} onClick={transformExact.commitTransformExactEditFromPanel} />
               )}
               {!transformExact.transformExactEditActive && !transformExact.rotateCopyCountPromptActive
                 && ((pendingTransform.mode === 'resize' && pendingTransform.referenceStart && pendingTransform.referenceEnd)
                   || (pendingTransform.mode === 'rotate' && pendingTransform.referenceStart && pendingTransform.referenceEnd)) && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn"
-                  onClick={transformExact.triggerDimensionFromTransformPanel}
-                >{pendingTransform.mode === 'resize' ? 'Scale' : 'Angle'}</button>
+                <CanvasWorkflowAction shortcut={CANVAS_SHORTCUT.dimensions} label={pendingTransform.mode === 'resize' ? t('canvas.transform.scaleButton') : t('canvas.transform.angleButton')} onClick={transformExact.triggerDimensionFromTransformPanel} />
               )}
               {!transformExact.transformExactEditActive && transformExact.rotateCopyCountPromptActive && (
-                <button
-                  type="button"
-                  className="tablet-cmd-btn tablet-cmd-btn--confirm"
-                  onClick={transformExact.commitRotateCopyFromPanel}
-                >Confirm</button>
+                <CanvasWorkflowConfirm label={t('canvas.transform.confirm')} onClick={transformExact.commitRotateCopyFromPanel} />
               )}
-              <button
-                type="button"
-                className="tablet-cmd-btn tablet-cmd-btn--cancel"
-                onClick={transformExact.cancelTransformFromPanel}
-              >Cancel</button>
+              <CanvasWorkflowCancel label={t('canvas.transform.cancel')} onClick={transformExact.cancelTransformFromPanel} />
             </>
           )}
         >
           {transformExact.transformExactEditActive && (operationDimEdit?.kind === 'scale' || operationDimEdit?.kind === 'rotate') ? (
             <div className="canvas-workflow-panel__meta">
               <label className="canvas-workflow-panel__field">
-                <span>{operationDimEdit.kind === 'scale' ? 'Scale' : 'Angle'}</span>
+                <span>{operationDimEdit.kind === 'scale' ? t('canvas.field.scale') : t('canvas.field.angle')}</span>
                 <input
                   ref={dimEdit.widthInputRef}
                   className="canvas-workflow-panel__count-input"
@@ -3693,7 +3714,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             <>
               <div className="canvas-workflow-panel__meta">
                 <label className="canvas-workflow-panel__field">
-                  <span>Copies</span>
+                  <span>{t('canvas.field.copies')}</span>
                   <input
                     ref={transformExact.rotateCopyCountInputRef}
                     className="canvas-workflow-panel__count-input"
@@ -3723,12 +3744,12 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                 || (pendingTransform.mode === 'mirror' && pendingTransform.referenceStart)) && (
                 <div className="canvas-workflow-panel__summary">
                   {pendingTransform.mode === 'resize'
-                    ? 'Move along the reference line to preview, then click to commit.'
+                    ? t('canvas.transform.summary.resize')
                     : pendingTransform.mode === 'mirror'
-                      ? 'Move to preview, then click the second mirror line point.'
+                      ? t('canvas.transform.summary.mirror')
                       : pendingTransform.keepOriginals
-                        ? 'Move to preview the rotated copy, then click to set angle.'
-                        : 'Move to preview, then click to commit.'}
+                        ? t('canvas.transform.summary.rotateCopy')
+                        : t('canvas.transform.summary.rotate')}
                 </div>
               )}
               {((pendingTransform.mode === 'rotate' && pendingTransform.referenceStart && pendingTransform.referenceEnd)
@@ -3743,7 +3764,7 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
                         transformExact.transformWorkflowPanel.focusCanvasAfterAction()
                       }}
                     />
-                    <span>Keep originals</span>
+                    <span>{withShortcut(t('canvas.transform.keepOriginals'), CANVAS_SHORTCUT.keepOriginals)}</span>
                   </label>
                 </div>
               )}
@@ -3753,17 +3774,18 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
       )}
       {tapeMeasure && (
         <CanvasWorkflowPanel
-          title="Tape measure"
-          step={tapeMeasure.first ? 'Click the second point' : 'Click the first point'}
+          title={t('canvas.tape.title')}
+          step={tapeMeasure.first ? t('canvas.tape.step.second') : t('canvas.tape.step.first')}
           position={tapeWorkflowPanel.position}
           panelRef={tapeWorkflowPanel.panelRef}
           handleProps={tapeWorkflowPanel.handleProps}
+          pageLevel
           actions={(
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={() => { clearTapeMeasure(); tapeWorkflowPanel.focusCanvasAfterAction() }}>Done</button>
+            <CanvasWorkflowCancel label={t('canvas.tape.done')} onClick={() => { clearTapeMeasure(); tapeWorkflowPanel.focusCanvasAfterAction() }} />
           )}
         >
           <div className="canvas-workflow-panel__summary">
-            Snaps to geometry. The measurement stays until your next click — Esc or Done to exit.
+            {t('canvas.tape.summary')}
           </div>
         </CanvasWorkflowPanel>
       )}
@@ -3774,207 +3796,64 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           position={dimensionWorkflowPanel.position}
           panelRef={dimensionWorkflowPanel.panelRef}
           handleProps={dimensionWorkflowPanel.handleProps}
+          pageLevel
           actions={(
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={() => { cancelPendingDimension(); dimensionWorkflowPanel.focusCanvasAfterAction() }}>Cancel</button>
+            <CanvasWorkflowCancel label={t('canvas.dimension.addCancel')} onClick={() => { cancelPendingDimension(); dimensionWorkflowPanel.focusCanvasAfterAction() }} />
           )}
         >
           <div className="canvas-workflow-panel__summary">
-            Click points to anchor the dimension to geometry. Esc to cancel.
+            {t('canvas.dimension.addSummary')}
           </div>
         </CanvasWorkflowPanel>
       )}
       {dimensionDeleteArmed && (
         <CanvasWorkflowPanel
-          title="Delete dimension"
-          step="Click a dimension to delete"
+          title={t('canvas.dimension.deleteTitle')}
+          step={t('canvas.dimension.deleteStep')}
           position={dimensionDeleteWorkflowPanel.position}
           panelRef={dimensionDeleteWorkflowPanel.panelRef}
           handleProps={dimensionDeleteWorkflowPanel.handleProps}
+          pageLevel
           actions={(
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={() => { setDimensionDeleteArmed(false); dimensionDeleteWorkflowPanel.focusCanvasAfterAction() }}>Done</button>
+            <CanvasWorkflowAction variant="confirm" icon="check" shortcut={CANVAS_SHORTCUT.cancel} label={t('canvas.dimension.deleteDone')} onClick={() => { setDimensionDeleteArmed(false); dimensionDeleteWorkflowPanel.focusCanvasAfterAction() }} />
           )}
         >
           <div className="canvas-workflow-panel__summary">
-            Click each dimension you want to remove. Esc or Done to finish.
+            {t('canvas.dimension.deleteSummary')}
           </div>
         </CanvasWorkflowPanel>
       )}
       {pendingClipboardPlacement && (
         <CanvasWorkflowPanel
-          title="Paste features"
-          step="Click in the sketch to place"
+          title={t('canvas.paste.title')}
+          step={t('canvas.paste.step')}
           position={clipboardPlacementWorkflowPanel.position}
           panelRef={clipboardPlacementWorkflowPanel.panelRef}
           handleProps={clipboardPlacementWorkflowPanel.handleProps}
+          pageLevel
           actionRowProps={clipboardPlacementWorkflowPanel.actionRowProps}
           actions={(
-            <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={cancelClipboardPlacement}>Cancel</button>
+            <CanvasWorkflowCancel label={t('canvas.paste.cancel')} onClick={cancelClipboardPlacement} />
           )}
         >
           <div className="canvas-workflow-panel__summary">
-            Move the pointer to preview the paste location.
+            {t('canvas.paste.summary')}
           </div>
         </CanvasWorkflowPanel>
       )}
       {editModeActive && (
-        <CanvasWorkflowPanel
-          title="Edit"
-          step={
-            editFilletActive ? selection.sketchEditTool === 'chamfer' ? 'Enter distance' : 'Enter radius'
-            : editDimEditActive ? 'Enter dimensions'
-            : selection.sketchEditTool === 'add_point' ? 'Click to add points'
-            : selection.sketchEditTool === 'delete_point' ? 'Click to delete points'
-            : selection.sketchEditTool === 'delete_segment' ? 'Click to delete segments'
-            : selection.sketchEditTool === 'disconnect' ? 'Click an anchor to split'
-            : selection.sketchEditTool === 'fillet' ? (fillet.filletCornerPicked ? 'Click second point or enter radius' : 'Click a corner')
-            : selection.sketchEditTool === 'chamfer' ? (fillet.filletCornerPicked ? 'Click second point or enter distance' : 'Click a corner')
-            : selection.sketchEditTool === 'trim' ? (pendingSketchEdit?.phase === 'pick-reference' ? 'Click the cutting segment' : 'Click the part of the segment to remove')
-            : selection.sketchEditTool === 'extend' ? (pendingSketchEdit?.phase === 'pick-reference' ? 'Click the target segment to reach' : 'Click near the open end of the segment to extend')
-            : 'Drag nodes or click segments'
-          }
-          position={editWorkflowPanel.position}
-          panelRef={editWorkflowPanel.panelRef}
-          handleProps={editWorkflowPanel.handleProps}
-          actions={editFilletActive ? (
-            <>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={commitFilletFromPanel}>Apply</button>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={cancelFilletFromPanel}>Cancel</button>
-            </>
-          ) : editDimEditActive ? (
-            <>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={commitEditDimensionFromPanel}>Confirm</button>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={cancelEditDimensionFromPanel}>Cancel</button>
-            </>
-          ) : (
-            <>
-              {dimEdit.armedForDimension && (
-                <button type="button" className="tablet-cmd-btn" onClick={() => { triggerDimensionEdit(); dimEdit.setArmedForDimension(false) }}>Dimension</button>
-              )}
-              {fillet.filletCornerPicked && !editFilletActive && (
-                <button type="button" className="tablet-cmd-btn" onClick={() => fillet.enterFilletRadiusEdit()}>{selection.sketchEditTool === 'chamfer' ? 'Distance' : 'Radius'}</button>
-              )}
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--confirm" onClick={applyEditFromPanel}>Apply</button>
-              <button type="button" className="tablet-cmd-btn tablet-cmd-btn--cancel" onClick={cancelEditFromPanel}>Cancel</button>
-            </>
-          )}
-        >
-          {editFilletActive ? (
-            <label className="canvas-workflow-panel__field">
-              <span>{selection.sketchEditTool === 'chamfer' ? 'Distance' : 'Radius'}</span>
-              <input
-                ref={fillet.filletRadiusInputRef}
-                className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                type="text"
-                inputMode="decimal"
-                value={fillet.filletDimensionEdit?.radius ?? ''}
-                onChange={(e) => {
-                  fillet.setFilletDimensionEdit((prev) => (prev ? { ...prev, radius: e.target.value } : null))
-                  scheduleDraw()
-                }}
-                onFocus={(e) => e.currentTarget.select()}
-                onKeyDown={(e) => {
-                  e.stopPropagation()
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    commitFilletFromPanel()
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault()
-                    cancelFilletFromPanel()
-                  }
-                }}
-              />
-            </label>
-          ) : editDimEditActive && dimEdit.dimensionEdit ? (
-            dimEdit.dimensionEdit.activeField === 'radius' ? (
-              <label className="canvas-workflow-panel__field">
-                <span>Radius</span>
-                <input
-                  ref={dimEdit.radiusInputRef}
-                  className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                  type="text"
-                  inputMode="decimal"
-                  value={dimEdit.dimensionEdit.radius}
-                  onChange={(e) => dimEdit.handleEditDimLiveChange('radius', e.target.value)}
-                  onFocus={(e) => e.currentTarget.select()}
-                  onKeyDown={(e) => {
-                    e.stopPropagation()
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      commitEditDimensionFromPanel()
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault()
-                      cancelEditDimensionFromPanel()
-                    }
-                  }}
-                  autoFocus
-                />
-              </label>
-            ) : (
-              <>
-                <label className="canvas-workflow-panel__field">
-                  <span>Length</span>
-                  <input
-                    ref={dimEdit.widthInputRef}
-                    className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={dimEdit.dimensionEdit.length}
-                    onChange={(e) => dimEdit.handleEditDimLiveChange('length', e.target.value)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        commitEditDimensionFromPanel()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        cancelEditDimensionFromPanel()
-                      } else if (e.key === 'Tab') {
-                        e.preventDefault()
-                        dimEdit.heightInputRef.current?.focus({ preventScroll: true })
-                      }
-                    }}
-                    autoFocus
-                  />
-                </label>
-                <label className="canvas-workflow-panel__field">
-                  <span>Angle</span>
-                  <input
-                    ref={dimEdit.heightInputRef}
-                    className="canvas-workflow-panel__count-input canvas-workflow-panel__distance-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={dimEdit.dimensionEdit.angle}
-                    onChange={(e) => dimEdit.handleEditDimLiveChange('angle', e.target.value)}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onKeyDown={(e) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        commitEditDimensionFromPanel()
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault()
-                        cancelEditDimensionFromPanel()
-                      } else if (e.key === 'Tab') {
-                        e.preventDefault()
-                        dimEdit.widthInputRef.current?.focus({ preventScroll: true })
-                      }
-                    }}
-                  />
-                </label>
-              </>
-            )
-          ) : (
-            <>
-              {editingFeatureHasSelfIntersection && (
-                <div className="canvas-workflow-panel__summary" style={{ color: 'var(--warning)' }}>Self-intersecting profile</div>
-              )}
-              {editingFeatureExceedsStock && (
-                <div className="canvas-workflow-panel__summary" style={{ color: 'var(--warning)' }}>Extends outside stock</div>
-              )}
-            </>
-          )}
-        </CanvasWorkflowPanel>
+        <EditSketchPanel
+          panel={editWorkflowPanel}
+          dimEdit={dimEdit}
+          fillet={fillet}
+          hasSelfIntersection={editingFeatureHasSelfIntersection}
+          exceedsStock={editingFeatureExceedsStock}
+          onFinishSession={applyEditFromPanel}
+          onCancelSession={cancelEditFromPanel}
+          onTriggerDimensionEdit={triggerDimensionEdit}
+          scheduleDraw={scheduleDraw}
+          pageLevel
+        />
       )}
       {lockMode !== 'none' && !isTablet && (
         <button
@@ -3982,8 +3861,8 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
           className="axis-lock-chip"
           style={{ borderColor: lockModeGuideColor(lockMode), color: lockModeGuideColor(lockMode) }}
           onClick={cycleLock}
-          title="Click to cycle axis lock (Alt)"
-        >{lockMode === 'x' ? 'Lock X' : 'Lock Y'}</button>
+          title={t('canvas.axisLock.cycleAria')}
+        >{lockMode === 'x' ? t('canvas.axisLock.lockX') : t('canvas.axisLock.lockY')}</button>
       )}
       {isTablet && (
         <div className="tablet-command-bar">
@@ -3992,16 +3871,16 @@ export const SketchCanvas = forwardRef<SketchCanvasHandle, SketchCanvasProps>(fu
             className={`tablet-cmd-btn ${lockMode !== 'none' ? 'tablet-cmd-btn--active' : ''}`}
             style={{ borderColor: lockModeGuideColor(lockMode) }}
             onClick={cycleLock}
-          >{lockMode === 'none' ? 'Lock' : lockMode === 'x' ? 'Lock X' : 'Lock Y'}</button>
+          >{lockMode === 'none' ? t('canvas.axisLock.lock') : lockMode === 'x' ? t('canvas.axisLock.lockX') : t('canvas.axisLock.lockY')}</button>
           {/* Multi-select toggle */}
           {selection.mode === 'feature' && !pendingAdd && !pendingMove && !pendingTransform && !pendingOffset && (
             <button
               type="button"
               className={`tablet-cmd-btn ${(multiSelectMode || !!pendingShapeAction) ? 'tablet-cmd-btn--active' : ''}`}
               disabled={!!pendingShapeAction}
-              title={pendingShapeAction ? 'Multi-select is automatic for Join and Cut' : 'Toggle multi-select'}
+              title={pendingShapeAction ? t('canvas.axisLock.multiSelectDisabledTitle') : t('canvas.axisLock.multiSelectTitle')}
               onClick={() => setMultiSelectMode((prev) => !prev)}
-            >Multi</button>
+            >{t('canvas.axisLock.multiSelect')}</button>
           )}
         </div>
       )}

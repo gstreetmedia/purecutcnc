@@ -30,13 +30,21 @@ import {
   instantiateProjectTemplate,
   projectsEqual,
 } from '../helpers/normalize'
-import { isConstruction } from '../helpers/featureRoles'
 import { pruneUnusedModelAssets } from '../helpers/modelAssets'
 import { emptySelection } from './selectionSlice'
+import { decodeProjectFormat, type ProjectMigrationInfo } from '../helpers/projectFormat'
+import { rescueMachinesToLibrary } from '../../machine/store'
+import { machineLoadWarning } from '../../i18n/machineDiagnosticText'
+
+/** Combine the independent load warnings into one message, or null if silent. */
+function joinWarnings(...warnings: (string | null)[]): string | null {
+  const present = warnings.filter((warning): warning is string => warning !== null)
+  return present.length > 0 ? present.join('\n\n') : null
+}
 
 export interface ProjectLifecycleSliceDependencies {
   rawSet: Parameters<StateCreator<ProjectStore>>[0]
-  normalizeProject: (project: Project) => Project
+  normalizeProject: (project: Project, migrationInfo?: ProjectMigrationInfo) => Project
 }
 
 export type ProjectLifecycleSlice = Pick<
@@ -56,6 +64,17 @@ export type ProjectLifecycleSlice = Pick<
   | 'markModelExported'
 >
 
+function freshMigrationInfo(): ProjectMigrationInfo {
+  return {
+    retractHeightsReexpressed: 0,
+    edgeEntryStrategiesReset: 0,
+    machineDiagnostics: [],
+    rescuedMachineDefinitions: [],
+    // Compaction may proceed only once the library write is durable (#1119).
+    rescueMachineDefinitions: rescueMachinesToLibrary,
+  }
+}
+
 export function createProjectLifecycleSlice(
   set: Parameters<StateCreator<ProjectStore>>[0],
   get: Parameters<StateCreator<ProjectStore>>[1],
@@ -69,15 +88,23 @@ export function createProjectLifecycleSlice(
     createNewProject: (template, name) =>
       set((state) => {
         clearProjectMemoryCaches()
-        const nextProject = normalizeProject(instantiateProjectTemplate(template, name))
+        const info = freshMigrationInfo()
+        const nextProject = normalizeProject(instantiateProjectTemplate(template, name), info)
         return {
           project: nextProject,
+          machineLoadDiagnostics: info.machineDiagnostics,
           dirty: false,
           filePath: null,
+          // A remembered export path belongs to the project it was exported
+          // from; a new document must choose its own destination (issue #1081).
+          lastExportPath: null,
           pendingAdd: null,
           pendingMove: null,
           pendingTransform: null,
           pendingOffset: null,
+          // A nest panel belongs to the project it was opened on (#886).
+          pendingNest: null,
+          nestSearching: false,
           selection: emptySelection(),
           projectKey: state.projectKey + 1,
           history: {
@@ -217,7 +244,8 @@ export function createProjectLifecycleSlice(
     loadProject: (p) =>
       set((state) => {
         clearProjectMemoryCaches()
-        const normalizedProject = normalizeProject(p)
+        const info = freshMigrationInfo()
+        const normalizedProject = normalizeProject(p, info)
         const stockDefaults = defaultStock(undefined, undefined, undefined, normalizedProject.meta.units)
         const gridDefaults = defaultGrid(normalizedProject.meta.units)
         const nextProject = {
@@ -237,10 +265,16 @@ export function createProjectLifecycleSlice(
         clearProjectMemoryCaches()
         return {
           project: nextProject,
+          machineLoadDiagnostics: info.machineDiagnostics,
+          // Loading a document starts its export identity over, even though
+          // the path it was loaded from is unrelated to any G-code file.
+          lastExportPath: null,
           pendingAdd: null,
           pendingMove: null,
           pendingTransform: null,
           pendingOffset: null,
+          pendingNest: null,
+          nestSearching: false,
           selection: emptySelection(),
           projectKey: state.projectKey + 1,
           history: {
@@ -252,15 +286,24 @@ export function createProjectLifecycleSlice(
       }),
 
     saveProject: () => {
-      const p = pruneUnusedModelAssets(get().project)
-      // Stamp the schema version by content: '2.1' only when the file actually
-      // carries construction geometry, so pre-construction builds warn on
-      // exactly the files they could silently machine wrong (issue #199).
-      const hasConstruction = p.features.some(isConstruction)
-        || Object.values(p.featureDefinitions).some((definition) => definition.operation === 'construction')
+      // Nest records are session state and stay out of the file (#889).
+      const info = freshMigrationInfo()
+      const { nests: _nests, ...p } = normalizeProject(pruneUnusedModelAssets(get().project), info)
+      void _nests
+      // Save normalization has the same rescue seam as a load: a machine the
+      // in-memory project still carries is added to My Machines rather than
+      // dropped from the saved file. If the library cannot store it, the
+      // machine stays in the serialized project and the reason is surfaced
+      // (#1119) — the returned JSON is never the place data is lost.
+      const keptDiagnostics = info.machineDiagnostics.filter(
+        (diagnostic) => diagnostic.kind === 'machine-kept-in-project',
+      )
+      if (keptDiagnostics.length > 0) {
+        deps.rawSet({ machineLoadDiagnostics: info.machineDiagnostics })
+      }
       const updated = {
         ...p,
-        version: (hasConstruction ? LATEST_PROJECT_VERSION : '2.0') as Project['version'],
+        version: LATEST_PROJECT_VERSION,
         meta: { ...p.meta, modified: new Date().toISOString() },
       }
       return JSON.stringify(updated, null, 2)
@@ -277,7 +320,19 @@ export function createProjectLifecycleSlice(
       const versionWarning = isProjectVersionNewerThanSupported(rawVersion)
         ? `This project was created with a newer version of PureCutCNC (file format ${rawVersion}; this build supports up to ${LATEST_PROJECT_VERSION}). It will still open, but newer features may be missing or display incorrectly.`
         : null
-      const normalized = normalizeProject(parsed as ReturnType<typeof normalizeProject>)
+      // Decode owns the rescue seam: a legacy file's extra machines are stored
+      // in My Machines before the project is compacted, and stay in the project
+      // when that store cannot be made durable (#1119).
+      const decoded = decodeProjectFormat(parsed, rescueMachinesToLibrary)
+      const normalized = decoded.project
+      const machineDiagnostics = decoded.machineMigration.diagnostics
+      const machineWarning = machineLoadWarning(machineDiagnostics)
+      // Compaction can also drop unmodified bundled copies the build supplies,
+      // which is not a library move. Only a real move gets the library warning.
+      const machineMovedToLibrary = machineDiagnostics.some(
+        (diagnostic) => diagnostic.kind === 'machine-moved-to-library',
+      )
+      const migratedMachineLibrary = decoded.machineMigration.compacted || machineMovedToLibrary
       const stockDefaults = defaultStock(undefined, undefined, undefined, normalized.meta.units)
       const gridDefaults = defaultGrid(normalized.meta.units)
       clearProjectMemoryCaches()
@@ -294,12 +349,32 @@ export function createProjectLifecycleSlice(
           origin: normalized.origin ?? defaultOrigin(normalized.stock ?? stockDefaults),
         },
         filePath: path,
-        dirty: false,
-        loadWarning: versionWarning,
+        machineLoadDiagnostics: machineDiagnostics,
+        // The opened document has no G-code destination yet; a previous
+        // project's export path must never authorize an overwrite (#1081).
+        lastExportPath: null,
+        dirty: decoded.convertedLegacy || migratedMachineLibrary,
+        loadWarning: joinWarnings(
+          versionWarning ?? (decoded.convertedLegacy
+            ? `This legacy project was converted in memory to file format ${LATEST_PROJECT_VERSION}. The original file is unchanged until you save. Files saved in ${LATEST_PROJECT_VERSION} are not compatible with older PureCutCNC builds.`
+            : null),
+          machineMovedToLibrary
+            ? 'Machine definitions moved to the application library. This project now stores only its selected machine; any custom machines it no longer stores were added to My Machines. The original file is unchanged until you save.'
+            : null,
+          decoded.retractHeightsReexpressed > 0
+            ? `${decoded.retractHeightsReexpressed === 1 ? 'One drilling retract height was' : `${decoded.retractHeightsReexpressed} drilling retract heights were`} re-expressed relative to the material surface to match the current file format (issue #481). The original file is unchanged until you save.`
+            : null,
+          decoded.edgeEntryStrategiesReset > 0
+            ? `${decoded.edgeEntryStrategiesReset === 1 ? 'One edge route entry strategy was' : `${decoded.edgeEntryStrategiesReset} edge route entry strategies were`} reset to Plunge to match how this file cut in v0.4 (issue #891). The original file is unchanged until you save.`
+            : null,
+          machineWarning,
+        ),
         pendingAdd: null,
         pendingMove: null,
         pendingTransform: null,
         pendingOffset: null,
+        pendingNest: null,
+        nestSearching: false,
         selection: emptySelection(),
         projectKey: state.projectKey + 1,
         history: {
@@ -310,7 +385,7 @@ export function createProjectLifecycleSlice(
       }))
     },
 
-    clearLoadWarning: () => set({ loadWarning: null }),
+    clearLoadWarning: () => set({ loadWarning: null, machineLoadDiagnostics: [] }),
 
     markSaved: (path) =>
       deps.rawSet({ filePath: path, dirty: false }),

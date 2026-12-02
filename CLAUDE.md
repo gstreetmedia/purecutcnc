@@ -1,17 +1,39 @@
-Read and follow `AGENTS.md` for project overview, build commands, coding standards, directory layout, and key conventions.
-Read `ARCHITECTURE.md` for deeper architectural detail.
-Tasks are tracked on the [GitHub Project board](https://github.com/orgs/PureCutCNC/projects/1): open an issue, write the plan in the issue, get approval, then implement (see the workflow in `AGENTS.md`). Consult `planning/` for durable feature-specific **design docs** before starting work.
+# Claude Entry Point
 
-## Codex MCP Delegation
+Start with `INDEX.md`, then read `PROJECT.md` for the product contract and
+`AGENTS.md` for the assigned-task workflow, scope discipline, task router,
+coding rules, and verification. Read `ARCHITECTURE.md` only for technical
+contracts and the one matching `planning/*.md` document for a durable design
+reference.
 
-When implementation, tests, repo inspection, build failures, or PR review would benefit from Codex, delegate to the Codex MCP server.
+**Critical Path — read this first, then the full AGENTS.md:**
+- **Issue first.** Open a GitHub issue (#NN) before any code. Fast lane skips Plan/Approve **only** if `npm run check:fast-lane` is green.
+- **Branch, never `main`.** Work on a feature branch; the `main-requires-pr` ruleset blocks merge without a PR.
+- **Build green.** `npm run build` (lint + tsc + tests + icons) must pass before the PR — locally, or `npm run build:gates` locally plus `pr-check.yml` dispatched on the pushed branch (AGENTS.md § Build & Verify).
+- **Worktrees only.** Never edit the primary checkout's working tree — use `git worktree add` outside the repo.
+- **Protected paths → full lane.** `AGENTS.md`, the agent entrypoints (this file included), and engine/gcode/machine/format code — plan + approve required.
+- **No full local paths on GitHub.** Issues, PRs and comments use repo-relative paths (`work/x.camj`); OS paths are fine (`AGENTS.md` § Communication Style).
+- **Close with a PR.** End with a PR containing `Closes #NN`; rebase onto `main` first.
 
-When calling Codex:
-- Set `cwd` to the active repo/worktree root for the task.
-- For PureCutCNC, use `/Users/frankp/Projects/purecutcnc` only when working in the main checkout; use the task-specific worktree path when one exists.
-- Use `sandbox=workspace-write` for implementation and `sandbox=read-only` for review.
-- Use `approval-policy=on-request` or `approval-policy=untrusted`.
-- Ask Codex to follow the repo `AGENTS.md`.
-- Do not have Claude and Codex edit the same files concurrently.
-- For larger edits, prefer a separate branch or worktree.
-- Ask Codex to return a concise summary of files changed and verification run.
+Every task gets a GitHub issue; its plan and acceptance criteria live there and
+need a maintainer's approval on the issue before implementation. Small changes that pass the `AGENTS.md`
+fast-lane check skip the plan and approval, nothing else.
+`planning/` contains durable design references, not implementation plans.
+
+A question is not a task. "Look at X", "why does Y", "what do you think" is
+answered in the conversation, in prose — no issue, no plan, no measurements.
+Once a plan is approved, implement it: raise a problem in a sentence and wait,
+rather than re-analysing it, redesigning it, or abandoning it. Do not present
+numbers you did not measure. `AGENTS.md` § Scope Discipline is the full rule.
+
+Replies are short by default: under 200 words, no headers or tables. That covers
+an answer, a review or a status readout as much as finished work — offer the
+detail in one line instead of appending it. `AGENTS.md` § Communication Style is
+the full rule.
+
+Delegation to Codex or a project worker is optional, not the default. Use it
+only when the user authorizes delegation and the approved work divides into
+bounded slices. Never have multiple agents edit the same files concurrently;
+the owning agent must inspect the real diff and run the required verification.
+For the DeepSeek integration-manager flow, follow the `manager-delegate` skill
+instead of duplicating its credential and worktree procedure here.

@@ -18,14 +18,20 @@
  * Strategy implementations live in:
  * - finishSurfaceParallel.ts
  * - finishSurfaceWaterline.ts
+ * - finishSurfaceConstantScallop.ts
  */
 
+import { findOperationTool } from '../../toolPolicy'
+import { isBarStock } from '../../types/barStock'
+import { surfaceSlopeRange } from './finishSurfaceSlope'
 import type { Operation, Point, Project } from '../../types/project'
+import type { ToolpathWarning } from './warningCodes'
 import type { PocketToolpathResult, ToolpathBounds } from './types'
 import { getOperationSafeZ, normalizeToolForProject } from './geometry'
 import { generateStepLevels, retractToSafe, updateBounds } from './pocket'
-import { loadSTLTransformedGeometry } from '../csg'
-import { buildRegionMask, clipToolpathResultToRegionMask, splitFeatureTargets } from './regions'
+import { resolveFinishModelSurface } from './finishModelSurface'
+import { unionClipperPaths } from './modelProtection'
+import { splitFeatureTargets } from './regions'
 import {
   buildExpandedTabFootprints,
   offsetClipperPaths,
@@ -37,22 +43,142 @@ import {
 import {
   generateFinishSurfaceParallel,
   modelSilhouettePathsForFinishSurface,
-  type FinishSurfaceParallelCacheHost,
 } from './finishSurfaceParallel'
 import { generateFinishSurfaceWaterline } from './finishSurfaceWaterline'
+import { generateFinishSurfaceConstantScallop } from './finishSurfaceConstantScallop'
+import { buildRetainedMaterial, buildRetainedMaterialCheck, containingAddFeatures } from './retainedMaterial'
+import { effectivePocketPattern } from './pocketPatterns'
+import {
+  finishScallopHeightIsValid,
+  finishScallopWaterlineStepdown,
+  hasConfiguredFinishScallopHeight,
+} from './scallopHeight'
 
 export { maxContourGap } from './finishSurfaceWaterline'
+
+const FLOOR_Z_TOLERANCE = 1e-6
+
+/**
+ * Zs a waterline pass takes as critical floor levels: those carrying horizontal
+ * model surface the cutter can actually reach (issue #685).
+ *
+ * Every distinct Z with a horizontal triangle used to qualify. That is right for
+ * a genuine floor and catastrophic for a quantized depth map, where every grey
+ * step is a plateau: the 291k-triangle relief behind #673 carried 431 of them a
+ * median 4.5 um apart, so 431 critical levels joined 7 real stepdowns and the
+ * whole per-level pipeline — mesh slice, even-odd union, shadow union, ring
+ * offset — ran 438 times.
+ *
+ * This is #682's rule reaching waterline, which does not go through
+ * `resolve3DSurfaceStepdown` and so never inherited it.
+ */
+export function criticalWaterlineFloorZs(
+  transformedPositions: Float32Array,
+  index: Uint32Array,
+  toolRadius: number,
+): Set<number> {
+  const flatAreaByZ = new Map<number, number>()
+  for (let i = 0; i < index.length; i += 3) {
+    const a = index[i] * 3
+    const b = index[i + 1] * 3
+    const c = index[i + 2] * 3
+    const z0 = transformedPositions[a + 2]
+    const z1 = transformedPositions[b + 2]
+    const z2 = transformedPositions[c + 2]
+    if (Math.abs(z0 - z1) >= FLOOR_Z_TOLERANCE || Math.abs(z1 - z2) >= FLOOR_Z_TOLERANCE) continue
+    // Projected area, which for a horizontal triangle is its true area, in
+    // project units — the positions are already transformed.
+    const area = Math.abs(
+      (transformedPositions[b] - transformedPositions[a]) * (transformedPositions[c + 1] - transformedPositions[a + 1])
+      - (transformedPositions[c] - transformedPositions[a]) * (transformedPositions[b + 1] - transformedPositions[a + 1]),
+    ) / 2
+    flatAreaByZ.set(z0, (flatAreaByZ.get(z0) ?? 0) + area)
+  }
+
+  const floorZs = new Set<number>()
+  const minimum = minReachableFloorArea(toolRadius)
+  for (const { z, area } of mergeFlatAreasDescending(flatAreaByZ)) {
+    if (area >= minimum) floorZs.add(z)
+  }
+  return floorZs
+}
+
+/**
+ * Smallest flat area at one Z that the cutter can reach, and so the smallest
+ * one worth a critical waterline level (issue #685).
+ *
+ * The tool tip can only sit at Z where a disc of the tool's own radius is clear
+ * of material standing above Z, and a connected region containing a disc of
+ * radius `R` has area at least `PI * R^2`. A plateau under that bound is
+ * therefore surrounded, within a tool radius, by material higher than itself:
+ * the cutter rides on the neighbours and never touches the plateau, so a ring
+ * at its Z machines nothing that the ring above it did not already machine.
+ *
+ * Deliberately *necessary* and not *sufficient*, exactly as in #682. The sum is
+ * over disconnected regions, so it keeps at least as many levels as a
+ * connected-component test would; a long thin sliver that clears the bound is
+ * left to the rest of the pipeline to produce nothing from. It is also measured
+ * against the tool's own radius rather than `tool.radius + stockToLeaveRadial`,
+ * which is the choice that keeps the *most* levels of the two.
+ *
+ * Dropping a level can only remove cutting motion, never add it, so this can
+ * only ever leave more material — it cannot move a contour toward the model. A
+ * Z that loses its critical level is left exactly as covered as any Z the mesh
+ * happens to carry no horizontal triangle at: by the evenly spaced stepdown
+ * ladder and by adaptive refinement.
+ */
+function minReachableFloorArea(toolRadius: number): number {
+  return Math.PI * toolRadius * toolRadius
+}
+
+/**
+ * Flat area per Z, merged on the same tolerance the horizontal-triangle test
+ * uses, so a plateau whose vertices differ in the last bits is not split across
+ * two buckets and dropped twice for being small.
+ */
+function mergeFlatAreasDescending(areaByZ: Map<number, number>): Array<{ z: number; area: number }> {
+  const sorted = [...areaByZ.entries()].sort((a, b) => b[0] - a[0])
+  const merged: Array<{ z: number; area: number }> = []
+  for (const [z, area] of sorted) {
+    const previous = merged[merged.length - 1]
+    if (previous !== undefined && Math.abs(previous.z - z) <= FLOOR_Z_TOLERANCE) {
+      previous.z = Math.min(previous.z, z)
+      previous.area += area
+      continue
+    }
+    merged.push({ z, area })
+  }
+  return merged
+}
+
+/**
+ * How far under the depth limit the cutter-location surface has to sit before a
+ * point counts as unmachinable rather than as the cutter bottoming out on the
+ * floor (issue #711). One micron in mm, 25 nm in inch — physically negligible
+ * either way, and tight enough that it only absorbs float noise at the boundary
+ * of a subtract's footprint.
+ */
+const UNMACHINABLE_SURFACE_EPSILON = 1e-6
 
 export function generateFinishSurfaceToolpath(
   project: Project,
   operation: Operation,
 ): PocketToolpathResult {
+  if (surfaceSlopeRange(operation) === 'invalid') {
+    return { operationId: operation.id, moves: [], warnings: [{ code: 'finishSlopeInvalid' }], bounds: null, stepLevels: [] }
+  }
+  // The strategy this kind runs for the stored pattern (issues #609/#705).
+  // Legacy stored values remain mapped to parallel in the central support
+  // table; constant scallop is reachable only when explicitly selected.
+  const effectivePattern = effectivePocketPattern(operation.kind, operation.pocketPattern)
+  const isWaterline = effectivePattern === 'waterline'
+  const isConstantScallop = effectivePattern === 'constant_scallop'
   const target = operation.target
   if (target.source !== 'features' || target.featureIds.length === 0) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Finish surface requires a model feature and optionally one or more region features'],
+      warnings: [{ code: 'finishNeedsModel' }],
       bounds: null,
       stepLevels: [],
     }
@@ -63,32 +189,32 @@ export function generateFinishSurfaceToolpath(
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['One or more target features not found'],
+      warnings: [{ code: 'targetsNotFound' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
-  const modelFeature = splitTargets.machiningFeatures.find((f) => f.operation === 'model' && f.kind === 'stl')
+  // Every target model, finished as one surface (issue #934).
+  const modelFeatures = splitTargets.machiningFeatures.filter((f) => f.operation === 'model' && f.kind === 'stl')
   const regionFeatures = splitTargets.regionFeatures.filter((f) => f.sketch.profile.closed)
 
-  if (!modelFeature) {
+  if (modelFeatures.length === 0) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Finish surface requires an imported mesh model feature'],
+      warnings: [{ code: 'finishNotMesh' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
-  const toolRecord =
-    operation.toolRef ? project.tools.find((t) => t.id === operation.toolRef) ?? null : null
+  const toolRecord = findOperationTool(project, operation)
   if (!toolRecord) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['No tool assigned to this operation'],
+      warnings: [{ code: 'noToolAssigned' }],
       bounds: null,
       stepLevels: [],
     }
@@ -98,33 +224,45 @@ export function generateFinishSurfaceToolpath(
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Tool diameter must be greater than zero'],
+      warnings: [{ code: 'toolDiameterPositive' }],
       bounds: null,
       stepLevels: [],
     }
   }
-  if (!(operation.stepdown > 0)) {
+  if (hasConfiguredFinishScallopHeight(operation) && !finishScallopHeightIsValid(operation, tool)) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Operation stepdown must be greater than zero'],
+      warnings: [{ code: 'finishScallopHeightOutOfRange' }],
+      bounds: null,
+      stepLevels: [],
+    }
+  }
+  const waterlineStepdown = isWaterline
+    ? finishScallopWaterlineStepdown(operation, tool) ?? operation.stepdown
+    : operation.stepdown
+  if (!isConstantScallop && (!(waterlineStepdown > 0) || !Number.isFinite(waterlineStepdown))) {
+    return {
+      operationId: operation.id,
+      moves: [],
+      warnings: [{ code: 'stepdownPositive' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
-  const stlData = loadSTLTransformedGeometry(modelFeature, project)
-  if (!stlData) {
+  const surface = resolveFinishModelSurface(project, modelFeatures)
+  if (!surface) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Failed to load model geometry'],
+      warnings: [{ code: 'surface3dLoadFailed' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
-  const { positions: transformedPos, index } = stlData
+  const { positions: transformedPos, index } = surface.mesh
 
   let modelTopZ = -Infinity
   let modelBottomZ = Infinity
@@ -134,41 +272,55 @@ export function generateFinishSurfaceToolpath(
     if (z < modelBottomZ) modelBottomZ = z
   }
 
-  // Detect horizontal model surfaces (triangles whose three vertices share Z).
-  // For waterline these become "critical" levels — the contour right at the
-  // floor of a bump or the top of a pocket has to be included as a stepdown,
-  // otherwise a thin ring of material is left between the lowest evenly-spaced
-  // stepdown and the actual floor.
-  const horizontalFloorZs = new Set<number>()
-  if (operation.pocketPattern === 'waterline') {
-    for (let i = 0; i < index.length; i += 3) {
-      const z0 = transformedPos[index[i] * 3 + 2]
-      const z1 = transformedPos[index[i + 1] * 3 + 2]
-      const z2 = transformedPos[index[i + 2] * 3 + 2]
-      if (Math.abs(z0 - z1) < 1e-6 && Math.abs(z1 - z2) < 1e-6) {
-        horizontalFloorZs.add(z0)
-      }
-    }
-  }
-
-  const axialLeave = Math.max(0, operation.stockToLeaveAxial)
-  let effectiveBottom = modelBottomZ + axialLeave
-  if (effectiveBottom >= modelTopZ) {
+  // Surface generators run in setup coordinates, with the flat stock base at Z zero.
+  const stockFloor = modelBottomZ < 0 && !isBarStock(project.stock) ? 0 : -Infinity
+  if (modelTopZ <= stockFloor) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['Axial stock-to-leave exceeds model height — nothing to cut'],
+      warnings: [{ code: 'surface3dModelBelowStock' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
-  const modelSilhouettePaths = modelSilhouettePathsForFinishSurface(modelFeature)
+  // Detect horizontal model surfaces (triangles whose three vertices share Z).
+  // For waterline these become "critical" levels — the contour right at the
+  // floor of a bump or the top of a pocket has to be included as a stepdown,
+  // otherwise a thin ring of material is left between the lowest evenly-spaced
+  // stepdown and the actual floor.
+  //
+  // A flat region only earns one if the cutter can actually reach it
+  // (issue #685). This is #682's rule, arriving at waterline through its own
+  // copy of the critical-floor scan rather than through
+  // `resolve3DSurfaceStepdown`: on a quantized depth map every grey step is a
+  // plateau, and the reporter's 291k-triangle relief carried 431 of them a
+  // median 4.5 um apart — 431 critical levels added to 7 real stepdowns, each
+  // one paying a full mesh slice, shadow union and ring offset.
+  const horizontalFloorZs = isWaterline
+    ? criticalWaterlineFloorZs(transformedPos, index, tool.radius)
+    : new Set<number>()
+
+  const axialLeave = Math.max(0, operation.stockToLeaveAxial)
+  let effectiveBottom = Math.max(stockFloor, modelBottomZ + axialLeave)
+  if (effectiveBottom >= modelTopZ) {
+    return {
+      operationId: operation.id,
+      moves: [],
+      warnings: [{ code: 'surface3dStockToLeaveTooLarge' }],
+      bounds: null,
+      stepLevels: [],
+    }
+  }
+
+  const modelSilhouettePaths = modelFeatures.length === 1
+    ? modelSilhouettePathsForFinishSurface(modelFeatures[0])
+    : unionClipperPaths(modelFeatures.flatMap((feature) => modelSilhouettePathsForFinishSurface(feature)))
   const intersectingAdds = relatedIntersectingAddFeatures(
     project,
     new Set(target.featureIds),
     modelSilhouettePaths,
-    { excludeContainingAddFeatures: operation.pocketPattern === 'waterline' },
+    { excludeContainingAddFeatures: isWaterline },
   )
   const intersectingAddTopMax = intersectingAdds.length === 0
     ? -Infinity
@@ -189,7 +341,7 @@ export function generateFinishSurfaceToolpath(
       return {
         operationId: operation.id,
         moves: [],
-        warnings: ['Containing subtract feature leaves no finish depth for this model'],
+        warnings: [{ code: 'finishNoDepthInPocket' }],
         bounds: null,
         stepLevels: [],
       }
@@ -200,11 +352,12 @@ export function generateFinishSurfaceToolpath(
   // pokes higher than the mesh — those exposed walls live above the model
   // surface and need finishing too. For other strategies, keep modelTopZ as
   // the upper bound (parallel finish samples the model surface only).
-  const stepLevelTopZ = operation.pocketPattern === 'waterline'
+  const stepLevelTopZ = isWaterline
     ? Math.max(modelTopZ, intersectingAddTopMax)
     : modelTopZ
-  let stepLevels = generateStepLevels(stepLevelTopZ, effectiveBottom, operation.stepdown)
-  if (operation.pocketPattern === 'waterline') {
+  // Constant scallop follows the surface directly and never consumes Z levels.
+  let stepLevels = isConstantScallop ? [] : generateStepLevels(stepLevelTopZ, effectiveBottom, waterlineStepdown)
+  if (isWaterline) {
     // Insert stepLevelTopZ, modelTopZ, and horizontal floor Zs within the
     // effective range as additional waterline rings. The floor levels are
     // critical to leave a clean foot at the base of bumps (and a clean top at
@@ -223,18 +376,18 @@ export function generateFinishSurfaceToolpath(
     stepLevels = [...merged].sort((a, b) => b - a)
   }
 
-  if (stepLevels.length === 0) {
+  if (!isConstantScallop && stepLevels.length === 0) {
     return {
       operationId: operation.id,
       moves: [],
-      warnings: ['No step levels generated'],
+      warnings: [{ code: 'surface3dNoStepLevels' }],
       bounds: null,
       stepLevels: [],
     }
   }
 
   const safeZ = getOperationSafeZ(project)
-  const warnings: string[] = []
+  const warnings: ToolpathWarning[] = []
   // Tabs constrain the parallel-finish cut Z per-point: at any XY inside an
   // expanded tab footprint, the cutter tip must stay at or above tab.z_top so
   // the tab material from z_bottom..z_top is preserved. Tabs whose top sits
@@ -242,20 +395,67 @@ export function generateFinishSurfaceToolpath(
   // is already higher and the clamp is a no-op — i.e., the toolpath sweeps
   // over deep tabs normally rather than skipping their XY footprint.
   const tabFootprints = buildExpandedTabFootprints(project, tool.radius)
+  /** The depth limit at a point, ignoring tabs — a subtract's floor, or the operation's own. */
+  const subtractFloorAtPoint = (point: Point): number =>
+    Math.max(stockFloor, safeSubtractBottomZAtPoint(relatedSubtracts, point) ?? effectiveBottom)
   const minCutZAtPoint = (point: Point): number => {
-    const floor = safeSubtractBottomZAtPoint(relatedSubtracts, point) ?? effectiveBottom
+    const floor = subtractFloorAtPoint(point)
     const tabTop = tabTopZAtPoint(tabFootprints, point)
     return tabTop !== null ? Math.max(floor, tabTop) : floor
   }
+  /**
+   * Is there anything for a finish pass to cut at this XY (issue #711)?
+   *
+   * The height-map strategies lift each point onto the cutter-location surface
+   * and then clamp it up to `minCutZAtPoint`. Where the surface sits *below* a
+   * subtract's floor that clamp used to turn "I am not allowed to reach the
+   * surface here" into "machine a flat pass at the limit" — a full-feed pass
+   * over ground the subtract's own clearing operation already took to that
+   * floor. On `Oldman-splash-final.camj` that was 27 % of the finish's cutting.
+   *
+   * Two things make this narrow rather than a blanket "skip below the floor":
+   *
+   * - **Tabs must keep clamping.** Where a tab top sits above the surface,
+   *   riding at the tab top is the point: it machines down to the tab and
+   *   preserves it. Skipping there would leave a hole in the finish over every
+   *   tab, so a tab-raised floor always stays machinable.
+   * - A related subtract or the stock base can put a portion of the target
+   *   surface out of reach. Skip that portion instead of adding a flat pass.
+   */
+  const hasMachinableSurface = (point: Point, liftedSurfaceZ: number): boolean =>
+    tabTopZAtPoint(tabFootprints, point) !== null
+    || liftedSurfaceZ >= subtractFloorAtPoint(point) - UNMACHINABLE_SURFACE_EPSILON
 
-  const strategyResult = operation.pocketPattern === 'waterline'
+  // The adds each strategy's own containment test drops as base geometry — a
+  // plate under the model, or the plate a pocket is sunk into — were ignored
+  // outright, so the finish cut through the plate and gouged the pocket walls
+  // wherever the silhouette crossed them (issue #773). The expansion is the one
+  // that strategy's test uses: parallel and constant scallop grow the add by the
+  // centre inset before asking, waterline's `excludeContainingAddFeatures` does
+  // not. Every emitted pass and every keep-down link is then held clear of what
+  // is left standing, and a pass breaks where it is not — the #711 rule, applied
+  // to the cutter body rather than to the tool centre.
+  const retainedTargetIds = new Set(target.featureIds)
+  const retainedMaterial = buildRetainedMaterial(
+    project,
+    retainedTargetIds,
+    containingAddFeatures(
+      project,
+      retainedTargetIds,
+      modelSilhouettePaths,
+      isWaterline ? 0 : tool.radius + Math.max(0, operation.stockToLeaveRadial),
+    ),
+  )
+  const retainedCheck = retainedMaterial ? buildRetainedMaterialCheck(retainedMaterial, tool, axialLeave) : null
+
+  const strategyResult = isWaterline
     ? generateFinishSurfaceWaterline(
       project,
       operation,
       regionFeatures,
       tool,
       stepLevels,
-      stlData,
+      surface,
       safeZ,
       effectiveBottom,
       modelTopZ,
@@ -263,35 +463,39 @@ export function generateFinishSurfaceToolpath(
       intersectingAdds,
       modelSilhouettePaths,
       relatedSubtracts,
+      horizontalFloorZs,
+      retainedCheck,
+      stockFloor,
     )
-    : generateFinishSurfaceParallel(
-      project,
-      operation,
-      modelFeature,
-      regionFeatures,
-      tool,
-      transformedPos,
-      index,
-      stlData as FinishSurfaceParallelCacheHost,
-      safeZ,
-      minCutZAtPoint,
-      warnings,
-    )
+    : isConstantScallop
+      ? generateFinishSurfaceConstantScallop(
+        project,
+        operation,
+        modelFeatures,
+        regionFeatures,
+        tool,
+        surface,
+        safeZ,
+        minCutZAtPoint,
+        hasMachinableSurface,
+        warnings,
+        retainedCheck,
+      )
+      : generateFinishSurfaceParallel(
+        project,
+        operation,
+        modelFeatures,
+        regionFeatures,
+        tool,
+        surface,
+        safeZ,
+        minCutZAtPoint,
+        hasMachinableSurface,
+        warnings,
+        retainedCheck,
+      )
 
-  const parallelRegionMask = operation.pocketPattern === 'waterline'
-    ? null
-    : buildRegionMask(regionFeatures)
-  const shouldPostClipParallelRegionMask = parallelRegionMask?.baseIncludesSubject ?? false
-  const regionClippedResult = parallelRegionMask
-    && shouldPostClipParallelRegionMask
-    ? clipToolpathResultToRegionMask(project, {
-      operationId: operation.id,
-      moves: strategyResult.moves,
-      warnings: [],
-      bounds: null,
-    }, parallelRegionMask)
-    : null
-  const finalMoves = regionClippedResult?.moves ?? strategyResult.moves
+  const finalMoves = strategyResult.moves
   const lastMove = finalMoves[finalMoves.length - 1]
   if (lastMove && lastMove.to.z !== safeZ) {
     retractToSafe(finalMoves, lastMove.to, safeZ)

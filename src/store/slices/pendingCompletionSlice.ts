@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
+import { modelAlignmentDelta, modelMoveDelta, placeModelInstances } from '../helpers/modelPlacement'
 import type { StateCreator } from 'zustand'
-import { IDENTITY_MATRIX } from '../../types/project'
-import type { Clamp, FeatureDefinition, FeatureFolder, Matrix2D, Point, Project, SketchFeature, Tab } from '../../types/project'
+import type { Clamp, FeatureDefinition, FeatureFolder, FeatureInstance, Point, Project, SketchFeature, Tab } from '../../types/project'
 import {
   cloneProject,
   projectsEqual,
@@ -28,11 +28,13 @@ import {
   insertDerivedFeatureTreeEntries,
 } from '../helpers/derivedFeatures'
 import type { DerivedFeatureGroup } from '../helpers/derivedFeatures'
-import { gcOrphanedDefinitions } from '../helpers/featureDefinitions'
+import { createFeatureInstance, gcOrphanedDefinitions } from '../helpers/featureDefinitions'
 import { nextUniqueGeneratedId } from '../helpers/ids'
 import type { ProjectStore } from '../types'
-import { transformProfile, translateClamp, translateTab } from '../helpers/transform'
+import { transformProfile } from '../../geometry/profile'
+import { translateClamp, translateTab } from '../helpers/transform'
 import { moveDelta, multiplyMatrix } from '../helpers/instanceTransforms'
+import { moveCannedRotaryFeatures, rotaryCopyStepDelta, rotaryMoveTranslateDelta } from '../helpers/rotaryMove'
 import {
   mirrorFeatureFromReference,
   resizeBackdropFromReference,
@@ -40,8 +42,26 @@ import {
   rotateBackdropFromReference,
   rotateFeatureFromReference,
 } from '../helpers/referenceTransforms'
-import { buildCopiedClamps, buildCopiedFeatures, buildCopiedTabs, buildMirroredCopies, buildRotatedCopies, extractClonedDefinitions } from '../helpers/copyFeatures'
+import {
+  buildCopiedClamps,
+  buildCopiedFeatures,
+  buildCopiedTabs,
+  buildMirroredCopies,
+  buildRotatedCopies,
+  extractClonedDefinitions,
+  type ReferencedSketchFeature,
+} from '../helpers/copyFeatures'
 import { uniqueFolderName } from '../helpers/naming'
+import {
+  commitResolvedInstances,
+  resolveFeatureInstance,
+  resolveFeatureInstances,
+  resolvedProjectFeatures,
+  restoreResolvedFeatureMetadata,
+  type ResolvedSketchFeature,
+} from '../helpers/resolveFeatures'
+import { aroundSheetAuthoringRefused, featureOperation } from '../helpers/activeFace'
+import { isCannedFeature } from '../../cannedShapes'
 
 export interface PendingCompletionSliceDependencies {
   clearStaleConstraints: (features: SketchFeature[], movedIds: Set<string>) => SketchFeature[]
@@ -66,8 +86,43 @@ export type PendingCompletionSlice = Pick<
   | 'completePendingShapeAction'
 >
 
-function featureById(project: Project, id: string): SketchFeature | null {
-  return project.features.find((feature) => feature.id === id) ?? null
+function featureById(project: Project, id: string): ResolvedSketchFeature | null {
+  return resolveFeatureInstance(project, id)
+}
+
+function instanceFromReferencedDraft(feature: ReferencedSketchFeature): FeatureInstance {
+  return createFeatureInstance(
+    feature,
+    feature.definitionId,
+    feature.transform,
+  )
+}
+
+/**
+ * Whether a derived-creation result would author new geometry on a round-only
+ * Around sheet (issue #1016 C2-U1F, extended by C2-U1G). Offset and cut keep
+ * their source's {@link SketchFeature.authoringFace}, and copies spread their
+ * source row (`copyFeatures.ts`), so the resulting faces are what the policy
+ * judges — not the current workspace face. All of these insert directly rather
+ * than through `addFeature`. An unset face means Top and is never refused, and
+ * a derived region or construction row never cuts the sheet, so it is admitted
+ * there (issue #1112 decision 17).
+ */
+function derivedAroundAuthoringRefused(project: Project, features: readonly SketchFeature[]): boolean {
+  return features.some((feature) => aroundSheetAuthoringRefused(project, feature.authoringFace ?? 'top', featureOperation(project, feature)))
+}
+
+/**
+ * Whether completion of a pending Join would create an Around-derived row on a
+ * square blank (issue #1016 C2-U1F). `mergeSelectedFeatures` derives from its
+ * anchor, so the anchor's face is the resulting face; this pre-check runs
+ * before the join branch's `selectFeatures` and pending clear, which happen
+ * ahead of the merge itself.
+ */
+function pendingJoinWouldAuthorRefusedAround(project: Project, entityIds: string[]): boolean {
+  const features = resolveFeatureInstances(project, entityIds)
+    .filter((feature) => feature.sketch.profile.closed)
+  return features.length >= 2 && aroundSheetAuthoringRefused(project, features[0].authoringFace, featureOperation(project, features[0]))
 }
 
 export function createPendingCompletionSlice(
@@ -83,8 +138,20 @@ export function createPendingCompletionSlice(
         }
 
         const { entityIds, entityType, fromPoint, mode } = s.pendingMove
-        const dx = toPoint.x - fromPoint.x
-        const dy = toPoint.y - fromPoint.y
+        if (s.pendingMove.modelPlacementBounds) {
+          const project = placeModelInstances(s.project, entityIds, modelMoveDelta(fromPoint, toPoint))
+          return project === s.project ? { pendingMove: null } : {
+            project,
+            pendingMove: null,
+            history: {
+              past: [...s.history.past, cloneProject(s.project)].slice(-100),
+              future: [],
+              transactionStart: null,
+            },
+          }
+        }
+        let dx = toPoint.x - fromPoint.x
+        let dy = toPoint.y - fromPoint.y
 
         if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) {
           return { pendingMove: null }
@@ -124,28 +191,70 @@ export function createPendingCompletionSlice(
         }
 
         if (entityType === 'feature') {
+          // A canned rotary feature (Turn, Polygon, Thread, Flutes) moves its
+          // *band* along the bar, not a free 2D offset (issue #1112 rt6-d item
+          // 42). The projection lives in `rotaryMove.ts`, which the canvas
+          // preview calls too, so what is drawn during the drag is what is
+          // stored: the start the edit panel shows, the regenerated model and
+          // every Thread/Flutes following a Turn. `null` means "not this kind of
+          // move", and the generic translate below runs unchanged.
+          if (mode === 'move') {
+            const rotaryMove = moveCannedRotaryFeatures(s.project, entityIds, fromPoint, toPoint)
+            if (rotaryMove) {
+              if (projectsEqual(rotaryMove, s.project)) {
+                return { pendingMove: null }
+              }
+              return {
+                project: { ...rotaryMove, meta: { ...rotaryMove.meta, modified: new Date().toISOString() } },
+                pendingMove: null,
+                history: {
+                  past: [...s.history.past, cloneProject(s.project)].slice(-100),
+                  future: [],
+                  transactionStart: null,
+                },
+              }
+            }
+          }
+
+          // A copy of a canned rotary feature is placed like a move of one
+          // (issue #1112 rt7-f): Frank's copy slid off the bar's axis while a
+          // move of the same shape stayed on it. The copy is still a new row
+          // and the source band still stays where it is — what changes is only
+          // *where* the row lands: the same projected, clamped displacement the
+          // preview drew, so a copy travels along the bar, keeps within its
+          // ends, and every kind's copy stays a band on the axis. A
+          // non-rotary selection gets its own displacement back unchanged. For
+          // a move this is also the fallback when the shared band cannot be
+          // written (a linked copy outside the selection, or a start the
+          // kind's own generator refuses — the reviews of rt6-d), so what the
+          // outline was dragged to is still what is stored.
+          const projected = rotaryMoveTranslateDelta(s.project, entityIds, dx, dy)
+          dx = projected.dx
+          dy = projected.dy
+
           const sourceFeatures = entityIds
             .map((featureId) => featureById(s.project, featureId))
-            .filter((feature): feature is SketchFeature => feature !== null)
+            .filter((feature): feature is ResolvedSketchFeature => feature !== null)
           if (sourceFeatures.length !== entityIds.length) {
             return { pendingMove: null }
           }
 
-          const effectiveCopyMode =
-            mode === 'copy'
-              ? s.pendingMove?.copyMode ?? s.project.meta.copyMode
-              : undefined
+          const effectiveCopyMode = s.pendingMove.copyMode ?? s.project.meta.copyMode
 
           const createdFeatures =
             mode === 'copy'
               ? buildCopiedFeatures(
                   sourceFeatures,
-                  s.project.features,
+                  resolvedProjectFeatures(s.project),
                   dx,
                   dy,
                   normalizedCopyCount,
                   s.project.featureDefinitions,
                   effectiveCopyMode,
+                  // Each copy is placed from where the one before it landed, so
+                  // the bar's clamp applies to every placement rather than to
+                  // the first one only (issue #1112 rt7-f review).
+                  (step) => rotaryCopyStepDelta(s.project, entityIds, dx, dy, step),
                 )
               : []
 
@@ -154,17 +263,28 @@ export function createPendingCompletionSlice(
           // Strip the _clonedDefinition temporary key from created features.
           const cleanedCreatedFeatures = mode === 'copy'
             ? createdFeatures.map((f) => {
-                const { _clonedDefinition, ...rest } = f as SketchFeature & { _clonedDefinition?: FeatureDefinition }
-                return rest as SketchFeature
+                const { _clonedDefinition, ...rest } = f
+                return rest
               })
             : []
+
+          // A copy preserves its source's authoring face (`copyFeatures.ts`
+          // spreads the source row) and is inserted directly, so a Square
+          // blank's round-only Around sheet must refuse the whole completion.
+          // Judged by the rows about to be created, never the workspace face,
+          // so moving the workspace to Top cannot bypass it. In-place moves and
+          // the clamp/tab/backdrop branches create no rows and stay allowed
+          // (issue #1016 C2-U1G).
+          if (derivedAroundAuthoringRefused(s.project, cleanedCreatedFeatures)) {
+            return {}
+          }
 
           // Detect group copy: the sources are the ENTIRE membership of one
           // grouped folder. Only then do the copies get their own new grouped
           // folder. Copying a subset (e.g. a single member) keeps the copies
           // in the original's folder instead — buildCopiedFeatures already
           // preserves each source's folderId.
-          let finalCreatedFeatures: SketchFeature[] = cleanedCreatedFeatures
+          let finalCreatedFeatures: ReferencedSketchFeature[] = cleanedCreatedFeatures
           let groupCopyFolder: FeatureFolder | null = null
 
           if (mode === 'copy' && cleanedCreatedFeatures.length > 0) {
@@ -202,26 +322,18 @@ export function createPendingCompletionSlice(
           }
 
           const isGroupCopy = groupCopyFolder !== null
+          const createdInstances = finalCreatedFeatures.map(instanceFromReferencedDraft)
 
           const translatedFeatures =
             mode === 'copy'
-              ? [...s.project.features, ...finalCreatedFeatures]
-              : s.project.features.map((feature) => {
+              ? []
+              : resolvedProjectFeatures(s.project).map((feature) => {
                   if (!entityIds.includes(feature.id) || feature.locked) {
                     return feature
                   }
-                  const currentTransform = (feature as SketchFeature & { transform?: Matrix2D }).transform ?? IDENTITY_MATRIX
 
                   return {
                     ...feature,
-                    stl: feature.stl?.silhouettePaths
-                      ? {
-                          ...feature.stl,
-                          silhouettePaths: feature.stl.silhouettePaths.map((path) =>
-                            path.map((point) => ({ x: point.x + dx, y: point.y + dy })),
-                          ),
-                        }
-                      : feature.stl,
                     sketch: {
                       ...feature.sketch,
                       origin: ['text', 'stl'].includes(feature.kind)
@@ -229,23 +341,28 @@ export function createPendingCompletionSlice(
                         : feature.sketch.origin,
                       profile: transformProfile(feature.sketch.profile, (p) => ({ x: p.x + dx, y: p.y + dy })),
                     },
-                    transform: multiplyMatrix(moveDelta(dx, dy), currentTransform),
-                  } as SketchFeature & { transform: Matrix2D }
+                    transform: multiplyMatrix(moveDelta(dx, dy), feature.transform),
+                  }
                 })
           const resolvedFeatures =
             mode === 'copy'
-              ? deps.clearStaleConstraints(translatedFeatures, new Set(finalCreatedFeatures.map((f) => f.id)))
-              : deps.validateAllConstraints(deps.propagateConstraintsOnTranslate(
+              ? []
+              : restoreResolvedFeatureMetadata(
                   translatedFeatures,
-                  new Map(entityIds.filter((id) => !s.project.features.find((f) => f.id === id)?.locked).map((id) => [id, { dx, dy }])),
-                ))
+                  deps.validateAllConstraints(deps.propagateConstraintsOnTranslate(
+                    translatedFeatures,
+                    new Map(entityIds.filter((id) => !s.project.features.find((f) => f.id === id)?.locked).map((id) => [id, { dx, dy }])),
+                  )),
+                )
           const nextFeatureDefinitions = {
             ...s.project.featureDefinitions,
             ...clonedDefs,
           }
           const nextProject = {
             ...s.project,
-            features: resolvedFeatures,
+            features: mode === 'copy'
+              ? [...s.project.features, ...createdInstances]
+              : commitResolvedInstances(s.project, resolvedFeatures),
             featureDefinitions: nextFeatureDefinitions,
             featureFolders:
               isGroupCopy
@@ -263,7 +380,7 @@ export function createPendingCompletionSlice(
                       // Foldered copies get no root entry — folder children
                       // render from the features array, and a stray root
                       // entry would double-list them.
-                      ...finalCreatedFeatures
+                      ...createdInstances
                         .filter((feature) => feature.folderId === null)
                         .map((feature) => ({ type: 'feature' as const, featureId: feature.id })),
                     ]
@@ -337,6 +454,8 @@ export function createPendingCompletionSlice(
                     ...s.selection,
                     selectedFeatureId: null,
                     selectedFeatureIds: [],
+                    selectedTabIds: createdTabs.map((t) => t.id),
+                    selectedClampIds: [],
                     selectedNode: createdTabs.at(-1)
                       ? { type: 'tab', tabId: createdTabs.at(-1)!.id }
                       : s.selection.selectedNode,
@@ -386,6 +505,8 @@ export function createPendingCompletionSlice(
                   ...s.selection,
                   selectedFeatureId: null,
                   selectedFeatureIds: [],
+                  selectedTabIds: [],
+                  selectedClampIds: createdClamps.map((c) => c.id),
                   selectedNode: createdClamps.at(-1)
                     ? { type: 'clamp', clampId: createdClamps.at(-1)!.id }
                     : s.selection.selectedNode,
@@ -406,6 +527,19 @@ export function createPendingCompletionSlice(
           return {}
         }
 
+        if (pendingTransform.modelAlignment) {
+          const delta = modelAlignmentDelta(pendingTransform.referenceStart, pendingTransform.referenceEnd, previewPoint)
+          const project = placeModelInstances(s.project, pendingTransform.entityIds, delta)
+          return project === s.project ? { pendingTransform: null } : {
+            project,
+            pendingTransform: null,
+            history: {
+              past: [...s.history.past, cloneProject(s.project)].slice(-100),
+              future: [],
+              transactionStart: null,
+            },
+          }
+        }
         if (pendingTransform.entityType === 'backdrop') {
           if (!s.project.backdrop) {
             return { pendingTransform: null }
@@ -446,7 +580,7 @@ export function createPendingCompletionSlice(
 
         const sourceFeatures = pendingTransform.entityIds
           .map((featureId) => featureById(s.project, featureId))
-          .filter((feature): feature is SketchFeature => feature !== null)
+          .filter((feature): feature is ResolvedSketchFeature => feature !== null)
         if (sourceFeatures.length !== pendingTransform.entityIds.length) {
           return { pendingTransform: null }
         }
@@ -470,7 +604,7 @@ export function createPendingCompletionSlice(
           const normalizedCopyCount = Math.max(1, Math.floor(copyCount))
           const createdFeatures = buildRotatedCopies(
             sourceFeatures,
-            s.project.features,
+            resolvedProjectFeatures(s.project),
             pendingTransform.referenceStart,
             angle,
             normalizedCopyCount,
@@ -478,14 +612,22 @@ export function createPendingCompletionSlice(
           if (createdFeatures.length === 0) {
             return { pendingTransform: null }
           }
+          // Rotated copies keep their source's authoring face and are inserted
+          // directly, so a Square blank's round-only Around sheet refuses the
+          // rotation before any write. In-place rotate stays allowed — it
+          // creates no rows (#1016 C2-U1G).
+          if (derivedAroundAuthoringRefused(s.project, createdFeatures)) {
+            return {}
+          }
+          const createdInstances = createdFeatures.map(instanceFromReferencedDraft)
           const nextProject = {
             ...s.project,
-            features: [...s.project.features, ...createdFeatures],
+            features: [...s.project.features, ...createdInstances],
             featureTree: [
               ...s.project.featureTree,
               // Copies keep their source's folderId; only root copies get a
               // tree entry (folder children render from the features array).
-              ...createdFeatures
+              ...createdInstances
                 .filter((feature) => feature.folderId === null)
                 .map((feature) => ({ type: 'feature' as const, featureId: feature.id })),
             ],
@@ -514,21 +656,29 @@ export function createPendingCompletionSlice(
         if (pendingTransform.mode === 'mirror' && pendingTransform.keepOriginals) {
           const createdFeatures = buildMirroredCopies(
             sourceFeatures,
-            s.project.features,
+            resolvedProjectFeatures(s.project),
             pendingTransform.referenceStart,
             pendingTransform.referenceEnd,
           )
           if (createdFeatures.length === 0) {
             return { pendingTransform: null }
           }
+          // Mirrored copies keep their source's authoring face and are inserted
+          // directly, so a Square blank's round-only Around sheet refuses the
+          // mirror before any write. In-place mirror stays allowed — it
+          // creates no rows (#1016 C2-U1G).
+          if (derivedAroundAuthoringRefused(s.project, createdFeatures)) {
+            return {}
+          }
+          const createdInstances = createdFeatures.map(instanceFromReferencedDraft)
           const nextProject = {
             ...s.project,
-            features: [...s.project.features, ...createdFeatures],
+            features: [...s.project.features, ...createdInstances],
             featureTree: [
               ...s.project.featureTree,
               // Copies keep their source's folderId; only root copies get a
               // tree entry (folder children render from the features array).
-              ...createdFeatures
+              ...createdInstances
                 .filter((feature) => feature.folderId === null)
                 .map((feature) => ({ type: 'feature' as const, featureId: feature.id })),
             ],
@@ -568,7 +718,12 @@ export function createPendingCompletionSlice(
         }
 
         const movedTransformedIds = new Set(transformedFeatures.keys())
-        const nextFeatures = s.project.features.map((feature) => transformedFeatures.get(feature.id) ?? feature)
+        const sourceResolvedFeatures = resolvedProjectFeatures(s.project)
+        const nextFeatures = sourceResolvedFeatures.map((feature) => {
+          const transformed = transformedFeatures.get(feature.id)
+          if (!transformed) return feature
+          return { ...feature, ...transformed }
+        })
         let resolvedFeatures
         if (pendingTransform.mode === 'rotate') {
           const startVector = {
@@ -584,13 +739,19 @@ export function createPendingCompletionSlice(
           const angle = Math.atan2(cross, dot)
           const pivot = pendingTransform.referenceStart
           const movedRotations = new Map([...movedTransformedIds].map(id => [id, { pivot, angle }]))
-          resolvedFeatures = deps.validateAllConstraints(deps.propagateConstraintsOnRotate(nextFeatures, movedRotations))
+          resolvedFeatures = restoreResolvedFeatureMetadata(
+            nextFeatures,
+            deps.validateAllConstraints(deps.propagateConstraintsOnRotate(nextFeatures, movedRotations)),
+          )
         } else {
-          resolvedFeatures = deps.validateAllConstraints(deps.clearStaleConstraints(nextFeatures, movedTransformedIds))
+          resolvedFeatures = restoreResolvedFeatureMetadata(
+            nextFeatures,
+            deps.validateAllConstraints(deps.clearStaleConstraints(nextFeatures, movedTransformedIds)),
+          )
         }
         const nextProject = {
           ...s.project,
-          features: resolvedFeatures,
+          features: commitResolvedInstances(s.project, resolvedFeatures),
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         }
 
@@ -615,8 +776,30 @@ export function createPendingCompletionSlice(
         return []
       }
 
+      // The interactive path must refuse exactly as `offsetSelectedFeatures`
+      // does: a pending request can outlive a selection change, and an offset
+      // would freeze a canned shape's generated outlines. Leave the pending
+      // request untouched, like the Around-authoring refusal below (#1112 A2).
+      if (resolveFeatureInstances(state.project, state.pendingOffset.entityIds).some(isCannedFeature)) {
+        return []
+      }
+
       const offsetResult = deps.previewOffsetFeatures(state.project, state.pendingOffset.entityIds, distance)
       const createdFeatures = offsetResult.features
+      // A stale request started on a round bar may complete after the blank
+      // became square: its derived features keep the source's Around face and
+      // are inserted directly, so refuse atomically and leave the pending
+      // request, selection, project and history untouched (#1016 C2-U1F).
+      if (derivedAroundAuthoringRefused(state.project, createdFeatures)) {
+        return []
+      }
+      const createdInstances = createdFeatures.map((feature, index) => {
+        const definition = offsetResult.definitions[index]
+        if (!definition) {
+          throw new Error(`Missing offset definition for feature ${feature.id}`)
+        }
+        return createFeatureInstance(feature, definition.id)
+      })
       if (createdFeatures.length === 0) {
         set({ pendingOffset: null })
         return []
@@ -629,7 +812,7 @@ export function createPendingCompletionSlice(
         }
         const nextProject = syncFeatureTreeProject({
           ...s.project,
-          features: [...s.project.features, ...createdFeatures],
+          features: [...s.project.features, ...createdInstances],
           featureDefinitions: nextDefinitions,
           meta: { ...s.project.meta, modified: new Date().toISOString() },
         })
@@ -669,6 +852,21 @@ export function createPendingCompletionSlice(
           return []
         }
 
+        // A pending Join can outlive a selection change, so the completion
+        // refuses a canned member even when the start did not see one. No
+        // state is written before this point (#1112 A2).
+        if (resolveFeatureInstances(state.project, pendingShapeAction.entityIds).some(isCannedFeature)) {
+          return []
+        }
+
+        // Refuse before `selectFeatures` or clearing the pending request: a
+        // Join whose anchor is Around-authored would insert new Around rows on
+        // a square blank (issue #1016 C2-U1F), and the atomic contract leaves
+        // selection and the pending request unchanged.
+        if (pendingJoinWouldAuthorRefusedAround(state.project, pendingShapeAction.entityIds)) {
+          return []
+        }
+
         state.selectFeatures(pendingShapeAction.entityIds)
         const result = get().mergeSelectedFeatures(pendingShapeAction.keepOriginals)
         set({ pendingShapeAction: null })
@@ -679,12 +877,21 @@ export function createPendingCompletionSlice(
         return []
       }
 
+      // The same stale-request rule as Join: a canned cutter or target refuses
+      // the completion before any cut, selection or pending write (#1112 A2).
+      if (resolveFeatureInstances(
+        state.project,
+        [...pendingShapeAction.cutterIds, ...pendingShapeAction.targetIds],
+      ).some(isCannedFeature)) {
+        return []
+      }
+
       const cutters = pendingShapeAction.cutterIds
         .map((cId) => featureById(state.project, cId))
-        .filter((feature): feature is SketchFeature => feature !== null)
+        .filter((feature): feature is ResolvedSketchFeature => feature !== null)
       const targets = pendingShapeAction.targetIds
         .map((featureId) => featureById(state.project, featureId))
-        .filter((feature): feature is SketchFeature => feature !== null)
+        .filter((feature): feature is ResolvedSketchFeature => feature !== null)
       if (cutters.length !== pendingShapeAction.cutterIds.length || targets.length !== pendingShapeAction.targetIds.length) {
         return []
       }
@@ -697,6 +904,24 @@ export function createPendingCompletionSlice(
       )
       const createdGroups: DerivedFeatureGroup[] = cutResult.groups
       const createdFeatures = createdGroups.flatMap((group) => group.features)
+      // A cut keeps each target's Around face and is inserted directly; refuse
+      // before the direct set and leave the pending request unchanged
+      // (issue #1016 C2-U1F).
+      if (derivedAroundAuthoringRefused(state.project, createdFeatures)) {
+        return []
+      }
+      let definitionIndex = 0
+      const createdInstanceGroups: Array<DerivedFeatureGroup<FeatureInstance>> = createdGroups.map((group) => ({
+        sourceId: group.sourceId,
+        features: group.features.map((feature) => {
+          const definition = cutResult.definitions[definitionIndex]
+          definitionIndex += 1
+          if (!definition) {
+            throw new Error(`Missing cut definition for feature ${feature.id}`)
+          }
+          return createFeatureInstance(feature, definition.id)
+        }),
+      }))
       if (createdFeatures.length === 0) {
         set({ pendingShapeAction: null })
         return []
@@ -708,15 +933,15 @@ export function createPendingCompletionSlice(
             ? []
             : pendingShapeAction.targetIds,
         )
-        const nextFeatures = insertDerivedFeaturesAfterSources(s.project.features, createdGroups, idsToReplace)
-        const nextFeatureTree = insertDerivedFeatureTreeEntries(s.project.featureTree, s.project.features, createdGroups, idsToReplace)
+        const nextFeatures = insertDerivedFeaturesAfterSources(s.project.features, createdInstanceGroups, idsToReplace)
+        const nextFeatureTree = insertDerivedFeatureTreeEntries(s.project.featureTree, s.project.features, createdInstanceGroups, idsToReplace)
         const nextDefinitions = { ...s.project.featureDefinitions }
         for (const definition of cutResult.definitions) {
           nextDefinitions[definition.id] = definition
         }
         const finalDefinitions = pendingShapeAction.keepOriginals
           ? nextDefinitions
-          : gcOrphanedDefinitions(nextFeatures, nextDefinitions).definitions
+          : gcOrphanedDefinitions(nextFeatures, nextDefinitions, s.project.stock.sourceFeature).definitions
         const nextProject = syncFeatureTreeProject({
           ...s.project,
           features: nextFeatures,

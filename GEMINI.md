@@ -1,7 +1,16 @@
-# Gemini CLI Mandate
+# Gemini CLI Entry Point
 
-Read and follow `AGENTS.md` for project overview, build commands, coding standards, directory layout, and key conventions.
-Read `ARCHITECTURE.md` for deeper architectural detail.
-Consult `planning/` for feature-specific implementation plans before starting work.
+Start with `INDEX.md`, then read `PROJECT.md` for the product contract and
+`AGENTS.md` for the assigned-task workflow, task router, coding rules, and
+verification. Read `ARCHITECTURE.md` only for technical contracts and the one
+matching `planning/*.md` document for a durable design reference.
 
-Instructions in `AGENTS.md`, `ARCHITECTURE.md`, and `planning/*.md` take absolute precedence over general defaults.
+Every task gets a GitHub issue; its plan and acceptance criteria live there and
+need a maintainer's approval on the issue before implementation. Small changes that pass the `AGENTS.md`
+fast-lane check skip the plan and approval, nothing else.
+`planning/` contains durable design references, not implementation plans.
+
+Replies are short by default: under 200 words, no headers or tables. That covers
+an answer, a review or a status readout as much as finished work — offer the
+detail in one line instead of appending it. `AGENTS.md` § Communication Style is
+the full rule.

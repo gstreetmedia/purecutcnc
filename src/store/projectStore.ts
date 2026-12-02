@@ -17,22 +17,14 @@
 import { create } from 'zustand'
 import { uniqueName } from '../import'
 import {
-  defaultOrigin,
-  defaultMaxTravelZ,
-  defaultOperationClearanceZ,
-  defaultClampClearanceXY,
-  defaultClampClearanceZ,
-  getStockBounds,
   inferFeatureKind,
   newProject,
-  circleProfile,
 } from '../types/project'
 import type {
-  FeatureDefinition,
-  Project,
+  FeatureInstance,
   SketchProfile,
-  PersistedImportedMesh,
 } from '../types/project'
+import { cloneTextFeatureData } from '../types/project'
 import type { ProfileBreakResult } from './helpers/profileEdit'
 import {
   clearStaleConstraints,
@@ -44,29 +36,22 @@ import {
   previewOffsetFeatures,
   type DerivedFeatureGroup,
 } from './helpers/derivedFeatures'
-import { getDefinitionId, rebakeAllInstances } from './helpers/featureDefinitions'
-import { syncIdCounter } from './helpers/ids'
+import { createFeatureInstance, getDefinitionId } from './helpers/featureDefinitions'
 import {
   cloneProject,
-  dedupeProjectIds,
-  normalizeFeatureDefinition,
-  normalizeClamp,
-  normalizeFeatureZRange,
-  normalizeMachineDefinitions,
-  normalizeOperation,
-  normalizeTab,
-  normalizeTool,
   projectsEqual,
   syncFeatureTreeProject,
-  syncStockFromSourceFeature,
+  syncFeatureBasedStock,
 } from './helpers/normalize'
-import {
-  transformProfile,
-} from './helpers/transform'
-import { normalizeImportedModelStorage, pruneUnusedModelAssets } from './helpers/modelAssets'
+import { transformProfile } from '../geometry/profile'
+import { resolveFeatureInstance } from './helpers/resolveFeatures'
+import { aroundSheetAuthoringRefused, featureOperation } from './helpers/activeFace'
 import { createPendingAddSlice } from './slices/pendingAddSlice'
 import { createPendingActionsSlice } from './slices/pendingActionsSlice'
 import { createPendingCompletionSlice } from './slices/pendingCompletionSlice'
+import { createFeatureDistributionSlice } from './slices/featureDistributionSlice'
+import { createNestingSlice } from './slices/nestingSlice'
+import { createTextLayoutSlice } from './slices/textLayoutSlice'
 import { createSelectionSlice, sanitizeSelection } from './slices/selectionSlice'
 import { createDimensionsSlice } from './slices/dimensionsSlice'
 import { createDimensionToolSlice } from './slices/dimensionToolSlice'
@@ -77,10 +62,12 @@ import { createTreeVisibilitySlice } from './slices/treeVisibilitySlice'
 import { createToolsSlice } from './slices/toolsSlice'
 import { createClampsSlice } from './slices/clampsSlice'
 import { createTabsSlice } from './slices/tabsSlice'
-import { createBackdropSlice, normalizeBackdrop } from './slices/backdropSlice'
+import { createBackdropSlice } from './slices/backdropSlice'
 import { createMachineDefsSlice } from './slices/machineDefsSlice'
 import { createOperationsSlice } from './slices/operationsSlice'
+import { createSetupsSlice, withGhostSelectionGuard, withSetupSync } from './slices/setupsSlice'
 import { createImportMergeSlice } from './slices/importMergeSlice'
+import { createModelRecognitionSlice } from './slices/modelRecognitionSlice'
 import { createProjectLifecycleSlice } from './slices/projectLifecycleSlice'
 import { createHistorySlice } from './slices/historySlice'
 import { createWorkpieceSlice } from './slices/workpieceSlice'
@@ -90,133 +77,10 @@ import {
   validateConstraintsOnFeature,
 } from '../sketch/constraintSolver'
 import type { ProjectStore } from './types'
-
-export function normalizeProject(project: Project): Project {
-  const modelAssets: Record<string, PersistedImportedMesh> = { ...(project.modelAssets ?? {}) }
-
-  // Legacy feature normalization runs before Feature References migration so
-  // definitions are built from fully-normalized feature data.
-  // Migration: convert 4-arc circles to native circle segments
-  const upgradedFeatures = project.features.map((feature) => {
-    let upgradedFeature = feature
-    if (feature.kind === 'circle' && feature.sketch.profile.segments.length === 4) {
-      const { profile } = feature.sketch
-      const firstArc = profile.segments[0]
-      if (firstArc.type === 'arc') {
-        const cx = firstArc.center.x
-        const cy = firstArc.center.y
-        const r = Math.hypot(profile.start.x - cx, profile.start.y - cy)
-        upgradedFeature = {
-          ...feature,
-          sketch: {
-            ...feature.sketch,
-            profile: circleProfile(cx, cy, r),
-          },
-        }
-      }
-    }
-    // Migration: convert open profiles from 'subtract'/'add' to 'line' operation
-    // (projects saved before the 'line' type was introduced). Construction
-    // geometry may legitimately be open — leave it untouched.
-    if (!feature.sketch.profile.closed && upgradedFeature.operation !== 'line' && upgradedFeature.operation !== 'model' && upgradedFeature.operation !== 'region' && upgradedFeature.operation !== 'construction') {
-      upgradedFeature = {
-        ...upgradedFeature,
-        operation: 'line',
-      }
-    }
-    return {
-      ...upgradedFeature,
-      stl: normalizeImportedModelStorage(upgradedFeature.id, upgradedFeature.stl, modelAssets),
-    }
-  })
-
-  const rawDefs = (project as unknown as Record<string, unknown>).featureDefinitions as
-    | Record<string, FeatureDefinition>
-    | undefined
-  const existingFeatureDefinitions: Record<string, FeatureDefinition> = Object.fromEntries(
-    Object.entries(rawDefs ?? {}).map(([id, definition]) => [id, normalizeFeatureDefinition(definition)]),
-  )
-  const needsFeatureReferenceMigration = Object.keys(existingFeatureDefinitions).length === 0
-  const projectVersion: Project['version'] = needsFeatureReferenceMigration ? '2.0' : project.version
-
-  const normalizedMachines = normalizeMachineDefinitions(project)
-  const meta = {
-    ...project.meta,
-    showFeatureInfo: project.meta.showFeatureInfo ?? true,
-    showDimensions: project.meta.showDimensions ?? true,
-    copyMode: project.meta.copyMode ?? 'reference',
-    maxTravelZ: project.meta.maxTravelZ ?? defaultMaxTravelZ(project.meta.units),
-    operationClearanceZ: project.meta.operationClearanceZ ?? defaultOperationClearanceZ(project.meta.units),
-    clampClearanceXY: project.meta.clampClearanceXY ?? defaultClampClearanceXY(project.meta.units),
-    clampClearanceZ: project.meta.clampClearanceZ ?? defaultClampClearanceZ(project.meta.units),
-    machineDefinitions: normalizedMachines.machineDefinitions,
-    selectedMachineId: normalizedMachines.selectedMachineId,
-  }
-
-  const stockBounds = getStockBounds(project.stock)
-  const legacyDefaultOrigin =
-    project.origin
-    && project.origin.name === 'Origin'
-    && project.origin.x === stockBounds.minX
-    && project.origin.y === stockBounds.minY
-    && project.origin.z === project.stock.thickness
-
-  const dedupedBase = dedupeProjectIds({
-    ...project,
-    version: projectVersion,
-    meta,
-    modelAssets,
-    featureDefinitions: existingFeatureDefinitions,
-    annotations: project.annotations ?? [],
-    stock: {
-      ...project.stock,
-      profile: {
-        ...project.stock.profile,
-        closed: project.stock.profile.closed ?? true,
-      },
-    },
-    features: upgradedFeatures.map(normalizeFeatureZRange),
-    featureFolders: project.featureFolders ?? [],
-    featureTree: project.featureTree ?? [],
-    tools: project.tools.map((tool, index) => normalizeTool(tool, project.meta.units, index)),
-    tabs: (project.tabs ?? []).map((tab, index) => normalizeTab(tab, project.meta.units, index)),
-    clamps: (project.clamps ?? []).map((clamp, index) => normalizeClamp(clamp, project.meta.units, index)),
-    origin: project.origin
-      ? (legacyDefaultOrigin ? defaultOrigin(project.stock) : project.origin)
-      : defaultOrigin(project.stock),
-  })
-
-  const normalizedBase = syncFeatureTreeProject(dedupedBase)
-
-  let featureDefinitions: Record<string, FeatureDefinition>
-  if (needsFeatureReferenceMigration) {
-    featureDefinitions = {}
-    for (const feature of normalizedBase.features) {
-      featureDefinitions[feature.id] = normalizeFeatureDefinition({
-        id: feature.id,
-        kind: feature.kind,
-        profile: feature.sketch.profile,
-        dimensions: feature.sketch.dimensions.map((dimension) => ({ ...dimension })),
-        text: feature.text ? { ...feature.text } : null,
-        stl: feature.stl ? { ...feature.stl } : null,
-        operation: feature.operation,
-        regionMaskMode: feature.regionMaskMode,
-      })
-    }
-  } else {
-    featureDefinitions = { ...existingFeatureDefinitions }
-  }
-
-  const normalizedProject = pruneUnusedModelAssets({
-    ...normalizedBase,
-    featureDefinitions,
-    backdrop: normalizeBackdrop(project.backdrop, normalizedBase),
-    operations: project.operations.map((operation, index) => normalizeOperation(operation, normalizedBase, index)),
-  })
-
-  syncIdCounter(normalizedProject)
-  return normalizedProject
-}
+import { normalizeProject } from './helpers/projectFormat'
+import { syncRotaryPatternSurfaceProject } from './helpers/rotarySurface'
+export { normalizeProject } from './helpers/projectFormat'
+export { toolpathGenerationDeferred } from './slices/nestingSlice'
 
 
 // ============================================================
@@ -252,18 +116,59 @@ function withAutoDirty(rawSet: SetFn): SetFn {
   }
 }
 
+/**
+ * Wrap the store's `set` so every project it writes re-measures the Thread and
+ * Flutes bands against the surface they lie on (#1112 H2/H3, rt6-c). Deleting,
+ * moving, transforming, expanding, making unique, re-parenting or importing a
+ * Turn all change which surface a band sits on, so the sync belongs after every
+ * write rather than at each action. An unchanged project keeps its identity, so
+ * a write that does not touch a surface is not a new history state.
+ *
+ * A stored span is never an override (rt6-c): every Thread/Flutes span is the
+ * derived one, so opening a document measures it too — an old file whose
+ * Properties Z was typed by hand gets the depth its surface gives it. Opening,
+ * creating or loading a document replaces the project wholesale (`projectKey`
+ * moves) and has no previous project to compare against, so the sync is given
+ * none and re-derives every row.
+ */
+function withRotarySurfaceSync(rawSet: SetFn): SetFn {
+  return (update) => {
+    // Always hand the inner setter a function: only then is the project being
+    // replaced still visible, and the sync needs it for the unchanged fast path.
+    rawSet((state) => {
+      const patch = typeof update === 'function' ? update(state) : update
+      if (!patch.project) return patch
+      const replaced = patch.projectKey !== undefined && patch.projectKey !== state.projectKey
+      const project = syncRotaryPatternSurfaceProject(patch.project, replaced ? undefined : state.project)
+      return project === patch.project ? patch : { ...patch, project }
+    })
+  }
+}
+
 export const useProjectStore = create<ProjectStore>((rawSet, get) => {
-  const set = withAutoDirty(rawSet)
+  // Every project written through `set` has its setups reconciled (#944), no
+  // write leaves a feature from the other face selected (#945), and every
+  // Thread/Flutes band follows the Turn surface it sits on.
+  const wrapSet = (options: { followStockChuck?: boolean }) =>
+    withAutoDirty(withRotarySurfaceSync(withSetupSync(withGhostSelectionGuard(rawSet), options)))
+  const set = wrapSet({})
+  // Undo, redo and a cancelled transaction put a stored snapshot back
+  // (#1112 R2 item 23): its equipment is what the operator had, so it is not a
+  // stock transition a default chuck follows. Everything else about the write
+  // is the same, which is why this is the same pipeline with one option off
+  // rather than a separate restore path.
+  const setRestored = wrapSet({ followStockChuck: false })
   const applyProfileBreak = (
     featureId: string,
     resolveBreak: (profile: SketchProfile) => ProfileBreakResult | null,
   ) => set((s) => {
-    const feature = s.project.features.find((entry) => entry.id === featureId) ?? null
-    if (!feature || feature.locked) {
+    const featureInstance = s.project.features.find((entry) => entry.id === featureId) ?? null
+    const feature = resolveFeatureInstance(s.project, featureId)
+    if (!featureInstance || !feature || featureInstance.locked) {
       return {}
     }
 
-    const definitionId = getDefinitionId(feature)
+    const definitionId = getDefinitionId(featureInstance)
     const definition = s.project.featureDefinitions[definitionId]
     if (!definition) {
       return {}
@@ -271,6 +176,18 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
 
     const result = resolveBreak(definition.profile)
     if (!result) {
+      return {}
+    }
+
+    // A split inserts a new row beside the original (issue #1016 C2-U1H). On a
+    // square blank the Around sheet is round-only (`aroundSheetAuthoringRefused`),
+    // so the split half would be a new Around row no other Around creation path
+    // admits: refuse the whole edit here — before `createDerivedFeature`, so the
+    // original profile, definitions, tree, selection and history stay untouched —
+    // judged by the source row's own face so a Top workspace cannot bypass it.
+    // Breaks that stay in place (a closed outline opened, an end segment removed)
+    // create no row and remain allowed.
+    if (result.splitProfile && aroundSheetAuthoringRefused(s.project, feature.authoringFace ?? 'top', featureOperation(s.project, feature))) {
       return {}
     }
 
@@ -285,28 +202,17 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
       : null
     const splitFeature = splitResult?.feature ?? null
     const splitDefinition = splitResult?.definition ?? null
+    const splitInstance = splitFeature && splitDefinition
+      ? createFeatureInstance(splitFeature, splitDefinition.id)
+      : null
 
     const editedFeatureKind = ['text', 'stl'].includes(feature.kind) ? feature.kind : inferFeatureKind(result.profile)
-    const baseFeaturesBeforeRebake = s.project.features.map((entry) => {
-      if (entry.id !== featureId) {
-        return entry
-      }
-
-      return {
-        ...entry,
-        kind: editedFeatureKind,
-        sketch: {
-          ...entry.sketch,
-          profile: result.profile,
-        },
-      }
-    })
     const nextDefinition = {
       ...definition,
       kind: editedFeatureKind,
       profile: result.profile,
       dimensions: feature.sketch.dimensions.map((dimension) => ({ ...dimension })),
-      text: feature.text ? { ...feature.text } : null,
+      text: cloneTextFeatureData(feature.text),
       stl: feature.stl ? { ...feature.stl } : null,
       operation: feature.operation,
     }
@@ -317,28 +223,23 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
     if (splitDefinition) {
       nextDefinitions[splitDefinition.id] = splitDefinition
     }
-    const baseFeatures = rebakeAllInstances(
-      {
-        ...s.project,
-        featureDefinitions: nextDefinitions,
-        features: baseFeaturesBeforeRebake,
-      },
-      definitionId,
-    )
-    const createdGroups: DerivedFeatureGroup[] = splitFeature ? [{ sourceId: featureId, features: [splitFeature] }] : []
+    const baseFeatures = s.project.features
+    const createdGroups: Array<DerivedFeatureGroup<FeatureInstance>> = splitInstance
+      ? [{ sourceId: featureId, features: [splitInstance] }]
+      : []
     let nextProject = syncFeatureTreeProject({
       ...s.project,
       featureDefinitions: nextDefinitions,
-      features: splitFeature
+      features: splitInstance
         ? insertDerivedFeaturesAfterSources(baseFeatures, createdGroups, new Set())
         : baseFeatures,
-      featureTree: splitFeature
+      featureTree: splitInstance
         ? insertDerivedFeatureTreeEntries(s.project.featureTree, baseFeatures, createdGroups, new Set())
         : s.project.featureTree,
       meta: { ...s.project.meta, modified: new Date().toISOString() },
     })
 
-    nextProject = syncStockFromSourceFeature(nextProject, featureId)
+    nextProject = syncFeatureBasedStock(nextProject)
     if (projectsEqual(nextProject, s.project)) {
       return {}
     }
@@ -349,6 +250,8 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
         ...s.selection,
         selectedFeatureId: featureId,
         selectedFeatureIds: [featureId],
+        selectedTabIds: [],
+        selectedClampIds: [],
         selectedNode: { type: 'feature' as const, featureId },
         activeControl: null,
       },
@@ -372,6 +275,7 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
   dirty: false,
   projectLoading: false,
   loadWarning: null,
+  machineLoadDiagnostics: [],
   projectKey: 0,
   pendingConstraint: null,
   pendingSketchEdit: null,
@@ -383,7 +287,7 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
   ...createSelectionSlice(set, get, {
     normalizeProject,
   }),
-  ...createPendingActionsSlice(set),
+  ...createPendingActionsSlice(set, get),
   ...createPendingCompletionSlice(set, get, {
     clearStaleConstraints,
     propagateConstraintsOnTranslate: (features, offsets) =>
@@ -400,6 +304,9 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
     previewOffsetFeatures,
     createDerivedFeature,
   }),
+  ...createFeatureDistributionSlice(set, get),
+  ...createNestingSlice(set),
+  ...createTextLayoutSlice(set, get),
   ...createPendingAddSlice(set, get),
   ...createDimensionsSlice(set, get),
   ...createDimensionToolSlice(set, get),
@@ -409,7 +316,9 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
   ...createBackdropSlice(set),
   ...createMachineDefsSlice(set),
   ...createOperationsSlice(set, get),
+  ...createSetupsSlice(set, get),
   ...createImportMergeSlice(set, get),
+  ...createModelRecognitionSlice(set, get),
   ...createFeatureSlice(set, get),
   ...createFeatureGeometrySlice(set, get, {
     joinOpenProfiles,
@@ -423,7 +332,7 @@ export const useProjectStore = create<ProjectStore>((rawSet, get) => {
     rawSet,
     normalizeProject,
   }),
-  ...createHistorySlice(set, get, {
+  ...createHistorySlice(setRestored, get, {
     normalizeProject,
   }),
   ...createWorkpieceSlice(set),

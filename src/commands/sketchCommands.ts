@@ -15,6 +15,7 @@
  */
 
 import type { DimensionType, Project, SketchFeature } from '../types/project'
+import { useI18n } from '../i18n/i18nContext'
 import { useProjectStore } from '../store/projectStore'
 import type {
   FeatureAlignment,
@@ -29,7 +30,13 @@ import type {
   SketchEditTool,
   TapeMeasureState,
 } from '../store/types'
+import type { FeatureDistributionMode } from '../sketch/featureDistribution'
+import type { TextLayoutKind } from '../sketch/textPlacement'
 import { featureHasClosedGeometry } from '../text'
+import { cannedShapeLabelKey, isCannedFeature } from '../cannedShapes'
+import { useNoticeStore } from '../store/noticeStore'
+import { resolveFeatureInstance, resolveFeatureInstances } from '../store/helpers/resolveFeatures'
+import { hasRotaryCannedFeature, isRotaryCannedFeature } from '../store/helpers/cannedShapeActions'
 
 export interface CommandDescriptor {
   id: string
@@ -54,9 +61,27 @@ export interface SketchCommandPredicates {
   hasLockedSelectedFeatures: boolean
   hasClosedSelectedFeatures: boolean
   hasOffsetEligibleSelectedFeatures: boolean
+  /** True when any selected row is a generated (canned) shape or model. */
+  hasCannedSelectedFeatures: boolean
+  /**
+   * True when any selected row is a rotary canned shape (Turn, Polygon,
+   * Thread, Flutes), whose size and orientation live in its parameters. The
+   * three transforms refuse such a selection, exactly as the context menu does
+   * (issue #1112 rt7-f).
+   */
+  hasRotaryCannedSelectedFeatures: boolean
+  /**
+   * The label key of the rotary canned shape a refusal names — the primary
+   * selected row when it is one — or `null`. The toolbar's Resize reason points
+   * at that shape's editor, the way the menu's does.
+   */
+  rotaryCannedShapeLabelKey: string | null
   alignableFeatureIds: string[]
   canAlignSelectedFeatures: boolean
   canDistributeSelectedFeatures: boolean
+  canCreateFeatureDistribution: boolean
+  canLayOutText: boolean
+  canNest: boolean
   featureSketchEditActive: boolean
   sketchEditFeatureOpen: boolean
   selectedConstraintFeatureId: string | null
@@ -110,16 +135,25 @@ export function deriveSketchCommandPredicates({
 }: Pick<SketchCommandStateInput, 'project' | 'selection'>): SketchCommandPredicates {
   const selectedFeatureIds = selection.mode === 'feature' ? selection.selectedFeatureIds : []
   const primarySelectedFeatureId = selection.selectedFeatureId ?? selectedFeatureIds[0] ?? null
-  const selectedFeatures = selectedFeatureIds
-    .map((featureId) => project.features.find((feature) => feature.id === featureId) ?? null)
-    .filter((feature): feature is SketchFeature => feature !== null)
+  const selectedFeatures = resolveFeatureInstances(project, selectedFeatureIds)
   const hasSelectedFeatures = selectedFeatureIds.length > 0
   const hasSelectedBackdrop = selection.selectedNode?.type === 'backdrop' && !!project.backdrop
   const hasLockedSelectedFeatures = selectedFeatures.some((feature) => feature.locked)
   const hasClosedSelectedFeatures =
     selectedFeatures.length > 0 && selectedFeatures.every((feature) => featureHasClosedGeometry(feature))
+  const hasCannedSelectedFeatures = selectedFeatures.some(isCannedFeature)
+  const hasRotaryCannedSelectedFeatures = hasRotaryCannedFeature(selectedFeatures)
+  // The primary row leads, so the Resize reason names the shape the user
+  // right-clicked rather than the first one in selection order.
+  const rotaryCannedRows = [
+    ...selectedFeatures.filter((feature) => feature.id === primarySelectedFeatureId),
+    ...selectedFeatures.filter((feature) => feature.id !== primarySelectedFeatureId),
+  ].filter(isRotaryCannedFeature)
+  const rotaryCannedShapeLabelKey = rotaryCannedRows.length > 0
+    ? cannedShapeLabelKey(rotaryCannedRows[0].canned)
+    : null
   const hasOffsetEligibleSelectedFeatures =
-    hasClosedSelectedFeatures && selectedFeatures.every((feature) => feature.kind !== 'text')
+    hasClosedSelectedFeatures && !hasCannedSelectedFeatures && selectedFeatures.every((feature) => feature.kind !== 'text')
   const alignableFeatureIds = selectedFeatures
     .filter((feature) => !feature.locked)
     .map((feature) => feature.id)
@@ -128,7 +162,7 @@ export function deriveSketchCommandPredicates({
     && selection.selectedNode?.type === 'feature'
     && !!selection.selectedFeatureId
   const sketchEditFeature = featureSketchEditActive
-    ? project.features.find((feature) => feature.id === selection.selectedFeatureId) ?? null
+    ? resolveFeatureInstance(project, selection.selectedFeatureId!)
     : null
   // Trim/extend only apply to open subjects; disable them while editing a closed feature.
   const sketchEditFeatureOpen = !!sketchEditFeature && !featureHasClosedGeometry(sketchEditFeature)
@@ -145,9 +179,24 @@ export function deriveSketchCommandPredicates({
     hasLockedSelectedFeatures,
     hasClosedSelectedFeatures,
     hasOffsetEligibleSelectedFeatures,
+    hasCannedSelectedFeatures,
+    hasRotaryCannedSelectedFeatures,
+    rotaryCannedShapeLabelKey,
     alignableFeatureIds,
     canAlignSelectedFeatures: alignableFeatureIds.length >= 2,
     canDistributeSelectedFeatures: alignableFeatureIds.length >= 3,
+    canCreateFeatureDistribution: hasSelectedFeatures
+      && !hasLockedSelectedFeatures
+      && selectedFeatures.every((feature) => feature.kind !== 'stl'),
+    // Nesting resolves the part itself (containment, grouped folders) and
+    // explains any refusal in its panel, so any selection may open it.
+    canNest: hasSelectedFeatures,
+    // Laying text on a baseline edits one run, so unlike distribution it needs
+    // exactly one selected feature and that feature has to be text.
+    canLayOutText: selectedFeatures.length === 1
+      && !hasLockedSelectedFeatures
+      && selectedFeatures[0]?.kind === 'text'
+      && !!selectedFeatures[0]?.text,
     featureSketchEditActive,
     sketchEditFeatureOpen,
     selectedConstraintFeatureId,
@@ -174,25 +223,28 @@ export function deriveSketchCommandState(input: SketchCommandStateInput): Sketch
         active: false,
       },
       resize: {
-        enabled: featureTransformAvailable,
+        enabled: featureTransformAvailable && !predicates.hasRotaryCannedSelectedFeatures,
         active: input.pendingTransform?.entityType === 'feature' && input.pendingTransform.mode === 'resize',
       },
       rotate: {
-        enabled: featureTransformAvailable,
+        enabled: featureTransformAvailable && !predicates.hasRotaryCannedSelectedFeatures,
         active: input.pendingTransform?.entityType === 'feature' && input.pendingTransform.mode === 'rotate',
       },
       mirror: {
-        enabled: featureTransformAvailable,
+        enabled: featureTransformAvailable && !predicates.hasRotaryCannedSelectedFeatures,
         active: input.pendingTransform?.entityType === 'feature' && input.pendingTransform.mode === 'mirror',
       },
     },
     boolean: {
+      // A generated shape refuses join/cut/offset until it is expanded to
+      // features, so the button is disabled with the reason rather than
+      // opening a workflow that would silently do nothing (#1112 A2).
       join: {
-        enabled: true,
+        enabled: !predicates.hasCannedSelectedFeatures,
         active: input.pendingShapeAction?.kind === 'join',
       },
       cut: {
-        enabled: true,
+        enabled: !predicates.hasCannedSelectedFeatures,
         active: input.pendingShapeAction?.kind === 'cut',
       },
       offset: {
@@ -206,7 +258,7 @@ export function deriveSketchCommandState(input: SketchCommandStateInput): Sketch
         active: false,
       },
       distribute: {
-        enabled: predicates.canDistributeSelectedFeatures,
+        enabled: predicates.hasSelectedFeatures,
         active: false,
       },
     },
@@ -245,7 +297,9 @@ export function deriveSketchCommandState(input: SketchCommandStateInput): Sketch
       },
     },
     constraint: {
-      enabled: predicates.hasSelectedFeatures && !predicates.hasLockedSelectedFeatures,
+      enabled: predicates.hasSelectedFeatures
+        && !predicates.hasLockedSelectedFeatures
+        && !predicates.hasCannedSelectedFeatures,
       active: input.pendingConstraint !== null,
     },
     dimension: {
@@ -290,6 +344,9 @@ export function useSketchCommands(): SketchCommandState & {
     distribute: CommandDescriptor
     alignFeature: (alignment: FeatureAlignment) => void
     distributeFeatures: (distribution: FeatureDistribution) => void
+    startFeatureDistribution: (mode: FeatureDistributionMode) => void
+    startTextLayout: (kind?: TextLayoutKind) => void
+    startNest: () => void
   }
   sketchEdit: Record<SketchEditTool, CommandDescriptor>
   constraint: CommandDescriptor
@@ -302,6 +359,7 @@ export function useSketchCommands(): SketchCommandState & {
     dimensionCount: number
   }
 } {
+  const { t, tPlural } = useI18n()
   const store = useProjectStore()
   const state = deriveSketchCommandState(store)
 
@@ -341,6 +399,27 @@ export function useSketchCommands(): SketchCommandState & {
     }
   }
 
+  function startFeatureDistribution(mode: FeatureDistributionMode) {
+    if (!state.predicates.canCreateFeatureDistribution) {
+      return
+    }
+    store.startFeatureDistribution(mode)
+  }
+
+  function startNest() {
+    if (!state.predicates.canNest) {
+      return
+    }
+    store.startNest()
+  }
+
+  function startTextLayout(kind?: TextLayoutKind) {
+    if (!state.predicates.canLayOutText) {
+      return
+    }
+    store.startTextLayout(kind)
+  }
+
   function toggleSketchEditTool(tool: SketchEditTool) {
     if (!state.predicates.featureSketchEditActive) {
       return
@@ -356,6 +435,10 @@ export function useSketchCommands(): SketchCommandState & {
     if (!state.predicates.selectedConstraintFeatureId) {
       return
     }
+    if (state.predicates.hasCannedSelectedFeatures) {
+      useNoticeStore.getState().showNotice('sketch.canned.actionRefused')
+      return
+    }
     if (state.predicates.featureSketchEditActive) {
       store.setSketchEditTool(null)
     }
@@ -365,6 +448,10 @@ export function useSketchCommands(): SketchCommandState & {
   function toggleShapeAction(kind: 'join' | 'cut') {
     if (store.pendingShapeAction?.kind === kind) {
       store.cancelPendingShapeAction()
+      return
+    }
+    if (state.predicates.hasCannedSelectedFeatures) {
+      useNoticeStore.getState().showNotice('sketch.canned.actionRefused')
       return
     }
     if (kind === 'join') {
@@ -377,6 +464,10 @@ export function useSketchCommands(): SketchCommandState & {
   function toggleOffset() {
     if (store.pendingOffset) {
       store.cancelPendingOffset()
+      return
+    }
+    if (state.predicates.hasCannedSelectedFeatures) {
+      useNoticeStore.getState().showNotice('sketch.canned.actionRefused')
       return
     }
     store.startOffsetSelectedFeatures()
@@ -435,48 +526,53 @@ export function useSketchCommands(): SketchCommandState & {
   return {
     ...state,
     transform: {
-      copy: command('copy', 'copy', state.transform.copy.active ? 'Cancel copy' : 'Copy selected features', state.transform.copy, () => startFeatureMove('copy')),
-      move: command('move', 'move', state.transform.move.active ? 'Cancel move' : 'Move selected features', state.transform.move, () => startFeatureMove('move')),
-      delete: command('delete', 'trash', 'Delete selected features', state.transform.delete, () => {
+      copy: command('copy', 'copy', state.transform.copy.active ? t('sketch.transform.cancelCopy') : t('sketch.transform.copy'), state.transform.copy, () => startFeatureMove('copy')),
+      move: command('move', 'move', state.transform.move.active ? t('sketch.transform.cancelMove') : t('sketch.transform.move'), state.transform.move, () => startFeatureMove('move')),
+      delete: command('delete', 'trash', t('sketch.transform.delete'), state.transform.delete, () => {
         if (state.predicates.hasSelectedFeatures) {
           store.deleteFeatures(state.predicates.selectedFeatureIds)
         }
       }),
-      resize: command('resize', 'resize', state.transform.resize.active ? 'Cancel resize' : 'Resize selected features', state.transform.resize, () => startFeatureTransform('resize')),
-      rotate: command('rotate', 'rotate', state.transform.rotate.active ? 'Cancel rotate' : 'Rotate selected features', state.transform.rotate, () => startFeatureTransform('rotate')),
-      mirror: command('mirror', 'mirror', state.transform.mirror.active ? 'Cancel mirror' : 'Mirror selected features', state.transform.mirror, () => startFeatureTransform('mirror')),
+      resize: command('resize', 'resize', state.transform.resize.active ? t('sketch.transform.cancelResize') : t('sketch.transform.resize'), state.transform.resize, () => startFeatureTransform('resize')),
+      rotate: command('rotate', 'rotate', state.transform.rotate.active ? t('sketch.transform.cancelRotate') : t('sketch.transform.rotate'), state.transform.rotate, () => startFeatureTransform('rotate')),
+      mirror: command('mirror', 'mirror', state.transform.mirror.active ? t('sketch.transform.cancelMirror') : t('sketch.transform.mirror'), state.transform.mirror, () => startFeatureTransform('mirror')),
     },
     boolean: {
-      join: command('join', 'merge', state.boolean.join.active ? 'Cancel join' : 'Join closed features', state.boolean.join, () => toggleShapeAction('join')),
-      cut: command('cut', 'cut', state.boolean.cut.active ? 'Cancel cut' : 'Cut features', state.boolean.cut, () => toggleShapeAction('cut')),
-      offset: command('offset', 'offset', state.boolean.offset.active ? 'Cancel offset' : 'Create offset feature', state.boolean.offset, toggleOffset),
+      join: command('join', 'merge', state.boolean.join.active ? t('sketch.boolean.cancelJoin') : t('sketch.boolean.join'), state.boolean.join, () => toggleShapeAction('join')),
+      cut: command('cut', 'cut', state.boolean.cut.active ? t('sketch.boolean.cancelCut') : t('sketch.boolean.cut'), state.boolean.cut, () => toggleShapeAction('cut')),
+      offset: command('offset', 'offset', state.boolean.offset.active ? t('sketch.boolean.cancelOffset') : t('sketch.boolean.offset'), state.boolean.offset, toggleOffset),
     },
     arrange: {
-      align: command('align', 'align', 'Align selected features', state.arrange.align, () => undefined),
-      distribute: command('distribute', 'distribute', 'Distribute selected features', state.arrange.distribute, () => undefined),
+      align: command('align', 'align', t('sketch.arrange.align'), state.arrange.align, () => undefined),
+      distribute: command('distribute', 'distribute', t('sketch.arrange.distribute'), state.arrange.distribute, () => undefined),
       alignFeature,
       distributeFeatures,
+      startFeatureDistribution,
+      startTextLayout,
+      startNest,
     },
     sketchEdit: {
-      add_point: command('add_point', 'point-add', state.sketchEdit.add_point.active ? 'Cancel add point' : 'Add point', state.sketchEdit.add_point, () => toggleSketchEditTool('add_point')),
-      delete_point: command('delete_point', 'point-delete', state.sketchEdit.delete_point.active ? 'Cancel delete point' : 'Delete point', state.sketchEdit.delete_point, () => toggleSketchEditTool('delete_point')),
-      delete_segment: command('delete_segment', 'segment-delete', state.sketchEdit.delete_segment.active ? 'Cancel delete segment' : 'Delete segment', state.sketchEdit.delete_segment, () => toggleSketchEditTool('delete_segment')),
-      disconnect: command('disconnect', 'disconnect', state.sketchEdit.disconnect.active ? 'Cancel disconnect' : 'Disconnect point', state.sketchEdit.disconnect, () => toggleSketchEditTool('disconnect')),
-      fillet: command('fillet', 'fillet', state.sketchEdit.fillet.active ? 'Cancel fillet' : 'Round corner / fillet', state.sketchEdit.fillet, () => toggleSketchEditTool('fillet')),
-      chamfer: command('chamfer', 'chamfer', state.sketchEdit.chamfer.active ? 'Cancel chamfer' : 'Chamfer corner', state.sketchEdit.chamfer, () => toggleSketchEditTool('chamfer')),
-      trim: command('trim', 'trim', state.sketchEdit.trim.active ? 'Cancel trim' : 'Trim segment', state.sketchEdit.trim, () => toggleSketchEditTool('trim')),
-      extend: command('extend', 'extend', state.sketchEdit.extend.active ? 'Cancel extend' : 'Extend segment', state.sketchEdit.extend, () => toggleSketchEditTool('extend')),
+      add_point: command('add_point', 'point-add', state.sketchEdit.add_point.active ? t('sketch.edit.cancelAddPoint') : t('sketch.edit.addPoint'), state.sketchEdit.add_point, () => toggleSketchEditTool('add_point')),
+      delete_point: command('delete_point', 'point-delete', state.sketchEdit.delete_point.active ? t('sketch.edit.cancelDeletePoint') : t('sketch.edit.deletePoint'), state.sketchEdit.delete_point, () => toggleSketchEditTool('delete_point')),
+      delete_segment: command('delete_segment', 'segment-delete', state.sketchEdit.delete_segment.active ? t('sketch.edit.cancelDeleteSegment') : t('sketch.edit.deleteSegment'), state.sketchEdit.delete_segment, () => toggleSketchEditTool('delete_segment')),
+      disconnect: command('disconnect', 'disconnect', state.sketchEdit.disconnect.active ? t('sketch.edit.cancelDisconnect') : t('sketch.edit.disconnect'), state.sketchEdit.disconnect, () => toggleSketchEditTool('disconnect')),
+      fillet: command('fillet', 'fillet', state.sketchEdit.fillet.active ? t('sketch.edit.cancelFillet') : t('sketch.edit.fillet'), state.sketchEdit.fillet, () => toggleSketchEditTool('fillet')),
+      chamfer: command('chamfer', 'chamfer', state.sketchEdit.chamfer.active ? t('sketch.edit.cancelChamfer') : t('sketch.edit.chamfer'), state.sketchEdit.chamfer, () => toggleSketchEditTool('chamfer')),
+      trim: command('trim', 'trim', state.sketchEdit.trim.active ? t('sketch.edit.cancelTrim') : t('sketch.edit.trim'), state.sketchEdit.trim, () => toggleSketchEditTool('trim')),
+      extend: command('extend', 'extend', state.sketchEdit.extend.active ? t('sketch.edit.cancelExtend') : t('sketch.edit.extend'), state.sketchEdit.extend, () => toggleSketchEditTool('extend')),
     },
-    constraint: command('constraint', 'constraint', state.constraint.active ? 'Cancel constraint' : 'Add constraint', state.constraint, toggleConstraint),
+    constraint: command('constraint', 'constraint', state.constraint.active ? t('sketch.constraint.cancel') : t('sketch.constraint.add'), state.constraint, toggleConstraint),
     dimension: {
-      tapeMeasure: command('tapeMeasure', 'tape-measure', state.dimension.tapeMeasure.active ? 'Tape measure (on)' : 'Tape measure', state.dimension.tapeMeasure, toggleTapeMeasure),
-      deleteDimension: command('deleteDimension', 'trash', state.dimension.deleteDimension.active ? 'Delete dimension (click one)' : 'Delete dimension', state.dimension.deleteDimension, toggleDimensionDelete),
+      tapeMeasure: command('tapeMeasure', 'tape-measure', state.dimension.tapeMeasure.active ? t('shell.measure.tapeMeasureOn') : t('shell.measure.tapeMeasure'), state.dimension.tapeMeasure, toggleTapeMeasure),
+      deleteDimension: command('deleteDimension', 'trash', state.dimension.deleteDimension.active ? t('shell.measure.deleteDimensionArmed') : t('shell.measure.deleteDimension'), state.dimension.deleteDimension, toggleDimensionDelete),
       showDimensions: command(
         'showDimensions',
         store.project.meta.showDimensions ? 'eye' : 'eye-off',
         store.project.annotations.length === 0
-          ? 'Show/hide dimensions'
-          : store.project.meta.showDimensions ? `Hide dimensions (${store.project.annotations.length})` : `Show dimensions (${store.project.annotations.length})`,
+          ? t('shell.measure.showHideDimensions')
+          : store.project.meta.showDimensions
+            ? tPlural(store.project.annotations.length, 'shell.measure.hideDimensionsCount.one', 'shell.measure.hideDimensionsCount.other')
+            : tPlural(store.project.annotations.length, 'shell.measure.showDimensionsCount.one', 'shell.measure.showDimensionsCount.other'),
         state.dimension.showDimensions,
         () => store.setShowDimensions(!store.project.meta.showDimensions),
       ),

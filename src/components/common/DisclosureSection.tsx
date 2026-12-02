@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useMemo, type ReactNode } from 'react'
+import { useEffect, useMemo, type ReactNode } from 'react'
 import { Icon } from '../Icon'
 import { useLocalStorageState, type StorageCodec } from '../../hooks/useLocalStorageState'
 import {
@@ -22,6 +22,10 @@ import {
   parseDisclosureOpen,
   serializeDisclosureOpen,
 } from './disclosureState'
+
+// Mounted sections sharing a storageKey follow each other's toggles, so the
+// docked Properties panel and its expanded dialog never disagree (#808).
+const openListeners = new Map<string, Set<(open: boolean) => void>>()
 
 interface DisclosureSectionProps {
   /** Header label, e.g. "Advanced". */
@@ -36,6 +40,8 @@ interface DisclosureSectionProps {
   defaultOpen?: boolean
   /** Extra class names applied to the outer container. */
   className?: string
+  /** Shown after the title only while collapsed, e.g. a count of what is hidden. */
+  collapsedSuffix?: ReactNode
 }
 
 /**
@@ -49,6 +55,7 @@ export function DisclosureSection({
   storageKey,
   defaultOpen = false,
   className,
+  collapsedSuffix,
 }: DisclosureSectionProps) {
   // Persist the open/collapsed boolean via the existing pure disclosureState
   // helpers ('open'/'closed' strings), so the stored format and corrupt-value
@@ -66,8 +73,20 @@ export function DisclosureSection({
     { codec, enabled: Boolean(storageKey) },
   )
 
+  useEffect(() => {
+    if (!storageKey) return
+    const listeners = openListeners.get(storageKey) ?? new Set()
+    openListeners.set(storageKey, listeners)
+    listeners.add(setOpen)
+    return () => {
+      listeners.delete(setOpen)
+    }
+  }, [storageKey, setOpen])
+
   function toggle() {
-    setOpen((prev) => !prev)
+    const next = !open
+    setOpen(next)
+    if (storageKey) openListeners.get(storageKey)?.forEach((notify) => notify(next))
   }
 
   return (
@@ -80,6 +99,9 @@ export function DisclosureSection({
       >
         <Icon id="chevron-down" size={12} className={open ? 'disclosure-section__chevron disclosure-section__chevron--open' : 'disclosure-section__chevron'} />
         <span className="disclosure-section__title">{title}</span>
+        {!open && collapsedSuffix !== undefined ? (
+          <span className="disclosure-section__suffix">{collapsedSuffix}</span>
+        ) : null}
       </button>
       {open ? <div className="disclosure-section__body">{children}</div> : null}
     </div>
